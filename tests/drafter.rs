@@ -89,6 +89,7 @@ fn a_setting_without_a_kernel_is_refused_by_name_and_value() {
         ("num_key_value_heads", json!(16)),
         ("num_key_value_heads", json!(32)),
         ("sliding_window", json!(4_000_000)),
+        ("sliding_window", json!(7)),
         ("intermediate_size", json!(2_000_000_000)),
         ("dflash_config/mask_token_id", json!(248_320)),
     ] {
@@ -230,15 +231,31 @@ fn every_kernel_fits_a_block_at_every_row_count() {
     assert_eq!(p.buffer("k_cache"), Some(2064 * 5 * 1024 * 2));
 }
 
-/// A block has a rotation for each of its rows, however short the window.
+/// The shortest window accepted is a full block, and its plan still has a rotation for each row of one.
 #[test]
-fn a_window_shorter_than_the_block_still_has_a_rotation_a_row() {
-    for (window, rows) in [(4, 8), (8, 8), (2048, 2048)] {
-        let mut c = config();
-        c["sliding_window"] = json!(window);
-        let p = DrafterPlan::new(&DrafterSpec::from_json(&c.to_string()).unwrap(), &target(TARGET, Bf16Storage::Auto)).unwrap();
-        assert_eq!(p.buffer("rotary"), Some(rows * 128 * 2), "window {window}");
-    }
+fn a_window_of_one_block_is_planned() {
+    let mut c = config();
+    c["sliding_window"] = json!(8);
+    let p = DrafterPlan::new(&DrafterSpec::from_json(&c.to_string()).unwrap(), &target(TARGET, Bf16Storage::Auto)).unwrap();
+    assert_eq!((p.ring, p.buffer("rotary")), (24, Some(8 * 128 * 2)));
+}
+
+/// With the shortest window accepted, the last row of a full block still sees the first.
+#[test]
+fn the_anchor_reaches_the_last_of_eight_rows() {
+    let (s, w) = small(8);
+    let mut rng = Rng(15);
+    let taps = rng.bf16(20 * s.tap_width() as usize);
+    let mut x = rng.bf16(8 * 64);
+    let last = |x: &[u16]| {
+        let mut cache = Cache::new(&s, 24);
+        dref::context(&s, &w, &taps, 0, &mut cache).unwrap();
+        run(&s, &w, x, 20, &mut cache).0[0][7 * 64..].to_vec()
+    };
+    let before = last(&x);
+    x[..64].copy_from_slice(&rng.bf16(64));
+    assert_ne!(before, last(&x));
+    assert_eq!(dref::visible(&s, 20, 8, 7), 20..28);
 }
 
 #[test]
@@ -406,6 +423,34 @@ fn the_selector_follows_the_token_it_chose() {
     let path = dref::select(&s, &candidates, &bf(&[1.0; 32]), &a, &b, 0);
     assert_eq!(path.iter().map(|c| c.token).collect::<Vec<_>>(), [9, 12]);
     assert_eq!(path[1].margin, 1.0);
+    // An anchor that is no token leaves the logits alone.
+    a.fill(f2bf(3.0));
+    for anchor in [32, u32::MAX] {
+        assert_eq!(dref::select(&s, &candidates[..1], &bf(&[1.0; 16]), &a, &b, anchor)[0], dref::Choice { token: 9, margin: 1.0 });
+    }
+}
+
+#[test]
+fn a_close_choice_excuses_only_the_other_close_candidate() {
+    let (s, _) = small(8);
+    let (mut a, mut b) = (vec![0u16; 32 * 16], vec![0u16; 32 * 16]);
+    // Token 9 is followed by 12, any other by 11.
+    (a[9 * 16], b[12 * 16]) = (f2bf(1.0), f2bf(1.0));
+    let candidates = [vec![(4, 2.0), (9, 1.99995), (7, 0.5)], vec![(11, 0.5), (12, 0.0), (13, -1.0)]];
+    let wrong = |got: &[u32]| dref::misselected(&s, &candidates, &bf(&[1.0; 32]), &a, &b, 0, got, 1e-4);
+    assert_eq!(wrong(&[4, 11]), None);
+    // The second best is excused, and what follows is judged after it.
+    assert_eq!(wrong(&[9, 12]), None);
+    assert_eq!(wrong(&[9, 11]), Some(1));
+    assert_eq!(wrong(&[4, 12]), Some(1));
+    assert_eq!(wrong(&[7, 11]), Some(0), "a distant third candidate");
+    assert_eq!(wrong(&[20, 11]), Some(0), "not a candidate");
+    assert_eq!(wrong(&[u32::MAX, 11]), Some(0), "never written");
+    assert_eq!(wrong(&[4]), Some(1), "a missing draft");
+    // Scores that are exactly equal leave no choice.
+    let tied = [vec![(9, 1.0), (4, 1.0)]];
+    let wrong = |got| dref::misselected(&s, &tied, &[0; 16], &a, &b, 0, &[got], 1e-4);
+    assert_eq!((wrong(4), wrong(9)), (None, Some(0)));
 }
 
 #[test]
@@ -492,7 +537,7 @@ fn the_rotary_table_rounds_through_f32_as_the_reference_makes_it() {
     assert_eq!(sin, -0.9296875);
 }
 
-use sparkforge::drafter::recorded::{check_drafts, compare, swapped, taps, Compared, Comparison, Expected, Recording, Run, SCORE_TOL};
+use sparkforge::drafter::recorded::{check_drafts, compare, logit_error, swapped, taps, Compared, Comparison, Expected, Recording, Run, LOGIT_TOL, SCORE_TOL};
 
 /// The first values are the ones `record.py` draws, so both sides feed the drafter the same taps.
 #[test]
@@ -515,7 +560,7 @@ fn a_draft_may_differ_only_where_the_recorded_scores_nearly_tie() {
         drafts: [(5, 1.0), (6, margin), (7, 1.0)].map(|(token, margin)| dref::Choice { token, margin }).to_vec(),
     };
     let got = |margin, drafts: &[u32]| compare(&s, &want(margin), &want(margin).layers, &row, drafts);
-    let passes = |alone: &Comparison| Compared { alone: alone.clone(), swapped: Some(0), through: got(1.0, &[5, 6, 7]) }.passes();
+    let passes = |alone: &Comparison| Compared { alone: alone.clone(), swapped: Some(0), logits: 0.0, through: got(1.0, &[5, 6, 7]) }.passes();
     let same = got(1.0, &[5, 6, 7]);
     assert!(passes(&same) && (same.equal, same.changed, same.excepted) == (3, 0, 0));
     let near = got(SCORE_TOL, &[5, 9, 9]);
@@ -528,10 +573,12 @@ fn a_draft_may_differ_only_where_the_recorded_scores_nearly_tie() {
     let missing = got(1.0, &[5, 6]);
     assert!(!passes(&missing) && missing.changed == 1, "a missing draft passed");
     // Run through, rounding alone may change a draft, but a layer far off is an error either way.
-    assert!(Compared { alone: same.clone(), swapped: Some(1), through: wrong }.passes());
+    assert!(Compared { alone: same.clone(), swapped: Some(1), logits: 0.0, through: wrong }.passes());
     let off = |by: f32| { let mut c = same.clone(); c.layers[4] = by as f64; c };
-    assert!(Compared { alone: same.clone(), swapped: Some(1), through: off(0.2) }.passes());
-    assert!(!Compared { alone: same.clone(), swapped: Some(1), through: off(0.3) }.passes() && !Compared { alone: off(0.2), swapped: Some(0), through: same.clone() }.passes());
+    assert!(Compared { alone: same.clone(), swapped: Some(1), logits: 0.0, through: off(0.2) }.passes());
+    // Candidates that are the recorded ones with other logits are an error too.
+    assert!(!Compared { alone: same.clone(), swapped: Some(0), logits: 1.0, through: same.clone() }.passes());
+    assert!(!Compared { alone: same.clone(), swapped: Some(1), logits: 0.0, through: off(0.3) }.passes() && !Compared { alone: off(0.2), swapped: Some(0), logits: 0.0, through: same.clone() }.passes());
 }
 
 #[test]
@@ -547,6 +594,19 @@ fn candidates_may_differ_only_at_the_cutoff() {
     let twice = [(314, 11.5625), (25, 11.0), (440, 9.625), (440, 9.625)];
     assert_eq!(swapped(&want, &twice), None, "a candidate twice in place of the one at the cutoff");
     assert_eq!(swapped(&twice, &twice), None);
+}
+
+/// A head that is wrong by a constant factor keeps every candidate.
+#[test]
+fn doubled_logits_fail_the_recorded_comparison() {
+    let want = [(314, 11.5625), (25, 11.0), (440, 9.625), (313, 9.5625)];
+    let doubled = want.map(|(id, v)| (id, 2.0 * v));
+    assert_eq!(swapped(&want, &doubled), Some(0));
+    assert_eq!(logit_error(&want, &doubled), 1.0);
+    // One BF16 step of the largest passes, a token in only one list is not compared, and NaN fails.
+    let step = [(314, 11.625), (25, 11.0), (440, 9.625), (256, 9.5625)];
+    assert!(logit_error(&want, &step) > 0.0 && logit_error(&want, &step) <= LOGIT_TOL);
+    assert_eq!(logit_error(&want, &[(314, f32::NAN)]), f64::INFINITY);
 }
 
 /// A recorded draft that no selector could have chosen is an error, not a near tie.
@@ -571,12 +631,65 @@ fn a_recorded_block_the_drafter_cannot_run_is_refused() {
         (Run { context: 0, ..good }, "1 to 2048 positions"),
         (Run { context: 2049, ..good }, "1 to 2048 positions"),
         (Run { start: 100, ..good }, "none before 0"),
+        (Run { rows: 5, context: 100, ..good }, "reads the 2047 positions before 5000, and the context has 100"),
+        (Run { context: 2046, ..good }, "the context has 2046"),
+        (Run { start: 2000, context: 1999, ..good }, "reads the 2000 positions before 2000"),
         (Run { start: u32::MAX - 3, ..good }, "last position"),
         (Run { start: s.max_pos - 7, ..good }, "last position"),
         (Run { anchor: 248_320, ..good }, "248320 tokens"),
     ] {
         let e = bad.check(&s).expect_err(names).to_string();
         assert!(e.contains(names), "{bad:?}: {e}");
+    }
+    // Every position the window reaches is enough.
+    for (start, context) in [(5000, 2047), (100, 100), (1, 1)] { assert!(Run { start, context, ..good }.check(&s).is_ok()); }
+}
+
+/// The error of a recording names the block. The fixture's bytes count up, so its table of runs has to be written over.
+#[test]
+fn a_recording_with_too_little_context_is_refused_naming_the_block() {
+    let open = |context: i64| {
+        let dir = common::write_hybrid("drafter-recording", &json!({}), &[("runs".into(), "I64", vec![5])], &[]);
+        let file = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "safetensors")).unwrap();
+        let mut b = std::fs::read(&file).unwrap();
+        let at = b.len() - 40;
+        b.truncate(at);
+        b.extend([5, 5000, context, 1, 0].iter().flat_map(|v: &i64| v.to_le_bytes()));
+        std::fs::write(&file, b).unwrap();
+        Recording::open(&dir, &spec()).map(|r| r.runs)
+    };
+    assert_eq!(open(2048).unwrap(), [Run { rows: 5, start: 5000, context: 2048, seed: 1, anchor: 0 }]);
+    let e = format!("{:#}", open(100).unwrap_err());
+    assert!(e.contains("rows: 5, start: 5000, context: 100") && e.contains("the context has 100"), "{e}");
+}
+
+/// The context of the block compared last, for the next one if it has the same.
+#[derive(Default)]
+struct Kept(Option<((u64, u32, u32), Cache)>);
+
+impl Kept {
+    fn of(&mut self, run: &Run, build: impl FnOnce() -> Cache) -> &Cache {
+        if self.0.as_ref().is_none_or(|(key, _)| *key != run.context_key()) { self.0 = Some((run.context_key(), build())); }
+        &self.0.as_ref().unwrap().1
+    }
+}
+
+#[test]
+fn a_context_is_reused_only_for_the_same_seed_positions_and_length() {
+    let (s, w) = small(8);
+    let first = Run { rows: 5, start: 20, context: 12, seed: 7, anchor: 3 };
+    let build = |r: &Run| {
+        let mut c = Cache::new(&s, 24);
+        dref::context(&s, &w, &taps(r.seed, (r.context * s.tap_width()) as usize), r.start - r.context, &mut c).unwrap();
+        c
+    };
+    let mut kept = Kept::default();
+    kept.of(&first, || build(&first));
+    kept.of(&Run { rows: 8, anchor: 4, ..first }, || panic!("the same context was built twice"));
+    for next in [Run { start: 21, ..first }, Run { context: 11, ..first }, Run { seed: 8, ..first }] {
+        kept.of(&first, || build(&first));
+        let own = build(&next);
+        assert!(kept.of(&next, || build(&next)).k == own.k && own.k != build(&first).k, "{next:?}");
     }
 }
 
@@ -600,14 +713,13 @@ fn the_reference_agrees_with_the_recorded_blocks() {
     let ring = DrafterPlan::new(s, &target(TARGET, Bf16Storage::default())).unwrap().ring;
     let h = s.hidden as usize;
     let mut failed = vec![];
-    let mut kept: Option<(u64, Cache)> = None;
+    let mut kept = Kept::default();
     for (i, run) in rec.runs.iter().enumerate() {
-        if kept.as_ref().is_none_or(|(seed, _)| *seed != run.seed) {
+        let cache = kept.of(run, || {
             let mut cache = Cache::new(s, ring);
             dref::context(s, &w, &rec.taps(s, i).unwrap(), run.start - run.context, &mut cache).unwrap();
-            kept = Some((run.seed, cache));
-        }
-        let cache = &kept.as_ref().unwrap().1;
+            cache
+        });
         let mut cache = Cache { ring, k: cache.k.clone(), v: cache.v.clone() };
         let tokens = std::iter::once(run.anchor).chain((1..run.rows).map(|_| s.mask_token));
         let x: Vec<u16> = tokens.flat_map(|t| embed[t as usize * h..][..h].to_vec()).collect();
@@ -621,11 +733,12 @@ fn the_reference_agrees_with_the_recorded_blocks() {
         }).collect();
         let hidden = dref::round(&dref::rmsnorm(alone.last().unwrap(), w.get("norm").unwrap(), s.rms_eps));
         let rows = &want.hidden[h..];
-        let kept = dref::candidates(s, rows, &head);
-        let swapped = want.candidates.iter().zip(&kept).map(|(w, g)| swapped(w, g)).sum();
+        let own = dref::candidates(s, rows, &head);
+        let swapped = want.candidates.iter().zip(&own).map(|(w, g)| swapped(w, g)).sum();
+        let logits = want.candidates.iter().zip(&own).map(|(w, g)| logit_error(w, g)).fold(0.0, f64::max);
         let fed: Vec<u32> = dref::choose(s, &w, &want.candidates, rows, run.anchor).unwrap().iter().map(|c| c.token).collect();
-        let c = Compared { alone: compare(s, &want, &alone, &hidden, &fed), swapped, through: compare(s, &want, &block.layers, &block.hidden, &drafts) };
-        println!("rows {} start {:>5} context {:>4}: each layer alone {}, {:?} candidates swapped{}", run.rows, run.start, run.context, c.alone, c.swapped, if c.passes() { "" } else { " FAIL" });
+        let c = Compared { alone: compare(s, &want, &alone, &hidden, &fed), swapped, logits, through: compare(s, &want, &block.layers, &block.hidden, &drafts) };
+        println!("rows {} start {:>5} context {:>4}: each layer alone {}, {:?} candidates swapped, logits within {:.4}{}", run.rows, run.start, run.context, c.alone, c.swapped, c.logits, if c.passes() { "" } else { " FAIL" });
         println!("rows {} start {:>5} context {:>4}: run through      {}", run.rows, run.start, run.context, c.through);
         if !c.passes() { failed.push(i); }
     }
@@ -695,9 +808,9 @@ fn no_drafter_kernel_may_load_a_buffer_of_the_pass_before_it_waits() {
     assert!(src.contains("\ndflash_block_append(bf16* qkv,") && src.contains(" bf16* residual, bf16* __restrict__ normed) {"));
 }
 
-/// A replayed graph is not checked on the host, so the kernels that write the cache check the position they read.
+/// A replayed graph is not checked on the host, so the kernels that index the cache check the position they read.
 #[test]
-fn the_kernels_that_write_the_cache_check_the_position_on_the_device() {
+fn the_kernels_that_index_the_cache_check_the_position_on_the_device() {
     let (p, g, _) = generated();
     let src = &g.files[0].1;
     assert!(src.contains(&format!("constexpr int MAX_POS = {};", p.max_pos)));
@@ -707,6 +820,25 @@ fn the_kernels_that_write_the_cache_check_the_position_on_the_device() {
         assert!(at("pdl_entry();") < at("if (!has_positions(*start, gridDim.y)) return;"), "{}", k.entry);
         assert!(at("has_positions") < at("(k_cache)[at]"), "{}", k.entry);
     }
+    for rows in 2..=8 {
+        let body = sparkforge::codegen::kernel_body(src, &format!("dflash_attn_m{rows}")).unwrap();
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("attention at {rows} rows has no {s}"));
+        let check = at("if (!has_positions(*start, ROWS)) return;");
+        assert!(at("pdl_entry();") < check && check < at("qkv +") && check < at("_cache"), "{rows} rows");
+    }
+}
+
+/// Every load from a table the anchor indexes is behind a test of the token.
+#[test]
+fn the_kernels_that_look_up_the_anchor_check_it_on_the_device() {
+    let (p, g, _) = generated();
+    let src = &g.files[0].1;
+    assert!(src.contains(&format!("VOCAB = {};\nconstexpr float EPS", p.spec.vocab)));
+    let body = |e: &str| sparkforge::codegen::kernel_body(src, e).unwrap();
+    assert_eq!(body("dflash_embed").matches("(embedding)").count(), 1);
+    assert!(body("dflash_embed").contains("if (has_token(token)) e = reinterpret_cast<const uint4*>(embedding)"));
+    assert_eq!(body("dflash_select").matches("(predecessors").count(), 1);
+    assert!(body("dflash_select").contains("bool known = has_token(before);") && body("dflash_select").contains("if (known) unpack8(reinterpret_cast<const uint4*>(predecessors"));
 }
 
 #[test]

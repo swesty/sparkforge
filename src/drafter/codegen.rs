@@ -53,13 +53,17 @@ constexpr int H = @H@, HV = H / 8, LAYERS = @LAYERS@, HEADS = @HEADS@, KVH = @KV
 constexpr int RING = @RING@, WINDOW = @WINDOW@, QKV = (HEADS + 2 * KVH) * HD, KV = KVH * HD;
 constexpr int CONV_GROUPS = @CONV_GROUPS@, CONV_GROUP = H / CONV_GROUPS;
 constexpr int MAX_POS = @MAX_POS@;
+constexpr int VOCAB = @VOCAB@;
 constexpr float EPS = @EPS@f;
 static_assert(H % 256 == 0 && HV <= 1024 && CONV_GROUP % 8 == 0, "one thread per 8 channels, in whole warps");
 static_assert(HEADS % 8 == 0 && KVH % 8 == 0, "the append kernels take 8 heads a block");
 }
-// Whether `rows` rows from position `start` are ones the model has. The kernels that write the cache check the
+// Whether `rows` rows from position `start` are ones the model has. The kernels that index the cache check the
 // position they read: a replayed graph has no host check, and a slot is the position modulo RING.
 __device__ __forceinline__ bool has_positions(int start, int rows) { return start >= 0 && start <= dflash_ns::MAX_POS - rows; }
+// Whether the anchor read from the device has a row in the token tables. One that has none counts as a row of zeros, so
+// the drafts mean nothing but are still tokens.
+__device__ __forceinline__ bool has_token(int token) { return token >= 0 && token < dflash_ns::VOCAB; }
 __device__ __forceinline__ float bf(bf16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ bf16 rn(float v) { return __float2bfloat16(v); }
 __device__ __forceinline__ uint4 pack8(const float* f) {
@@ -197,7 +201,8 @@ dflash_embed(const bf16* __restrict__ embedding, const int* anchor, const bf16* 
   pdl_entry();
   __shared__ float red[32];
   const int token = blockIdx.x == 0 ? *anchor : @MASK@;
-  const uint4 e = reinterpret_cast<const uint4*>(embedding)[(size_t)token * HV + threadIdx.x];
+  uint4 e = make_uint4(0, 0, 0, 0);
+  if (has_token(token)) e = reinterpret_cast<const uint4*>(embedding)[(size_t)token * HV + threadIdx.x];
   const size_t at = (size_t)blockIdx.x * HV + threadIdx.x;
   reinterpret_cast<uint4*>(residual)[at] = e;
   float f[8], wf[8]; unpack8(e, f);
@@ -279,6 +284,7 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
   using namespace dflash_attn_ns;
   constexpr int ROWS = @ROWS@, Q = GROUP * ROWS;
   pdl_entry();
+  if (!has_positions(*start, ROWS)) return;
   __shared__ __align__(16) bf16 qs[Q][HD];
   __shared__ __align__(16) bf16 vs[TILE][HD];
   __shared__ __align__(16) float sc[TILE][Q];  // a tile's scores, then their softmax weights
@@ -291,6 +297,7 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
   if (tid < Q) m[tid] = LOWEST;
   const int anchor = *start, first = max(0, anchor + 1 - WINDOW), end = anchor + ROWS;
   const int chunk = (end - first + SPLITS - 1) / SPLITS, t0 = first + split * chunk, t1 = min(end, t0 + chunk);
+  const int shared = anchor + ROWS - WINDOW;  // the first position that every row sees
   float acc[Q], l = 0.f;  // l: the summed weights of query row tid, held here so that three blocks fit an SM
 #pragma unroll
   for (int g = 0; g < Q; ++g) acc[g] = 0.f;
@@ -327,7 +334,7 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
       for (int i = tid; i < TILE * (HD / 8); i += @THREADS@) {
         const int key_at = i / (HD / 8), v = i % (HD / 8), t = base + key_at;
         uint4 x = make_uint4(0, 0, 0, 0);
-        if (t < t1) x = reinterpret_cast<const uint4*>(v_cache + ((size_t)(t % RING) * KVH + kvh) * HD)[v];
+        if (t < t1 && t >= shared) x = reinterpret_cast<const uint4*>(v_cache + ((size_t)(t % RING) * KVH + kvh) * HD)[v];
         reinterpret_cast<uint4*>(vs[key_at])[v] = x;
       }
     }
@@ -373,6 +380,14 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
         acc[g] += p.x * v; acc[g + 1] += p.y * v; acc[g + 2] += p.z * v; acc[g + 3] += p.w * v;
       }
     }
+    // The positions before `shared`, at most ROWS - 1, were zeros above: a weight of 0 does not clear a NaN value, so
+    // each is added only to the rows that see it.
+#pragma unroll 1
+    for (int t = base; t < min(t1, shared); ++t) {
+      const float v = bf(v_cache[((size_t)(t % RING) * KVH + kvh) * HD + tid]);
+#pragma unroll
+      for (int g = 0; g < Q; ++g) if (t >= anchor + g / GROUP + 1 - WINDOW) acc[g] += sc[t - base][g] * v;
+    }
     __syncthreads();
   }
   const size_t at = ((size_t)kvh * SPLITS + split) * MAX_Q;
@@ -397,6 +412,7 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
   constexpr int ROWS = @ROWS@, Q = GROUP * ROWS, NB = (Q + 7) / 8, MB = (Q + 15) / 16;
   static_assert(TILE == 64 && @THREADS@ == 128 && HD == 128, "a warp takes 16 keys and 32 channels");
   pdl_entry();
+  if (!has_positions(*start, ROWS)) return;
   __shared__ __align__(16) bf16 qs[NB * 8][HD];  // rows Q and up are never read back
   __shared__ __align__(16) bf16 vs[TILE][HD];
   __shared__ __align__(16) float sc[MB * 16][TILE];  // a query row's scores, then its BF16 weights in the first half
@@ -410,6 +426,7 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
   if (tid < Q) m[tid] = LOWEST;
   const int anchor = *start, first = max(0, anchor + 1 - WINDOW), end = anchor + ROWS;
   const int chunk = (end - first + SPLITS - 1) / SPLITS, t0 = first + split * chunk, t1 = min(end, t0 + chunk);
+  const int shared = anchor + ROWS - WINDOW;  // the first position that every row sees
   float acc[MB][4][4], l = 0.f;  // l: the summed weights of query row lane * 4 + warp
 #pragma unroll
   for (int b = 0; b < MB; ++b)
@@ -436,7 +453,7 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
       for (int i = tid; i < TILE * (HD / 8); i += @THREADS@) {
         const int key_at = i / (HD / 8), v = i % (HD / 8), t = base + key_at;
         uint4 x = make_uint4(0, 0, 0, 0);
-        if (t < t1) x = reinterpret_cast<const uint4*>(v_cache + ((size_t)(t % RING) * KVH + kvh) * HD)[v];
+        if (t < t1 && t >= shared) x = reinterpret_cast<const uint4*>(v_cache + ((size_t)(t % RING) * KVH + kvh) * HD)[v];
         reinterpret_cast<uint4*>(vs[key_at])[v] = x;
       }
 #pragma unroll
@@ -503,6 +520,22 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
 #pragma unroll
         for (int j = 0; j < 4; ++j) mma16(acc[b][j], a.x, z.x, a.y, z.y, lo[j], hi[j]);
       }
+    }
+    // The positions before `shared`, at most ROWS - 1, were zeros above: a weight of 0 does not clear a NaN value, so
+    // each is added only to the rows that see it.
+#pragma unroll 1
+    for (int t = base; t < min(t1, shared); ++t) {
+      const bf16* v = v_cache + ((size_t)(t % RING) * KVH + kvh) * HD + warp * 32 + q4 * 8;
+#pragma unroll
+      for (int b = 0; b < MB; ++b)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int g = b * 16 + g8 + (e >> 1) * 8;
+          if (g >= Q || t < anchor + g / GROUP + 1 - WINDOW) continue;
+          const float w = bf(reinterpret_cast<const bf16*>(sc[g])[t - base]);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) acc[b][j][e] += w * bf(v[(e & 1) * 4 + j]);
+        }
     }
     __syncthreads();
   }
@@ -647,6 +680,7 @@ dflash_select(const int* ids, const float* values, const bf16* hidden,
   __shared__ float score[K];
   const int cand = threadIdx.x >> 5, lane = threadIdx.x & 31;
   int before = *anchor;
+  bool known = has_token(before);  // the drafts after it are candidates, which all are tokens
 #pragma unroll 1
   for (int d = 0; d < count; ++d) {
     const int token = ids[d * K + cand];
@@ -655,8 +689,8 @@ dflash_select(const int* ids, const float* values, const bf16* hidden,
     for (int i = 0; i < ITERS; ++i) {
       const int v = i * LANES + lane;
       if (v < RANK / 8) {
-        float a[8], h[8], b[8];
-        unpack8(reinterpret_cast<const uint4*>(predecessors + (size_t)before * RANK)[v], a);
+        float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, h[8], b[8];
+        if (known) unpack8(reinterpret_cast<const uint4*>(predecessors + (size_t)before * RANK)[v], a);
         unpack8(reinterpret_cast<const uint4*>(hidden + (size_t)d * RANK)[v], h);
         unpack8(reinterpret_cast<const uint4*>(successors + (size_t)token * RANK)[v], b);
 #pragma unroll
@@ -672,7 +706,7 @@ dflash_select(const int* ids, const float* values, const bf16* hidden,
       const int id = ids[d * K + c];
       if (score[c] > top || (score[c] == top && id < best)) { top = score[c]; best = id; }
     }
-    before = best;
+    before = best; known = true;
     if (threadIdx.x == 0) drafts[d] = best;
     __syncthreads();
   }
@@ -699,7 +733,7 @@ pub fn generate(p: &DrafterPlan, t: &Target) -> Generated {
     }
     let (rows, window, hv) = (MAX_BLOCK_ROWS, s.window, s.hidden / 8);
     src += &fill(HELPERS, &[("CONV_GROUPS", s.conv_groups().to_string()), ("H", s.hidden.to_string()), ("LAYERS", s.layers.to_string()),
-        ("HEADS", s.heads.to_string()), ("KVH", s.kv_heads.to_string()), ("RING", p.ring.to_string()), ("WINDOW", window.to_string()), ("MAX_POS", p.max_pos.to_string()), ("EPS", format!("{:e}", s.rms_eps))]);
+        ("HEADS", s.heads.to_string()), ("KVH", s.kv_heads.to_string()), ("RING", p.ring.to_string()), ("WINDOW", window.to_string()), ("MAX_POS", p.max_pos.to_string()), ("VOCAB", s.vocab.to_string()), ("EPS", format!("{:e}", s.rms_eps))]);
     let inv_freq = crate::qsa::inv_freq(s.rope_theta, s.head_dim).iter().map(|f| format!("{f:e}f")).collect::<Vec<_>>().join(", ");
     src += &fill(CONTEXT, &[("STREAMS", p.streams.to_string()), ("TAPS", s.taps.len().to_string()), ("INV_FREQ", inv_freq)]);
     add("dflash_tap".into(), [window, 1, 1], hv, 0, TAP_ARGS);

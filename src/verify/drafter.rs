@@ -6,7 +6,7 @@ use super::{time_us_pdl_reset, time_us_rotated, Evictor, Opts};
 use crate::codegen::Generated;
 use crate::drafter::pass::{arm, launch, Arg, Half, Launch, Memory, Pass, Step};
 use crate::drafter::plan::DrafterPlan;
-use crate::drafter::recorded::{compare, swapped, Compared, Recording, Run};
+use crate::drafter::recorded::{compare, logit_error, swapped, Compared, Recording, Run};
 use crate::drafter::reference::{self as dref, Weights};
 use crate::drafter::weights::{layout, DrafterCheckpoint};
 use crate::fp4::{quantize_weight_rows, weight_global_scale, Operands};
@@ -27,8 +27,10 @@ use std::sync::Arc;
 const NAN: u16 = 0x7fc0;
 /// Selector scores this close may rank either way in the kernel's f32.
 const SCORE_ROUNDING: f64 = 1e-4;
-/// A block well past the first wrap of the ring, with its whole window filled.
+/// Where most blocks start, if the ring has wrapped by then and the positions reach that far ([`far`]).
 const POSITION: u32 = 5000;
+/// Rows before and after the token tables that no kernel may read.
+const GUARD: usize = 1;
 /// Overlapped passes compared at each block size: a kernel that reads too early does so only on some runs.
 const OVERLAPPED_RUNS: u32 = 3;
 
@@ -82,6 +84,13 @@ fn in_place(step: Step, buffer: &str) -> bool {
     matches!((step, buffer), (Step::Tap, "taps") | (_, "k_cache" | "v_cache") | (Step::BlockAppend(_), "qkv") | (Step::ConvOut(..), "residual"))
 }
 
+/// The most positions one context of `p` appends.
+fn longest(p: &DrafterPlan) -> u32 { p.spec.window.min(p.max_pos) }
+
+/// A position past the first wrap of the ring with a whole window before it and one after it, as far as the
+/// model has positions.
+fn far(p: &DrafterPlan) -> u32 { POSITION.max(2 * p.ring).min(p.max_pos - longest(p)) }
+
 /// A drafter with random weights on the device, its host copy, and the target's `lm_head` and embedding.
 struct Bench<'a> {
     plan: &'a DrafterPlan,
@@ -91,9 +100,14 @@ struct Bench<'a> {
     pass: Pass<'a>,
     weights: Weights,
     head: Head,
+    /// As the device holds it, so it may be no token.
     anchor: u32,
     /// Embeddings of the anchor and mask tokens.
     embedded: [Vec<u16>; 2],
+    /// The two tables the anchor indexes, embeddings and predecessors, between their guard rows.
+    tables: [CudaSlice<u8>; 2],
+    /// Where a block starts unless the case says otherwise.
+    position: u32,
     buffers: BTreeMap<&'static str, CudaSlice<u8>>,
     /// The device weights, kept allocated.
     _held: Vec<CudaSlice<u8>>,
@@ -136,6 +150,9 @@ impl Head {
 
 fn span(s: &CudaStream, b: &CudaSlice<u8>) -> Span { Span { ptr: b.device_ptr(s).0, bytes: b.len() as u64 } }
 
+/// `b` without `guard` bytes at each end.
+fn inside(s: &CudaStream, b: &CudaSlice<u8>, guard: usize) -> Span { Span { ptr: span(s, b).ptr + guard as u64, bytes: (b.len() - 2 * guard) as u64 } }
+
 /// Random weights of the sizes a checkpoint has: matrices keep their output near 1, the attention's norms
 /// spread its scores over several units, and the selector's codebooks move its choice.
 fn random_weights(s: &DrafterSpec, rng: &mut Rng) -> Weights {
@@ -156,7 +173,8 @@ fn random_weights(s: &DrafterSpec, rng: &mut Rng) -> Weights {
 fn packed_head(p: &Plan) -> bool { p.gemv.iter().any(|g| g.linear == "lm_head" && g.bf12) }
 
 impl<'a> Bench<'a> {
-    /// Random weights, and an embedding table of which only the rows a block reads are set.
+    /// Random weights, and an embedding table of which only the rows a block reads are set. The anchor is the last
+    /// token that is not the mask.
     fn random(plan: &'a DrafterPlan, g: &'a Generated, engine: &'a Engine, p: &Plan, tg: &'a Generated, target: &'a Engine, rng: &mut Rng) -> Result<Self> {
         let s = engine.stream();
         let spec = &plan.spec;
@@ -164,28 +182,33 @@ impl<'a> Bench<'a> {
         let weights = random_weights(spec, rng);
         let mut head = rng.bf16_scaled(vocab * h, (3.0 / h as f32).sqrt());
         if packed_head(p) { crate::bf12::plant_escapes(&mut head, vocab, h); }
-        let mut table = s.alloc_zeros::<u8>(vocab * h * 2)?;
-        let anchor = spec.vocab - 1;
+        let mut table = s.alloc_zeros::<u8>((vocab + 2 * GUARD) * h * 2)?;
+        let anchor = spec.vocab - if spec.mask_token == spec.vocab - 1 { 2 } else { 1 };
         let embedded = [rng.bf16(h), rng.bf16(h)];
         for (token, row) in [anchor, spec.mask_token].into_iter().zip(&embedded) {
-            let at = token as usize * h * 2;
+            let at = (GUARD + token as usize) * h * 2;
             s.memcpy_htod(&bytes(row), &mut table.slice_mut(at..at + h * 2))?;
         }
-        let mut b = Self::new(plan, g, engine, p, tg, target, weights, head, table)?;
+        let mut b = Self::new(plan, g, engine, p, tg, target, weights, head, table, GUARD)?;
         b.embedded = embedded;
         b.set_anchor(anchor)?;
         Ok(b)
     }
 
+    /// `table` holds the embedding between `guard` rows on each side.
     #[allow(clippy::too_many_arguments)]
     fn new(plan: &'a DrafterPlan, g: &'a Generated, engine: &'a Engine, p: &Plan, tg: &'a Generated, target: &'a Engine,
-           weights: Weights, head: Vec<u16>, table: CudaSlice<u8>) -> Result<Self> {
+           weights: Weights, head: Vec<u16>, table: CudaSlice<u8>, guard: usize) -> Result<Self> {
         let s = engine.stream().clone();
         let (h, vocab) = (plan.spec.hidden as usize, plan.spec.vocab as usize);
         let mut held = vec![];
         let mut keep = |b: CudaSlice<u8>| { let at = span(&s, &b); held.push(b); at };
         let mut spans = BTreeMap::new();
-        for (name, v) in &weights.0 {
+        let rank = plan.spec.selector_rank as usize;
+        let before = vec![0; guard * rank];
+        let predecessors = s.memcpy_stod(&bytes(&[&before, weights.get("predecessors")?, &before].concat()))?;
+        spans.insert("predecessors".to_string(), inside(&s, &predecessors, guard * rank * 2));
+        for (name, v) in weights.0.iter().filter(|(n, _)| *n != "predecessors") {
             spans.insert(name.clone(), keep(s.memcpy_stod(&bytes(v))?));
         }
         let head = Head::new(plan, p, head)?;
@@ -208,9 +231,9 @@ impl<'a> Bench<'a> {
         for b in &plan.buffers {
             buffers.insert(b.name, s.alloc_zeros::<u8>(b.bytes as usize)?);
         }
-        let memory = Memory { weights: spans, buffers: buffers.iter().map(|(n, b)| (*n, span(&s, b))).collect(), embedding: keep(table), head: head_spans, head_scratch };
+        let memory = Memory { weights: spans, buffers: buffers.iter().map(|(n, b)| (*n, span(&s, b))).collect(), embedding: inside(&s, &table, guard * h * 2), head: head_spans, head_scratch };
         let pass = Pass::new(plan, g, tg, memory)?;
-        Ok(Self { plan, s, engine, target, pass, weights, head, anchor: 0, embedded: [vec![], vec![]], buffers, _held: held, worst: vec![] })
+        Ok(Self { plan, s, engine, target, pass, weights, head, anchor: 0, embedded: [vec![], vec![]], tables: [table, predecessors], position: far(plan), buffers, _held: held, worst: vec![] })
     }
 
     fn set_anchor(&mut self, anchor: u32) -> Result<()> {
@@ -306,7 +329,8 @@ impl<'a> Bench<'a> {
                 out
             }
             Step::Embed => {
-                let x: Vec<u16> = (0..rows).flat_map(|r| self.embedded[(r > 0) as usize].clone()).collect();
+                let anchor = if self.anchor < s.vocab { self.embedded[0].clone() } else { vec![0; h] };
+                let x: Vec<u16> = [anchor, self.embedded[1].repeat(rows - 1)].concat();
                 vec![normed(&x, lw(0, "input_norm")?), Out::bits("residual", 0, &x)]
             }
             Step::Deltas(layer, part) => gemv(lw(layer, &format!("{}_conv_deltas", half(part)))?, u(s.conv_deltas()), &self.bf16("normed", rows * h)?, "deltas"),
@@ -403,19 +427,16 @@ impl<'a> Bench<'a> {
         Ok(self.s.synchronize()?)
     }
 
-    /// 0 if the drafts follow the f64 path from the candidates on the device. The path may part from it
-    /// where two scores are within f32 rounding.
+    /// 0 if each draft is the best of its candidates on the device after the draft before it, or within f32
+    /// rounding of the best.
     fn selected(&self, drafts: u32) -> Result<f64> {
         let s = self.spec();
         let (d, k) = (drafts as usize, s.top_k as usize);
         let (ids, logits, got) = (self.words("candidate_ids", d * k)?, self.words("candidate_logits", d * k)?, self.words("drafts", d)?);
         let candidates: Vec<Vec<(u32, f32)>> = ids.chunks(k).zip(logits.chunks(k)).map(|(i, l)| i.iter().zip(l).map(|(&i, &l)| (i, f32::from_bits(l))).collect()).collect();
         let hidden = self.bf16("selector_hidden", d * s.selector_rank as usize)?;
-        let want = dref::select(s, &candidates, &hidden, self.weights.get("predecessors")?, self.weights.get("successors")?, self.anchor);
-        Ok(match want.iter().zip(&got).find(|(w, &g)| w.token != g) {
-            Some((w, _)) if w.margin == 0.0 || w.margin > SCORE_ROUNDING => f64::INFINITY,
-            _ => 0.0,
-        })
+        let wrong = dref::misselected(s, &candidates, &hidden, self.weights.get("predecessors")?, self.weights.get("successors")?, self.anchor, &got, SCORE_ROUNDING);
+        Ok(if wrong.is_some() { f64::INFINITY } else { 0.0 })
     }
 
     /// Runs `launches` one by one and notes each kernel's worst error under `case`.
@@ -438,8 +459,7 @@ impl<'a> Bench<'a> {
     }
 
     /// Fills layer caches `layers` as a block at `start` finds them: random keys and values at the
-    /// positions `keys`, NaN keys everywhere else. A value is NaN only at a position that no row of
-    /// the block may read; at one that some rows skip it is huge, since its weight of 0 clears that.
+    /// positions `keys`, and NaN everywhere else.
     fn fill_cache(&mut self, rng: &mut Rng, layers: Range<u32>, keys: Range<u32>, start: u32) -> Result<()> {
         let s = self.spec();
         let (kv, ring) = (s.kv_dim() as usize, self.plan.ring);
@@ -447,13 +467,10 @@ impl<'a> Bench<'a> {
         for l in layers {
             let (mut k, mut v) = (vec![NAN; ring as usize * kv], vec![NAN; ring as usize * kv]);
             for pos in first..start {
+                if !keys.contains(&pos) { continue; }
                 let at = (pos % ring) as usize * kv;
-                if keys.contains(&pos) {
-                    k[at..at + kv].copy_from_slice(&rng.bf16_scaled(kv, 3.0));
-                    v[at..at + kv].copy_from_slice(&rng.bf16(kv));
-                } else {
-                    v[at..at + kv].fill(f2bf(1e30));
-                }
+                k[at..at + kv].copy_from_slice(&rng.bf16_scaled(kv, 3.0));
+                v[at..at + kv].copy_from_slice(&rng.bf16(kv));
             }
             let bytes_each = ring as usize * kv * 2;
             self.write("k_cache", l as usize * bytes_each, &bytes(&k))?;
@@ -473,7 +490,7 @@ impl<'a> Bench<'a> {
         self.walk(&launches, shape, start, 0, &format!("{} rows, {} drafts", shape.rows, shape.drafts))
     }
 
-    /// The attention of one layer at `start`, where the keys below row `from`'s window are NaN; rows
+    /// The attention of one layer at `start`, where the keys and values below row `from`'s window are NaN; rows
     /// before `from` may read them and are not compared.
     fn attention_edge(&mut self, rng: &mut Rng, rows: u32, start: u32, from: u32) -> Result<()> {
         let s = self.spec();
@@ -524,11 +541,13 @@ impl<'a> Bench<'a> {
         Ok(taps)
     }
 
-    /// A whole prompt window through the GEMMs, against the same positions appended 8 at a time.
+    /// A whole prompt window through the GEMMs, against the same positions appended 8 at a time. A window of 8 has
+    /// no such prompt: its GEMMs only run a context of one position.
     fn prompt(&mut self, rng: &mut Rng) -> Result<()> {
         let s = self.spec();
-        let (start, step) = (POSITION, MAX_BLOCK_ROWS);
-        let taps = self.context(rng, s.window, start)?;
+        let (start, step, len) = (self.position, MAX_BLOCK_ROWS, longest(self.plan));
+        if len <= step { return Ok(()); }
+        let taps = self.context(rng, len, start)?;
         let whole = [self.read("k_cache")?, self.read("v_cache")?];
         for c in ["k_cache", "v_cache"] { self.poison(c)?; }
         for (i, chunk) in taps.chunks((step * s.tap_width()) as usize).enumerate() {
@@ -608,11 +627,12 @@ impl<'a> Bench<'a> {
         let s = self.spec();
         let taps = rng.bf16((rows * s.tap_width()) as usize);
         self.set("taps", &taps)?;
-        self.fill_cache(rng, 0..s.layers, 0..POSITION, POSITION)?;
-        self.at("context_position", POSITION - rows)?;
-        self.at("position", POSITION)?;
+        let start = self.position;
+        self.fill_cache(rng, 0..s.layers, 0..start, start)?;
+        self.at("context_position", start - rows)?;
+        self.at("position", start)?;
         let caches = [self.read("k_cache")?, self.read("v_cache")?];
-        let pass: Vec<Launch> = self.pass.context(rows, POSITION - rows)?.into_iter().chain(self.pass.draft(BlockShape::new(rows - 1, None)?, POSITION)?).collect();
+        let pass: Vec<Launch> = self.pass.context(rows, start - rows)?.into_iter().chain(self.pass.draft(BlockShape::new(rows - 1, None)?, start)?).collect();
         self.round_state(&caches)?;
         for l in &pass { self.run(l)?; }
         let names: Vec<&'static str> = self.buffers.keys().copied().collect();
@@ -655,7 +675,7 @@ impl<'a> Bench<'a> {
         let s = self.spec();
         let rows = shape.rows;
         let (kv, qkv) = (rng.bf16((rows * 2 * s.kv_dim() * s.layers) as usize), rng.bf16((rows * (s.q_dim() + 2 * s.kv_dim())) as usize));
-        let appends: Vec<Launch> = self.pass.context(rows, POSITION)?.into_iter().chain(self.pass.draft(shape, POSITION)?)
+        let appends: Vec<Launch> = self.pass.context(rows, self.position)?.into_iter().chain(self.pass.draft(shape, self.position)?)
             .filter(|l| matches!(l.step, Step::ContextAppend | Step::BlockAppend(0))).collect();
         ensure!(appends.len() == 2, "a round has two kinds of append");
         let last = (self.plan.max_pos - rows) as i32;
@@ -673,6 +693,68 @@ impl<'a> Bench<'a> {
         }
         Ok(())
     }
+
+    /// Fills the guard rows of both token tables with `rows` times `sign`.
+    fn guard(&mut self, rows: &[Vec<u16>; 2], sign: f32) -> Result<()> {
+        for (table, row) in self.tables.iter_mut().zip(rows) {
+            let row = bytes(&row.iter().map(|&v| f2bf(sign * bf2f(v))).collect::<Vec<_>>());
+            let end = table.len() - row.len();
+            self.s.memcpy_htod(&row, &mut table.slice_mut(..row.len()))?;
+            self.s.memcpy_htod(&row, &mut table.slice_mut(end..))?;
+        }
+        Ok(())
+    }
+
+    /// Whole passes whose anchor on the device is no token: every kernel against the reference, which gives such an
+    /// anchor a row of zeros. The rows beside both tables, where these anchors point, are then negated, and a
+    /// second pass must leave the same bits everywhere.
+    fn stray_anchor(&mut self, rng: &mut Rng) -> Result<()> {
+        let s = self.spec();
+        let (shape, start, token) = (BlockShape::new(4, None)?, self.position, self.anchor);
+        let beside = [s.hidden, s.selector_rank].map(|n| rng.bf16_scaled(n as usize, 100.0));
+        for anchor in [u32::MAX, s.vocab] {
+            self.guard(&beside, 1.0)?;
+            self.set_anchor(anchor)?;
+            self.fill_cache(rng, 0..s.layers, 0..start, start)?;
+            self.at("position", start)?;
+            let launches = self.pass.draft(shape, start)?;
+            let case = format!("anchor {} on the device", anchor as i32);
+            self.walk(&launches, shape, start, 0, &case)?;
+            let names: Vec<&'static str> = self.buffers.keys().copied().collect();
+            let want = names.iter().map(|n| self.read(n)).collect::<Result<Vec<_>>>()?;
+            self.guard(&beside, -1.0)?;
+            for l in &launches { self.run(l)?; }
+            let mut same = true;
+            for (n, w) in names.iter().zip(&want) { same &= self.read(n)? == *w; }
+            self.note("draft pass", &format!("{case}, other rows beside the tables"), &[], if same { 0.0 } else { f64::INFINITY });
+        }
+        self.set_anchor(token)
+    }
+
+    /// Whole passes whose position on the device is not one of the model's must leave the cache as it was, and
+    /// attention's split outputs too: its kernels write those last, so they returned before reading the cache. The
+    /// drafts must still be tokens, since the engine looks up their embeddings.
+    fn stray_position(&mut self, rng: &mut Rng) -> Result<()> {
+        let s = self.spec();
+        let start = self.position;
+        self.fill_cache(rng, 0..s.layers, 0..start, start)?;
+        let caches = [self.read("k_cache")?, self.read("v_cache")?];
+        // The attention of 5 rows runs on the CUDA cores and that of 8 on the tensor cores.
+        for rows in [5, MAX_BLOCK_ROWS] {
+            let shape = BlockShape::new(rows - 1, None)?;
+            let launches = self.pass.draft(shape, start)?;
+            for at in [i32::MAX - 5, i32::MIN + 5, (self.plan.max_pos - rows) as i32 + 1] {
+                self.round_state(&caches)?;
+                self.write("position", 0, &at.to_le_bytes())?;
+                for l in &launches { self.run(l)?; }
+                let kept = [self.read("k_cache")?, self.read("v_cache")?] == caches;
+                let returned = ["attn_stats", "attn_parts"].into_iter().map(|n| Ok(self.read(n)?.iter().all(|&b| b == 0xff))).collect::<Result<Vec<_>>>()? == [true; 2];
+                let tokens = self.words("drafts", shape.drafts as usize)?.iter().all(|&t| t < s.vocab);
+                self.note("draft pass", &format!("{rows} rows, position {at} on the device"), &[], if kept && returned && tokens { 0.0 } else { f64::INFINITY });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Every check, then with `--bench` the times. `target` and `tg` are the target model's module, for its `lm_head`.
@@ -682,22 +764,28 @@ pub fn run(plan: &DrafterPlan, g: &Generated, engine: &Engine, p: &Plan, tg: &Ge
     let mut rng = Rng(o.seed | 1);
     let mut b = Bench::random(plan, g, engine, p, tg, target, &mut rng)?;
     let rng = &mut rng;
-    for rows in [1, MAX_BLOCK_ROWS, plan.spec.window] { b.taps(rng, rows)?; }
-    // From just before the ring wraps.
-    let wrap = 2 * plan.ring - 3;
+    let (longest, start) = (longest(plan), b.position);
+    for rows in [1, MAX_BLOCK_ROWS, longest] { b.taps(rng, rows)?; }
+    // From just before the ring wraps, if the model has positions there.
+    let some = longest.min(100);
+    let wrap = (2 * plan.ring - 3).min(plan.max_pos - some.max(MAX_BLOCK_ROWS));
     for rows in 2..=MAX_BLOCK_ROWS { b.context(rng, rows, wrap)?; }
-    for rows in [1, 100] { b.context(rng, rows, wrap)?; }
+    for rows in [1, some] { b.context(rng, rows, wrap)?; }
     b.prompt(rng)?;
-    for rows in 2..=MAX_BLOCK_ROWS { b.block(rng, BlockShape::new(rows - 1, None)?, POSITION)?; }
-    b.block(rng, BlockShape::new(4, Some(MAX_BLOCK_ROWS))?, POSITION)?;
-    b.block(rng, BlockShape::new(1, Some(MAX_BLOCK_ROWS))?, POSITION)?;
+    for rows in 2..=MAX_BLOCK_ROWS { b.block(rng, BlockShape::new(rows - 1, None)?, start)?; }
+    b.block(rng, BlockShape::new(4, Some(MAX_BLOCK_ROWS))?, start)?;
+    b.block(rng, BlockShape::new(1, Some(MAX_BLOCK_ROWS))?, start)?;
     for rows in 2..=MAX_BLOCK_ROWS {
-        for start in [0, 1, 100, plan.spec.window - 1, plan.spec.window, wrap] { b.attention_edge(rng, rows, start, 0)?; }
-        for from in 1..rows { b.attention_edge(rng, rows, POSITION, from)?; }
+        for at in [0, 1, 100, plan.spec.window - 1, plan.spec.window, wrap] {
+            if at <= plan.max_pos - rows { b.attention_edge(rng, rows, at, 0)?; }
+        }
+        for from in 1..rows { b.attention_edge(rng, rows, start, from)?; }
     }
     for rows in 2..=MAX_BLOCK_ROWS { b.overlapped(rng, g, tg, rows)?; }
     b.ties(rng)?;
     b.refusal(rng)?;
+    b.stray_anchor(rng)?;
+    b.stray_position(rng)?;
     let rows = Rows::default();
     for (kernel, case, covers, err) in std::mem::take(&mut b.worst) {
         rows.push(Row { kernel: kernel.clone(), case: case.clone(), err, us: None, gbs: None, covers: covers.clone(), skipped: false });
@@ -742,7 +830,7 @@ pub fn recorded(plan: &DrafterPlan, g: &Generated, p: &Plan, tg: &Generated, ck:
     unsafe { engine.ctx().disable_event_tracking() };
     let read = |t| -> Result<Vec<u8>> { let mut v = vec![]; big.read_into(t, &mut v)?; Ok(v) };
     let table = engine.stream().memcpy_stod(&read(table)?)?;
-    let mut b = Bench::new(plan, g, &engine, p, tg, &target, Weights::read(ck)?, halves(&read(head)?), table)?;
+    let mut b = Bench::new(plan, g, &engine, p, tg, &target, Weights::read(ck)?, halves(&read(head)?), table, 0)?;
     rec.runs.iter().enumerate().map(|(i, &run)| {
         for c in ["k_cache", "v_cache"] { b.poison(c)?; }
         b.set("taps", &rec.taps(s, i)?)?;
@@ -774,12 +862,13 @@ pub fn recorded(plan: &DrafterPlan, g: &Generated, p: &Plan, tg: &Generated, ck:
         let k = s.top_k as usize;
         let kept = b.words("candidate_ids", (rows - 1) * k)?.into_iter().zip(b.words("candidate_logits", (rows - 1) * k)?.into_iter().map(f32::from_bits)).collect::<Vec<_>>();
         let swapped = want.candidates.iter().zip(kept.chunks(k)).map(|(w, g)| swapped(w, g)).sum();
+        let logits = want.candidates.iter().zip(kept.chunks(k)).map(|(w, g)| logit_error(w, g)).fold(0.0, f64::max);
         let words = |f: fn(&(u32, f32)) -> u32| want.candidates.iter().flatten().flat_map(|c| f(c).to_le_bytes()).collect::<Vec<u8>>();
         b.write("candidate_ids", 0, &words(|c| c.0))?;
         b.write("candidate_logits", 0, &words(|c| c.1.to_bits()))?;
         for x in choose { b.run(x)?; }
         let alone = compare(s, &want, &layers, &hidden, &b.words("drafts", rows - 1)?);
-        Ok(Recorded { run, result: Compared { alone, swapped, through } })
+        Ok(Recorded { run, result: Compared { alone, swapped, logits, through } })
     }).collect()
 }
 
@@ -821,13 +910,14 @@ impl Bench<'_> {
     fn times(&mut self, rng: &mut Rng, ev: &Evictor, g: &Generated, tg: &Generated, cuda_include: &str) -> Result<Vec<Row>> {
         let mut out = vec![];
         let s = self.spec();
-        self.fill_cache(rng, 0..s.layers, 0..POSITION, POSITION)?;
-        self.at("position", POSITION)?;
-        self.at("context_position", POSITION)?;
-        let taps = rng.bf16((s.window * s.tap_width()) as usize);
+        let (start, len) = (self.position, longest(self.plan));
+        self.fill_cache(rng, 0..s.layers, 0..start, start)?;
+        self.at("position", start)?;
+        self.at("context_position", start)?;
+        let taps = rng.bf16((len * s.tap_width()) as usize);
         self.set("taps", &taps)?;
         let row = |kernel: String, case: String, us: f64, bytes: f64| Row { covers: vec![kernel.clone()], kernel, case: format!("{case}, {:.2} MB", bytes / 1e6), err: 0.0, us: Some(us), gbs: Some(bytes / us / 1e3), skipped: false };
-        let state = self.s.memcpy_stod(&bytes(&rng.bf16((s.window * self.plan.streams * s.hidden) as usize)))?;
+        let state = self.s.memcpy_stod(&bytes(&rng.bf16((len * self.plan.streams * s.hidden) as usize)))?;
         let tap = |b: &Self, rows: u32| -> Result<Row> {
             let taps = (0..s.taps.len() as u32).map(|t| b.pass.tap(span(&b.s, &state), t, rows)).collect::<Result<Vec<_>>>()?;
             let f = b.func(&taps[0])?;
@@ -839,7 +929,7 @@ impl Bench<'_> {
         let staged = Engine::load(&other, cuda_include).context("compiling the drafter's GEMVs with the other staging")?;
         for rows in 2..=MAX_BLOCK_ROWS {
             let shape = BlockShape::new(rows - 1, None)?;
-            let pass: Vec<Launch> = self.pass.context(rows, POSITION)?.into_iter().chain(self.pass.draft(shape, POSITION)?).collect();
+            let pass: Vec<Launch> = self.pass.context(rows, self.position)?.into_iter().chain(self.pass.draft(shape, self.position)?).collect();
             // Leaves every buffer as a pass does.
             for l in &pass { self.run(l)?; }
             out.push(tap(self, rows)?);
@@ -869,11 +959,11 @@ impl Bench<'_> {
             let label = format!("{rows} rows, {} launches, {:.0} MB, {:.1} ms at 262.6 GB/s", pass.len(), bytes / 1e6, bytes / 262.6e6);
             out.push(Row { kernel: "draft pass".into(), case: label, err: 0.0, us: Some(us), gbs: Some(bytes / us / 1e3), covers: vec![], skipped: false });
         }
-        out.push(tap(self, s.window)?);
-        let prompt = self.pass.context(s.window, POSITION)?;
+        out.push(tap(self, len)?);
+        let prompt = self.pass.context(len, start)?;
         for l in &prompt {
             let us = time_us_rotated(&self.s, ev, 5, |_| unsafe { launch(&self.s, self.func(l)?, l) })?;
-            out.push(row(l.entry.clone(), format!("{} positions", s.window), us, self.bytes_read(l, BlockShape { rows: s.window, drafts: 0 })));
+            out.push(row(l.entry.clone(), format!("{len} positions"), us, self.bytes_read(l, BlockShape { rows: len, drafts: 0 })));
         }
         Ok(out)
     }

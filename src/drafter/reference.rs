@@ -122,19 +122,41 @@ pub struct Choice {
 /// The selector's greedy path from `anchor`. Position i scores each candidate b as its logit plus
 /// the sum over the rank of `predecessors[a] hidden[i] successors[b]`, where a is the token chosen
 /// before it; equal scores go to the lowest id.
+/// An anchor outside the vocabulary has a row of zeros, as in the kernel.
 pub fn select(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32) -> Vec<Choice> {
-    let rank = s.selector_rank as usize;
     let mut before = anchor;
-    candidates.iter().zip(hidden.chunks(rank)).map(|(row, h)| {
-        let a = &predecessors[before as usize * rank..][..rank];
-        let mut scored: Vec<(u32, f64)> = row.iter().map(|&(id, logit)| {
-            let b = &successors[id as usize * rank..][..rank];
-            (id, logit as f64 + (0..rank).map(|r| bf2f(a[r]) as f64 * bf2f(h[r]) as f64 * bf2f(b[r]) as f64).sum::<f64>())
-        }).collect();
-        scored.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+    candidates.iter().zip(hidden.chunks(s.selector_rank as usize)).map(|(row, h)| {
+        let scored = ranked(s, row, h, predecessors, successors, before);
         before = scored[0].0;
         Choice { token: before, margin: scored.get(1).map_or(f64::INFINITY, |n| scored[0].1 - n.1) }
     }).collect()
+}
+
+/// One position's candidates with their scores after the token `before`, best first.
+fn ranked(s: &DrafterSpec, row: &[(u32, f32)], hidden: &[u16], predecessors: &[u16], successors: &[u16], before: u32) -> Vec<(u32, f64)> {
+    let rank = s.selector_rank as usize;
+    let a = if before < s.vocab { &predecessors[before as usize * rank..][..rank] } else { &vec![0; rank] };
+    let mut scored: Vec<(u32, f64)> = row.iter().map(|&(id, logit)| {
+        let b = &successors[id as usize * rank..][..rank];
+        (id, logit as f64 + (0..rank).map(|r| bf2f(a[r]) as f64 * bf2f(hidden[r]) as f64 * bf2f(b[r]) as f64).sum::<f64>())
+    }).collect();
+    scored.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+    scored
+}
+
+/// The first of the drafts `got` that no selector whose scores are within `tol` of these could have chosen, each
+/// scored after the draft that `got` holds before it. Exactly equal scores leave no choice: the lowest id.
+#[allow(clippy::too_many_arguments)]
+pub fn misselected(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32], tol: f64) -> Option<usize> {
+    let mut before = anchor;
+    candidates.iter().zip(hidden.chunks(s.selector_rank as usize)).enumerate().find_map(|(d, (row, h))| {
+        let scored = ranked(s, row, h, predecessors, successors, before);
+        let (best, top) = scored[0];
+        let score = got.get(d).and_then(|g| scored.iter().find(|c| c.0 == *g)).map(|c| c.1);
+        let fits = score.is_some_and(|v| got[d] == best || (v < top && top - v <= tol));
+        before = *got.get(d)?;
+        (!fits).then_some(d)
+    }).or_else(|| (got.len() < candidates.len()).then_some(got.len()))
 }
 
 /// The drafter's packed weights as BF16 bits, by the names of `weights::layout`.

@@ -151,8 +151,8 @@ fn buffers(s: &DrafterSpec, ring: u32, attn: &DrafterAttnPlan) -> Vec<Buffer> {
         bf16("context", w, s.hidden),
         bf16("context_normed", w, s.hidden),
         bf16("context_kv", w, 2 * s.kv_dim() * s.layers),
-        // Cosines and sines of the rows being appended: a context's, or a block's, which may be longer than the window.
-        bf16("rotary", w.max(r), s.head_dim),
+        // Cosines and sines of the rows being appended: a context's, or a block's.
+        bf16("rotary", w, s.head_dim),
         bf16("residual", r, s.hidden),
         bf16("normed", r, s.hidden),
         bf16("deltas", r, s.conv_deltas()),

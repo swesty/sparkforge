@@ -180,6 +180,7 @@ impl DrafterSpec {
         ensure!(self.top_k <= 32 && self.top_k <= self.vocab, "selector_top_k {} is above the 32 candidates the selector kernels keep", self.top_k);
         ensure!(self.mask_token < self.vocab, "mask_token_id {} is outside the vocabulary of {}", self.mask_token, self.vocab);
         ensure!(!self.taps.is_empty() && self.taps.windows(2).all(|w| w[0] < w[1]), "dflash_config.target_layer_ids {:?} is not an increasing list", self.taps);
+        ensure!(self.window >= MAX_BLOCK_ROWS, "the drafter config's sliding_window {} is shorter than a block of {MAX_BLOCK_ROWS} rows, and every row must see the whole block", self.window);
         // Element counts are 32-bit in the plan and in the kernels.
         let (rows, window) = (MAX_BLOCK_ROWS, ("sliding_window", self.window.max(2 * MAX_BLOCK_ROWS)));
         let (heads, taps) = (2 * self.head_dim, self.taps.len() as u32);
