@@ -9,6 +9,7 @@ pub mod codegen;
 pub mod candidate;
 pub mod cursor;
 pub mod config;
+pub mod drafter;
 pub mod hc_prefill;
 pub mod input_prefill;
 pub mod inventory;

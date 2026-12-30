@@ -122,10 +122,17 @@ Every row has the one-row kernel's bits:
 | µs | 1,523 | 1,436 | 1,560 | 1,579 | 1,558 | 1,626 | 1,698 |
 | GB/s | 235 | 249 | 229 | 227 | 229 | 220 | 211 |
 
-At 2 to 4 rows it loads one K tile per group, at 5 to 8 four. Four-tile kernels took 1,478, 1,468 and 1,569 µs at 2 to 4 rows
-in another run (probes:runs/2026-12-29-SHA-781-head4-existing-kernels-bench), and kernels that did not change moved up to 3%
-between the two runs, so whether one tile helps at 2 to 4 rows is open. Decision experiment: both forms in one process
-(probes:SHA-781-draft-head/head_pair.cu).
+Those kernels loaded one K tile per group at 2 to 4 rows and four at 5 to 8. SHA-884 changed them to two, except at
+4 rows, where one stays, after alternating launches of all three forms in one process (mean µs; measured:
+probes:SHA-781-draft-head/pair-2026-12-29.txt, repeated in two more processes). At 4 rows the whole DFlash2 pass agrees:
+68 ± 9 µs faster with one tile (measured: probes:runs/2026-12-29-SHA-884-pass-pairs). `verify` then gives 1,438, 1,460, 1,476,
+1,527, 1,546, 1,561 and 1,599 µs at 2 to 8 rows (measured: probes:runs/2026-12-29-SHA-884-head4-pr-bench).
+
+| M | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| 4 tiles | 1,480 | 1,435 | 1,443 | 1,517 | 1,536 | 1,561 | 1,559 | 1,653 |
+| 2 tiles | 1,420 | 1,440 | 1,438 | 1,524 | 1,543 | 1,552 | 1,563 | 1,559 |
+| 1 tile | 1,425 | 1,503 | 1,451 | 1,475 | 1,555 | 1,557 | 1,586 | 1,572 |
 
 **Timer changed in SHA-1341 (2026-12-25):** the times behind the two tables below read up to 12% too fast, but the
 M = 1 and M = 5 kernels of a row err by similar amounts, so most percentages move by under 2 points, less than their
