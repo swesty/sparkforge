@@ -108,6 +108,12 @@ impl Rows {
         self.rows.borrow_mut().push(row);
     }
 
+    /// The rows alone, for a caller that ran some checks and not the whole of `verify`: nothing says
+    /// which kernels no row covered.
+    pub fn take(self) -> Vec<Row> {
+        self.rows.into_inner()
+    }
+
     /// The microseconds of the last timed row pushed for `kernel`, if any.
     pub fn us(&self, kernel: &str) -> Option<f64> {
         self.rows.borrow().iter().rev().find_map(|r| (r.kernel == kernel).then_some(r.us).flatten())
@@ -284,7 +290,7 @@ pub fn token_estimate_us(p: &Plan, rows: &[Row]) -> Option<f64> {
 /// GEMV width variant `verify` timed, times its launches per token, plus per MoE layer the width
 /// router and the width F9 layer (timed at the recorded routes' U), against the same kernels at
 /// M = 1 run for M single-token steps (the `moe layer` row for the MoE: router and F9 layer,
-/// PDL-chained). Kernels without width variants (attention, the GDN recurrence, norms, gathers)
+/// PDL-chained), plus the GDN recurrence per GDN layer. Kernels without width variants (attention, norms, gathers)
 /// are in neither sum. The width F9 layer computes the shared expert, as the `moe layer` row does,
 /// so with it the standalone shared-expert GEMVs ([`MIXED_LAYER_SHARED`]) are in neither sum either.
 #[derive(Debug, Clone, PartialEq)]
@@ -341,6 +347,12 @@ pub fn width_step_estimates(p: &Plan, rows: &[Row]) -> Vec<WidthStep> {
             m1_us += m as f64 * layers * one;
             kernels += 1;
             u = Some(crate::moe::recorded_u(m as usize) as u32);
+        }
+        if p.gdn_widths.iter().any(|w| w.rows == m) {
+            let (Some(w), Some(one)) = (t.get(format!("gdn_recurrence_m{m}").as_str()), t.get("gdn_recurrence")) else { continue };
+            width_us += per_token("gdn_recurrence") * w;
+            m1_us += m as f64 * per_token("gdn_recurrence") * one;
+            kernels += 1;
         }
         if kernels > 0 {
             out.push(WidthStep { rows: m, u, width_us, m1_us, kernels });
@@ -399,7 +411,7 @@ pub fn rows_off_note(what: &str, off: &[usize], width: usize) -> Option<String> 
 /// The report line of `w`.
 pub fn width_step_line(w: &WidthStep) -> String {
     let u = w.u.map_or(String::new(), |u| format!(", MoE at U = {u} (recorded routes)"));
-    format!("verify step at width {}, sum of isolated times of the {} widened kernel classes{u}: {:.2} ms against {:.2} ms for {} single-token steps of the same kernels ({:.2}x); attention, the GDN recurrence and norms not included",
+    format!("verify step at width {}, sum of isolated times of the {} widened kernel classes{u}: {:.2} ms against {:.2} ms for {} single-token steps of the same kernels ({:.2}x); attention and norms not included",
         w.rows, w.kernels, w.width_us / 1e3, w.m1_us / 1e3, w.rows, w.m1_us / w.width_us)
 }
 
