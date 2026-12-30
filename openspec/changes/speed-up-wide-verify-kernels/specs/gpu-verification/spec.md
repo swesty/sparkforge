@@ -31,6 +31,15 @@ run on random tokens and on the crafted inputs of the `gdn_recurrence` check. A 
 - **WHEN** a width-5 kernel applies four log entries when three tokens were accepted
 - **THEN** the check fails and names the kernel, width 5 and accepted count 3
 
+### Requirement: The log a recurrence pass leaves is checked for every accepted count
+
+For every accepted count from 0 to M, `verify` SHALL compare the log that a `gdn_recurrence_m<M>` launch leaves after applying that many updates bitwise with the log
+that a launch of the same tokens from the same state leaves with nothing to apply. A failure SHALL name the kernel, the width and the count.
+
+#### Scenario: An old log kept
+- **WHEN** a width-5 kernel writes its log only when no tokens were accepted
+- **THEN** the check fails and names the kernel, width 5 and each accepted count from 1 to 5
+
 ### Requirement: The routers are timed on scores that do not tie
 
 With `--bench`, `moe_router` and every `moe_router_m<M>` SHALL be timed on weights and activations whose logits differ, so the top-k works on as many

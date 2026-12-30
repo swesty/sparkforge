@@ -276,3 +276,12 @@ fn a_recurrence_that_folds_one_update_too_many_fails() {
     assert!(bad.iter().any(|b| b.starts_with("gdn_recurrence_m5: STATE WRONG AT ACCEPTED COUNT 3 OF WIDTH 5")), "{bad:?}");
     assert!(recurrence_problems(&fx().g, &fx().e, 5).is_empty());
 }
+
+#[test]
+fn a_recurrence_that_keeps_the_old_log_after_accepted_tokens_fails() {
+    let write = "if (lane == 0) log[LOG_D";
+    let (g, e) = broken(write, "if (lane == 0 && __ldcg(accepted) == 0) log[LOG_D", WIDTHS.len());
+    let bad = recurrence_problems(&g, &e, 5);
+    let want: Vec<String> = (1..=5).map(|j| format!("gdn_recurrence_m5: LOG WRONG AFTER ACCEPTED COUNT {j} OF WIDTH 5 (random)")).collect();
+    assert_eq!(bad, want);
+}

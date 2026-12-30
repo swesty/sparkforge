@@ -42,7 +42,8 @@ pub fn edges(sh: &Shape) -> Vec<Operands> {
 
 /// Runs a pass of `width` tokens and then, for every count of them accepted, the fold alone and a pass
 /// of `next` tokens. Returns what differs from chained one-token launches, naming the kernel and the
-/// row or the count.
+/// row or the count. The first pass's log is checked by folding it, the second's against a launch with
+/// nothing to apply.
 pub fn differences(g: &Generated, e: &Engine, d: &GdnPlan, width: u32, next: u32, o: &Operands) -> Result<Vec<String>> {
     let (sh, s) = (shape(d), e.stream());
     let (rows, vd) = (sh.in_rows(), sh.vd());
@@ -92,6 +93,10 @@ pub fn differences(g: &Generated, e: &Engine, d: &GdnPlan, width: u32, next: u32
         if !same_bits(&s.memcpy_dtov(&st)?, want) { bad.push(format!("{}: STATE WRONG AT ACCEPTED COUNT {j} OF WIDTH {width} ({})", names[1], o.name)); }
         let r = off(&y, &chain(want, 1, next as usize)?.0);
         if !r.is_empty() { bad.push(format!("{}: ROWS {r:?} WRONG AFTER ACCEPTED COUNT {j} OF WIDTH {width} ({})", names[1], o.name)); }
+        // The log it leaves: a launch of the same tokens from that state with nothing to apply writes the same entries.
+        let (st, fresh) = (s.memcpy_stod(want)?, s.memcpy_stod(&logged)?);
+        pass(second, 1, &st, &fresh, 0)?;
+        if !same_bits(&s.memcpy_dtov(&l2)?, &s.memcpy_dtov(&fresh)?) { bad.push(format!("{}: LOG WRONG AFTER ACCEPTED COUNT {j} OF WIDTH {width} ({})", names[1], o.name)); }
     }
     Ok(bad)
 }
@@ -116,7 +121,7 @@ impl Ctx<'_> {
             let on = format!("on random tokens and {} crafted ones", edges.len());
             let (head, err) = (format!("M {}, {} value heads, {} B of log a token: ", w.rows, d.value_heads, w.log_token_bytes), |b: &[String]| if b.is_empty() { 0.0 } else { f64::INFINITY });
             let mut case = head.clone() + &if bad.is_empty() {
-                format!("every row, and the state the next pass stores {from} (and after a width-{largest} pass), has the bits of chained launches {on}")
+                format!("every row, and the state the next pass stores {from} (and after a width-{largest} pass), has the bits of chained launches {on}; the log that pass leaves is right too")
             } else { bad.join("; ") };
             let folded = if fold.is_empty() { format!("the state {from} has the bits of chained launches {on}, and the log is unchanged") } else { fold.join("; ") };
             self.push("gdn_state_fold", head + &folded, err(&fold), None, 0.0);
