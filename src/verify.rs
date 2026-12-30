@@ -2546,7 +2546,9 @@ impl Ctx<'_> {
     /// selected positions past the query's, the full width cut short by a -1 in the middle (the
     /// list ends at its first -1), and the full width again with K and V one byte past an aligned
     /// base, which takes the kernel's byte path (codex-review fp:91209686e711). With `--bench`,
-    /// microseconds at the full width, K/V warm in L2.
+    /// microseconds at the full width, K/V warm in L2. The tensor-core form (SHA-1315) also runs
+    /// its multi-row entry, `qsa_sparse_attention_rows`, when generated, as a row of its own: each
+    /// row against the reference, and bit for bit against the one-row kernel on the same row.
     fn qsa_attention(&mut self) -> Result<()> {
         use crate::qsa;
         let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
@@ -2569,6 +2571,12 @@ impl Ctx<'_> {
         let mut dsel = s.alloc_zeros::<i32>(width)?;
         let mut dpos = s.alloc_zeros::<i32>(1)?;
         let mut dout = s.alloc_zeros::<u16>(h * d)?;
+        // The tensor-core form's split partials and counters, for its largest launch.
+        let tc = k.args == crate::codegen::QSA_TC_ARGS;
+        let (rows_max, extra) = crate::codegen::qsa_tc_scratch_rows(self.p);
+        let part_bytes = crate::codegen::qsa_tc_partial_bytes(rows_max, kv as u32, h as u32, d as u32, qi.width + extra);
+        let mut dpart = s.alloc_zeros::<u8>(part_bytes as usize)?;
+        let mut dcnt = s.alloc_zeros::<u32>(rows_max as usize * kv)?;
         // Distinct positions in [0, positions), in random order.
         let mut shuffled: Vec<i32> = (0..positions as i32).collect();
         for i in (1..shuffled.len()).rev() {
@@ -2599,7 +2607,9 @@ impl Ctx<'_> {
             let mut b = s.launch_builder(f);
             b.arg(&dq).arg(&dp).arg(&dsel).arg(&dpos);
             if *offset { b.arg(&kview).arg(&vview); } else { b.arg(&dk).arg(&dv); }
-            unsafe { b.arg(&mut dout).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+            b.arg(&mut dout);
+            if tc { b.arg(&mut dpart).arg(&mut dcnt); }
+            unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
             let want = qsa::sparse_attention(&q, &projection, selected, *pos, &keys, &values, h, kv, d);
             let e = max_err_scaled(&to_f32(&s.memcpy_dtov(&dout)?), &want);
             let live = selected.iter().take_while(|&&x| x >= 0).filter(|&&x| x as usize <= *pos).count();
@@ -2611,16 +2621,82 @@ impl Ctx<'_> {
             s.memcpy_htod(&full, &mut dsel)?;
             s.memcpy_htod(&[positions as i32 - 1], &mut dpos)?;
             Some(time_us(&s, 200, |_| {
-                unsafe {
-                    s.launch_builder(f).arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout)
-                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
-                };
+                let mut b = s.launch_builder(f);
+                b.arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout);
+                if tc { b.arg(&mut dpart).arg(&mut dcnt); }
+                unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
                 Ok(())
             })?)
         } else { None };
         // Bytes: each KV head's selected K and V rows once, queries, gates, output, selection.
         self.push("qsa_sparse_attention", format!("{h} q / {kv} kv heads x {d}: {}", what.join(", ")), err, us,
             (width * kv * d * 2 + h * d * 2 * 3 + width * 4) as f64);
+        // The verify pass's rows in one launch: rows at consecutive positions, each with its own
+        // selection, laid out at the strides the kernel was generated for. With `--bench`, the
+        // launch against as many one-row launches, K/V warm in L2.
+        if let Some((kr, fr)) = kernel(self.g, self.e, "qsa_sparse_attention_rows") {
+            let [qrow, prow, srow, posrow] = crate::codegen::qsa_tc_row_strides(self.p)
+                .context("qsa_sparse_attention_rows without row strides")?.map(|x| x as usize);
+            let rows = kr.grid[2] as usize;
+            let qs = self.rng.bf16(rows * qrow);
+            let ps = self.rng.bf16(rows * prow);
+            let (mut sels, mut poss) = (vec![-1i32; rows * srow], vec![0i32; rows * posrow]);
+            for r in 0..rows {
+                let pos = positions - rows + r;
+                let mut all: Vec<i32> = (0..=pos as i32).collect();
+                for i in (1..all.len()).rev() {
+                    all.swap(i, (rng.next_u64() % (i as u64 + 1)) as usize);
+                }
+                sels[r * srow..r * srow + width].copy_from_slice(&all[..width]);
+                poss[r * posrow] = pos as i32;
+            }
+            let (dqs, dps, dsels, dposs) = (s.memcpy_stod(&qs)?, s.memcpy_stod(&ps)?, s.memcpy_stod(&sels)?, s.memcpy_stod(&poss)?);
+            let mut dall = s.alloc_zeros::<u16>(rows * qrow)?;
+            let mut b = s.launch_builder(fr);
+            b.arg(&dqs).arg(&dps).arg(&dsels).arg(&dposs).arg(&dk).arg(&dv).arg(&mut dall).arg(&mut dpart).arg(&mut dcnt);
+            unsafe { b.launch(cfg(kr.grid, kr.block, kr.dyn_smem))? };
+            let all = s.memcpy_dtov(&dall)?;
+            let (mut same, mut e_rows) = (true, 0f64);
+            for r in 0..rows {
+                let (qv, pv, sv) = (dqs.slice(r * qrow..), dps.slice(r * prow..), dsels.slice(r * srow..));
+                let pp = dposs.slice(r * posrow..);
+                let mut b = s.launch_builder(f);
+                b.arg(&qv).arg(&pv).arg(&sv).arg(&pp).arg(&dk).arg(&dv).arg(&mut dout);
+                if tc { b.arg(&mut dpart).arg(&mut dcnt); }
+                unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                let one = s.memcpy_dtov(&dout)?;
+                let got = &all[r * qrow..r * qrow + h * d];
+                same &= one.as_slice() == got;
+                let want = qsa::sparse_attention(&qs[r * qrow..r * qrow + h * d], &ps[r * prow..(r + 1) * prow],
+                    &sels[r * srow..r * srow + width], positions - rows + r, &keys, &values, h, kv, d);
+                e_rows = e_rows.max(max_err_scaled(&to_f32(got), &want));
+            }
+            let mut case = format!("{rows} rows at positions {}..{}, each its own selection: {e_rows:.1e}, {}", positions - rows, positions - 1,
+                if same { "bit for bit as one-row launches" } else { "DIFFERS FROM one-row launches" });
+            let us = if self.o.bench {
+                let one = time_us(&s, 200, |_| {
+                    for r in 0..rows {
+                        let (qv, pv, sv) = (dqs.slice(r * qrow..), dps.slice(r * prow..), dsels.slice(r * srow..));
+                        let pp = dposs.slice(r * posrow..);
+                        let mut b = s.launch_builder(f);
+                        b.arg(&qv).arg(&pv).arg(&sv).arg(&pp).arg(&dk).arg(&dv).arg(&mut dout);
+                        if tc { b.arg(&mut dpart).arg(&mut dcnt); }
+                        unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                    }
+                    Ok(())
+                })?;
+                let all = time_us(&s, 200, |_| {
+                    let mut b = s.launch_builder(fr);
+                    b.arg(&dqs).arg(&dps).arg(&dsels).arg(&dposs).arg(&dk).arg(&dv).arg(&mut dall).arg(&mut dpart).arg(&mut dcnt);
+                    unsafe { b.launch(cfg(kr.grid, kr.block, kr.dyn_smem))? };
+                    Ok(())
+                })?;
+                case += &format!("; {rows} one-row launches {one:.1} us");
+                Some(all)
+            } else { None };
+            self.push("qsa_sparse_attention_rows", case, if same { e_rows } else { f64::INFINITY }, us,
+                (rows * (width * kv * d * 2 + h * d * 2 * 3 + width * 4)) as f64);
+        }
         Ok(())
     }
 
