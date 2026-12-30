@@ -113,20 +113,32 @@ See proposal.md (Why). The numbers below come from the research recorded in the 
    - Both are off by default. A target-numerics option (MXFP8 HC) must pass the precision gate on the reference set (decision 10). It must pass every correctness limit, and its mean and 99th-percentile absolute logprob difference may exceed the checkpoint-precision engine's own figures by at most 10%. Otherwise it reports FAIL and stays off. The baseline is the checkpoint-precision engine, not zero, because the reference engine itself differs from sparkforge by kernel rounding. A draft-only option (truncated head) can't change greedy output, so it reports acceptance instead.
 
 10. **Correctness gates.**
-   - **Per-layer golden diff:** activations dumped teacher-forced from a 4-layer side engine of the fleet stack, compared with the engine's per-layer output.
-   - **Reference set:** checked into the repo as token ids: the 4 fleet A/B prompts plus 16 chat transcripts, 256 target tokens each.
-   - **Noise floor, measured once:** two fleet-engine runs on the reference set that differ only in kernel rounding (the comparison behind the fleet's 96.5–97.1% top-1 band [obs]). It records:
-     - per-layer activation error, from the side engine: the relative RMS ‖engine − reference‖₂ / ‖reference‖₂ at each layer boundary, pooled over every prompt of the set (squared differences summed over the set's positions, over squared reference values summed). The largest element's error, max|d| / max|r|, is reported for information only;
+   - **Reference (SHA-1225):** Hugging Face transformers' own `qwen4_exp` modules (5.26.0, the harness's pinned version), run one decoder layer at a time from the checkpoint's dequantized weights with float32 activations. All 48 layers are compared, and it fits beside the serving lane.
+     - *Why not the fleet engine:* it decodes with the serving formats. At one row its routed experts take NVFP4 activations and its projections MXFP8 activations, and the lane rounds the BF16 `lm_head` to MXFP8. sparkforge's decode keeps BF16 activations and the BF16 `lm_head`, which is the arithmetic the model card gives for distillation. The expert formats alone put one layer's expert output 0.10–0.11 rms apart (SHA-1361), so a correct decode would fail.
+     - A fleet dump remains the natural reference for prompt chunks, which do use the serving formats.
+   - **Per-layer golden diff:** the reference's activations at every layer boundary, compared with what the captured decode graph leaves in its arena after each teacher-forced step.
+   - **Reference set:** the harness's fixed prompts (up to 256 tokens) and one of 2,560 tokens, because the indexer leaves nothing out until a prompt passes 2,051 tokens. The held-out set also ends with a 2,560-token prompt. Token ids and checksums are in sparkforge-probes; the activations (about 2 MB per token) are not checked in.
+   - **Noise floor, measured once:** a second run of the same modules with BF16 activations, so the two runs differ only in rounding. It records:
+     - per-layer activation error: the relative RMS ‖engine − reference‖₂ / ‖reference‖₂ at each layer boundary, pooled over every prompt of the set (squared differences summed over the set's positions, over squared reference values summed). The largest element's error, max|d| / max|r|, is reported for information only;
      - top-1 agreement;
      - mean and 99th-percentile absolute logprob difference of the reference tokens;
      - the difference in mean reference-token log-likelihood.
 
      A metric whose measured floor is zero falls back to the repo's verify tolerance (relative error 1/64).
    - **Checkpoint-precision gate:**
-     - top-1 agreement of at least 96.5%, the band's lower edge. Agreement above the band passes.
-     - every other metric at most 1.5 times its noise floor. The log-likelihood term catches errors that keep the argmax, such as a mis-scaled output head.
+     - every error at most 1.5 times its noise floor.
+     - top-1 disagreement at most 1.5 times the floor's: agreement of at least min(96.5%, 1 − 1.5 × (1 − the floor's agreement)). 96.5% is the lower edge of the fleet engine's band, and agreement above it always passes.
+     - mean log-likelihood within 3 standard errors: 3 σ √(Σ 1/Tᵢ) / n, where σ is the floor's RMS logprob difference and Tᵢ the logprobs compared in the judged set's prompt i of n. It catches errors that keep the argmax, such as a mis-scaled output head.
 
      Only a passing run's logprob figures become the baseline for the precision gate (decision 9).
+   - **Why top-1 and the log-likelihood follow the floor's spread (SHA-1247; runs in sparkforge-probes `SHA-1247-gate-limits/`):**
+     - The first gate had a fixed 96.5% top-1 minimum and allowed 1.5 times the floor's own mean log-likelihood difference. Two correct runs of Flash Next agree on only 94.3% of tokens. The mean difference is a signed average that can land near zero by chance, and its limit then did too.
+     - Seven correct runs of Llama 3.2 1B (1,376 positions each) give 210 combinations of reference, floor and engine. The old log-likelihood limit fails 73 of them, by up to 33 times. Three standard errors fail none (worst 0.96 of the limit), and doubling every logit exceeds the limit 353 times. The combinations reuse the same seven runs, so they are not 210 independent trials.
+     - A limit of three standard deviations over prompts, scaled to the set, was the alternative. It fails 10 of the 210, because eight prompts estimate a spread poorly.
+     - The rule assumes that errors at neighbouring positions are independent. Flash Next's floor supports this: its autocorrelation is within ±0.03 at lags 1 to 8. In a simulation with Flash Next's prompt lengths, an engine as noisy as the floor fails the fixed set 0.3% of the time (the old limit: 37%). If errors were equal over runs of 8 positions, it would fail 28% of the time.
+     - Hugging Face's Flash Next with one planted mistake at a time: both correct runs pass (worst figure 0.87 of its limit). One GDN head zeroed, the PLE module left out, RoPE θ 1e6, RMSNorm ε 1e-5, MLP gate and up swapped, and doubled logits all fail, on both sets.
+     - **Known miss:** an indexer budget of 1,024 tokens instead of 2,048 passes. At 2,560 tokens it changes the logprobs about as much as rounding does, so the gate does not check the budget. The limits were not tuned to catch it.
+     - The serving kernels' W4A4 activation rounding fails (layer boundary 1.64 times its limit), so this BF16 reference can't judge an engine path that uses it.
    - **Why the per-layer error is a pooled relative RMS (SHA-1001, measured on spark-5, Llama 3.1 8B, HF oracle run 6368f66b14374120a20ef707d4489a4f, gate at e6863b7):**
      - The largest-element error moves in whole bf16 steps of the largest value, and its floor is one or two such steps, so it put a correct GPU engine at exactly 1.000× its limit (layers 29 and 30).
      - An engine's error grows with position, and so does the floor's (layer 18: 1.25e-2 at positions 1–31, 1.62e-2 at 192–255). With 4 fixed prompts of at most 109 tokens, the correct engine failed 8 held-out prompts of up to 256 tokens by 1.03–1.10×. The fixed set must therefore reach every position the gate judges: four fixed prompts reach the 256-token cut, and a held-out prompt longer than every fixed prompt is refused.
@@ -203,7 +215,7 @@ GPU suffix graph:                          wait for prefix done + copy done → 
 - **[Unread model math: router normalization, indexer compression and scoring, PLE apply, HC SiLU scale, MTP input combination]** → Each kernel ticket starts by reading the fork's source, and the golden diff (M3) catches any misreading before speed is measured.
 - **[A resident PLE table leaves about 10 GiB of margin]** → Start with disk mode. Move to resident only after the guard and a soak run show margin.
 - **[Full-model runs interrupt the experimental serving lane]** → Ask before each stop, use the runbook procedure, and health-check after restart.
-- **[The checkpoint-precision engine misses a 1.5× noise-floor limit for a legitimate reason, such as W8A16 decode against the fleet's MXFP8 activations]** → First match the reference's activation quantization in the affected kernels. If the difference is intended, change the limit through a reviewed change to this spec, with the measured figures. Never widen it silently in code.
+- **[The checkpoint-precision engine misses a 1.5× noise-floor limit for a legitimate reason, such as its FP8 KV cache, which the checkpoint does not ask for]** → First match the reference's formats in the affected kernels. If the difference is intended, change the limit through a reviewed change to this spec, with the measured figures. Never widen it silently in code.
 - **[Distinct experts per verify step are unknown (30–48 assumed)]** → Measure them in M6. The MTP ceiling moves by about 8% across that range.
 
 ## Open Questions

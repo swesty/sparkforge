@@ -1399,4 +1399,141 @@ mod device {
             assert!(text.contains("(300 prompt tokens, token-by-token)"), "{text}");
         });
     }
+
+    /// `generate --serve-steps` drives the decode graph that `generate --token-by-token` runs: the same greedy
+    /// tokens, a second sequence that sees nothing of the first, and the residual stream of an in-process step.
+    #[test]
+    fn the_step_pipe_drives_decode_s_own_graph() {
+        use sparkforge::engine::steps::{boundaries, combine, Boundary};
+        use std::io::Write;
+        // The experts of every layer add something, so no boundary equals another.
+        with_setup("serve_steps", Bf16Storage::Auto, &[0, 1, 2, 3], |setup, prompt| {
+            let prompt = &prompt[..60];
+            let (ids, _) = generate(setup, prompt, &["--token-by-token"]);
+            let forced = [prompt, &ids[..3]].concat();
+            let mut requests = format!("{{\"prefill\": [{}], \"id\": \"0\"}}\n", forced[0]);
+            for (i, token) in forced[1..].iter().enumerate() {
+                requests += &format!("{{\"decode\": {token}, \"activations\": {}, \"id\": \"{:x}\"}}\n", i % 2 == 1, i + 1);
+            }
+            requests += &format!("{{\"prefill\": {prompt:?}, \"id\": \"a\"}}\n{{\"score\": {}, \"id\": \"b\"}}\n", ids[0]);
+            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("generate").arg(setup.dir)
+                .args(["--serve-steps", "--capacity", &CAPACITY.to_string()])
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let feed = std::thread::spawn(move || stdin.write_all(requests.as_bytes()));
+            let out = child.wait_with_output().unwrap();
+            feed.join().unwrap().unwrap();
+            assert!(out.status.success());
+            let answers: Vec<serde_json::Value> = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(answers.len(), forced.len() + 2);
+            let top1 = |i: usize| answers[i]["top1"].as_u64().unwrap() as u32;
+            assert_eq!((0..4).map(|i| top1(prompt.len() - 1 + i)).collect::<Vec<_>>(), ids, "the pipe's tokens and generate's");
+            let [again, score] = [&answers[forced.len()], &answers[forced.len() + 1]];
+            assert_eq!((again["position"].as_u64(), again["top1"].as_u64()), (Some(prompt.len() as u64), Some(u64::from(ids[0]))), "a second sequence");
+            assert_eq!(score["logprob"], answers[prompt.len()]["logprob"], "the first output token's logprob, in both sequences");
+
+            // The same tokens on a graph of this process, whose memory the test can read.
+            let stream = setup.engine.stream().clone();
+            let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            let at = setup.addresses(&stream, &device);
+            // SAFETY: the engine compiled this program, whose memory `device` is.
+            let mut graph = unsafe { DecodeGraph::capture(setup.engine, stream.clone(), setup.bound, setup.memory, device, true) }.unwrap();
+            let last = forced.len() - 1;
+            assert!(!answers[last]["activations"].is_null(), "the last step was asked for its activations");
+            for i in 0..=last {
+                graph.write_header("token", &forced[i].to_le_bytes()).unwrap();
+                graph.write_ple_rows(&setup.gather(&forced[..=i], i..i + 1)).unwrap();
+                // SAFETY: one replay per position, within the capacity.
+                unsafe { graph.replay() }.unwrap();
+                if i == prompt.len() - 1 {
+                    let logits: Vec<f32> = graph.read(LOGITS).unwrap().as_chunks::<2>().0.iter().map(|&b| bf2f(u16::from_le_bytes(b))).collect();
+                    let sum: f64 = logits.iter().map(|&v| f64::from(v).exp()).sum();
+                    let want = f64::from(logits[ids[0] as usize]) - sum.ln();
+                    let got = score["logprob"].as_f64().expect("the score has a logprob");
+                    assert!(want < -1e-6 && (got - want).abs() < 1e-6, "logprob {got}, {want} from this process's logits");
+                }
+            }
+            let mut values = |b: Buffer, n: usize| graph.read(b).unwrap().as_chunks::<2>().0[..n].iter().map(|&b| u16::from_le_bytes(b)).collect::<Vec<_>>();
+            let hidden = setup.spec.hidden as usize;
+            for (i, boundary) in boundaries(setup.bound, setup.spec.layers).unwrap().into_iter().enumerate() {
+                let want = match boundary {
+                    Boundary::Stored(b) => values(b, 4 * hidden),
+                    Boundary::Combined { state, block, injection } => {
+                        assert_eq!(i, 1, "the PLE module is in layer 1");
+                        let host = combine(&values(state, 4 * hidden), &values(block, hidden), &values(injection, 4)).unwrap();
+                        // The device's own sum of the three, from a mixer that is given them.
+                        let mut mixer = setup.bound.launches.iter().find(|l| l.stage == Stage::MixAttention { layer: 2 }).map(|l| Launch { stage: l.stage, kernel: l.kernel, args: l.args.clone(), grid: l.grid, pdl: false }).unwrap();
+                        for (name, buffer) in [("state", state), ("block_output", block), ("injection", injection)] {
+                            mixer.args[mixer.kernel.args.iter().position(|&a| a == name).unwrap()] = buffer;
+                        }
+                        let kept = values(Buffer::Output(mixer.stage, "wide"), 4 * hidden);
+                        // SAFETY: every address is this test's live memory.
+                        unsafe { setup.launch(&stream, &at, &mixer, Round::Nothing) };
+                        let device = values(Buffer::Output(mixer.stage, "wide"), 4 * hidden);
+                        assert!(host == device, "{} of {} combined values differ from the device's", host.iter().zip(&device).filter(|(a, b)| a != b).count(), host.len());
+                        // SAFETY: as above; the next boundary is read from here.
+                        unsafe { upload(&stream, at(Buffer::Output(mixer.stage, "wide")), &kept) };
+                        host
+                    }
+                };
+                let bytes: Vec<u8> = want.iter().flat_map(|v| v.to_le_bytes()).collect();
+                assert!(answers[last]["activations"]["hidden"][i] == sparkforge::serve::base64(&bytes).as_str(), "boundary {i}");
+                assert!(i == 0 || answers[last]["activations"]["hidden"][i] != answers[last]["activations"]["hidden"][i - 1], "boundary {i} repeats the one before");
+            }
+        });
+    }
+
+    /// A step engine made from a graph that has already run starts a sequence of its own, and a token past the
+    /// vocabulary is refused before it takes a position.
+    #[test]
+    fn a_step_engine_starts_clean_and_refuses_a_token_past_the_vocabulary() {
+        use sparkforge::{engine::steps::FlashNextSteps, load_plan::PleReader, serve::StepEngine};
+        with_setup("serve_steps_clean", Bf16Storage::Auto, &[0, 1, 2, 3], |setup, prompt| {
+            let stream = setup.engine.stream().clone();
+            let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            // SAFETY: the engine compiled this program, whose memory `device` is.
+            let mut graph = unsafe { DecodeGraph::capture(setup.engine, stream, setup.bound, setup.memory, device, true) }.unwrap();
+            for _ in 0..3 {
+                graph.write_header("token", &prompt[1].to_le_bytes()).unwrap();
+                // SAFETY: three positions of the memory's capacity.
+                unsafe { graph.replay() }.unwrap();
+            }
+            let mut steps = FlashNextSteps::new(graph, setup.bound, setup.spec, setup.ck, PleReader::with_threads(PleReader::MAX_DEPTH, 1).unwrap()).unwrap();
+            let past = steps.vocab() as u32;
+            assert!(steps.decode(0, past, false).unwrap_err().to_string().contains("past the vocabulary"));
+            let got = (steps.decode(0, prompt[0], false).unwrap().0, steps.logits().unwrap());
+            assert!(steps.prefill(&[prompt[0], past]).unwrap_err().to_string().contains("past the vocabulary"));
+            assert!(got == (steps.prefill(&prompt[..1]).unwrap(), steps.logits().unwrap()), "the used graph's sequence leaked into the engine's");
+        });
+    }
+
+    /// A table read that fails before the step runs leaves the sequence where it was: the same position is
+    /// still the next one. (The checkpoint refuses a file that changed, so this read can't succeed again.)
+    /// The engine's capacity is its memory's.
+    #[test]
+    fn a_failed_table_read_does_not_advance_the_step_engine() {
+        use sparkforge::{engine::steps::FlashNextSteps, load_plan::PleReader, serve::StepEngine};
+        with_setup("serve_steps_read", Bf16Storage::Auto, &[0, 1, 2, 3], |setup, prompt| {
+            let stream = setup.engine.stream().clone();
+            let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            // SAFETY: the engine compiled this program, whose memory `device` is.
+            let graph = unsafe { DecodeGraph::capture(setup.engine, stream, setup.bound, setup.memory, device, true) }.unwrap();
+            let mut steps = FlashNextSteps::new(graph, setup.bound, setup.spec, setup.ck, PleReader::with_threads(PleReader::MAX_DEPTH, 1).unwrap()).unwrap();
+            assert_eq!(steps.capacity(), CAPACITY as usize);
+            assert!(steps.prefill(&vec![1; CAPACITY as usize + 1]).unwrap_err().to_string().contains("no position left"));
+
+            let (first, token) = (&prompt[..20], prompt[20]);
+            steps.prefill(first).unwrap();
+            // This test's own checkpoint, which holds the table.
+            for file in std::fs::read_dir(setup.dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "safetensors")) {
+                std::fs::write(file, []).unwrap();
+            }
+            for _ in 0..2 {
+                let read = steps.decode(20, token, true).unwrap_err().to_string();
+                assert!(!read.contains("a step at position"), "the failed step was counted: {read}");
+            }
+            let skipped = steps.decode(21, token, true).unwrap_err().to_string();
+            assert!(skipped.contains("a step at position 21 after 20 tokens"), "{skipped}");
+        });
+    }
 }

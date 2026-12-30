@@ -88,7 +88,7 @@ The held-out prompts, their activations and logits, and the timed-position refer
 
 ### Requirement: The oracle measures its own noise floor
 
-The correctness gate's limits are multiples of the reference's noise floor, so the oracle SHALL also run the reference twice in ways that differ only in kernel rounding and record the per-layer relative RMS (pooled over the fixed set), top-1 agreement and logprob differences between the two as that model's floor. The fixed set SHALL reach every position a held-out prompt does, since an engine's error grows with position.
+The correctness gate computes its limits from the reference's noise floor, so the oracle SHALL also run the reference twice in ways that differ only in kernel rounding and record the per-layer relative RMS (pooled over the fixed set), top-1 agreement and logprob differences between the two as that model's floor. The fixed set SHALL reach every position a held-out prompt does, since an engine's error grows with position.
 
 #### Scenario: Floor recorded
 - **WHEN** the oracle finishes

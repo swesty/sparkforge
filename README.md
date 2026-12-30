@@ -136,6 +136,9 @@ cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp
   ./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --answers "$t/answers" --json gate.json )   # correctness gate, below
 ```
 
+`--serve-steps` also takes a Flash Next checkpoint: it replays the decode graph that `generate` runs, one forced token at a
+time (prefills too), and reads the layer boundaries out of its arena afterwards, so no kernel is added to the step.
+
 `gate` judges any engine that speaks the step pipe (`generate --serve-steps`, protocol in `src/serve.rs`)
 teacher-forced over an onboarding oracle bundle's prompts. `--requests` prints the request lines: for each prompt,
 a prefill of its first token, then one decode per token with activations, each naming the next token so the engine reports
@@ -146,9 +149,11 @@ can't judge is refused before an engine runs. No request depends on an answer, s
 engine can answer them all from a pipe. `--answers` reads the engine's answers, one line each, and compares its
 top-1 tokens, next-token logprobs and the residual stream at every layer boundary with the oracle's reference.
 The gate never runs the engine: its deadline and exit status belong to whoever runs it, so grade only after every
-command before it succeeds, as the subshell's `set -euo pipefail` above does. It passes when top-1 agreement is at least 96.5% and
-every other metric (per-layer error, mean and p99 absolute logprob difference, mean log-likelihood difference)
-is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. The per-layer error is the relative
+command before it succeeds, as the subshell's `set -euo pipefail` above does. Every limit comes from the
+reference's noise floor, the difference between its two runs. Per-layer error and mean and p99 absolute logprob difference
+may be 1.5 times the floor's (1/64 where that is zero). Top-1 disagreement may be 1.5 times the floor's too, and 96.5% agreement
+always passes. The mean log-likelihood may differ by 3 standard errors: it is a signed average, so the floor's own value
+can be near zero by luck, and its limit is taken from the floor's RMS logprob difference and the judged prompts' lengths instead. The per-layer error is the relative
 RMS `‖engine − reference‖₂ / ‖reference‖₂` over a layer boundary's positions in every prompt of the set together, not the worst prompt's: one prompt's error depends on its content, so a worst-prompt limit is set by the hardest fixed prompt. The largest
 element's error is printed beside it for information only: on bf16 activations it moves in whole steps of the largest
 value, so one rounding flip there can put a correct engine over a limit that is itself one step. It exits 1 on FAIL, and with an error when the transcript

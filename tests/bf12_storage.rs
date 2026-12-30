@@ -551,24 +551,27 @@ fn the_cli_plans_flash_next_in_12_bits_by_default_and_as_stored_with_checkpoint(
     assert_eq!(plan_cli(&["configs/llama-3.1-8b.json"]), plan_cli(&["configs/llama-3.1-8b.json", "--bf16-storage", "checkpoint"]));
 }
 
-/// `generate --serve-steps` (dense BF16, no Flash Next decode) refuses a packing storage option and
-/// accepts no option or an explicit `checkpoint`, as before `auto`; the missing checkpoint fails
-/// after that check.
+/// `generate --serve-steps` on a dense model refuses a packing storage option, which only Flash Next
+/// decode takes, and accepts no option or an explicit `checkpoint`, as before `auto`. The checkpoint
+/// holds one tensor, so an accepted option fails on the missing ones.
 #[cfg(feature = "cuda")]
 #[test]
-fn serve_steps_refuses_only_a_packing_storage_option() {
+fn serve_steps_refuses_a_packing_storage_option_for_a_dense_model() {
+    let config: Value = serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap();
+    let dir = common::write_hybrid("serve_steps_dense", &config, &[("model.embed_tokens.weight".into(), "BF16", vec![2, 2])], &[]);
     let run = |extra: &[&str]| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
-            .args(["generate", "/nonexistent/sparkforge-checkpoint", "--serve-steps"]).args(extra).output().unwrap();
+            .arg("generate").arg(&dir).arg("--serve-steps").args(extra).output().unwrap();
         assert!(!out.status.success());
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
     for storage in ["bf12", "auto"] {
         let e = run(&["--bf16-storage", storage]);
-        assert!(e.contains("--bf16-storage bf12 and auto apply to Flash Next decode, which --serve-steps does not run"), "{storage}: {e}");
+        assert!(e.contains("--bf16-storage bf12 and auto apply to Flash Next decode"), "{storage}: {e}");
     }
     for extra in [&[][..], &["--bf16-storage", "checkpoint"][..]] {
         let e = run(extra);
-        assert!(!e.contains("--bf16-storage") && e.contains("sparkforge-checkpoint"), "{extra:?}: {e}");
+        assert!(!e.contains("--bf16-storage") && e.contains("model."), "{extra:?}: {e}");
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }
