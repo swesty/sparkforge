@@ -119,6 +119,7 @@ impl Staging {
 pub const DIRECT_X_BELOW_CTAS: u32 = 3;
 
 fn is_one(v: &u32) -> bool { *v == 1 }
+fn is_false(v: &bool) -> bool { !*v }
 
 /// How BF16 decode matrices are stored in GPU memory: a run option, since the checkpoint's format
 /// is BF16 either way.
@@ -586,6 +587,10 @@ pub struct MoeLayerPlan {
     pub hidden: u32,
     pub inter: u32,
     pub shared: bool,
+    /// The shared expert is BF16 rather than MXFP8 (the MTP layer, design D10); absent when false,
+    /// so a plan with an MXFP8 shared expert serializes as before.
+    #[serde(skip_serializing_if = "is_false", default)]
+    pub shared_bf16: bool,
     pub warps: u32,
     /// The F9 geometry, for a `MixedFused` layer only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -605,7 +610,7 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     let g = |n: &str| gemv.iter().find(|g| g.linear == n);
     let (gu, dn) = (lin("expert_gate_up")?, lin("expert_down")?);
     let base = |path, shared| MoeLayerPlan { path, topk: e.experts_per_tok, slots: e.experts_per_tok + u32::from(shared), hidden: m.hidden,
-        inter: e.expert_intermediate, shared, warps: 8, mixed: None };
+        inter: e.expert_intermediate, shared, shared_bf16: false, warps: 8, mixed: None };
     let limit = u64::from(t.smem_per_block_optin);
     // The largest shared memory any one kernel of the layer needs per block, and that kernel. In u64:
     // 2 x top-k x width passes u32 for a wide enough expert (top-k 32, width 2^26 is exactly 2^32).
@@ -624,15 +629,23 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     }
     let grouped = |n: &str| g(n).and_then(|g| g.fp4.as_ref()).is_some_and(|f| f.experts > 0 && f.slots == e.experts_per_tok);
     let mx8 = |n: &str| g(n).is_some_and(|g| g.mxfp8);
+    // A BF16 shared expert as the checkpoint stores it, not packed in the 12-bit form (design D10).
+    let bf16 = |n: &str| lin(n).is_some_and(|l| l.format == WeightFormat::Bf16) && g(n).is_some_and(|g| !g.mxfp8 && !g.bf12 && g.fp4.is_none());
     let gate = lin("shared_expert_gate").is_some_and(|l| l.format == WeightFormat::Bf16 && l.n == 1);
-    if !(grouped("expert_gate_up") && grouped("expert_down") && mx8("shared_gate_up") && mx8("shared_down") && gate
+    let shared_bf16 = bf16("shared_gate_up") && bf16("shared_down");
+    if !(grouped("expert_gate_up") && grouped("expert_down") && ((mx8("shared_gate_up") && mx8("shared_down")) || shared_bf16) && gate
         && e.shared_intermediate == e.expert_intermediate && h.is_multiple_of(8) && i.is_multiple_of(8)) {
         return None;
     }
     // F9's gate/up launch stages x (2 x hidden bytes) and its down launch the shared activation
     // (2 x inter bytes) in dynamic shared memory; neither has static shared memory.
     if h.is_multiple_of(u64::from(FP4_TILE_N)) && i.is_multiple_of(u64::from(FP4_TILE_N)) && 2 * h.max(i) <= limit {
-        return Some(MoeLayerPlan { mixed: Some(plan_moe_mixed(e.experts_per_tok, m.hidden, e.expert_intermediate, t)), ..base(MoePath::MixedFused, true) });
+        return Some(MoeLayerPlan { mixed: Some(plan_moe_mixed(e.experts_per_tok, m.hidden, e.expert_intermediate, t)), shared_bf16, ..base(MoePath::MixedFused, true) });
+    }
+    // The composed path's shared GEMVs and `moe_combine` are MXFP8-only.
+    if shared_bf16 {
+        notes.push("the MoE layer with a BF16 shared expert needs F9 (whole 64-row tiles, staged rows within a block's shared memory); it is planned, not generated".into());
+        return None;
     }
     // Composed: the four GEMVs stage their activation as planned; `silu_mul` has no shared memory
     // and `moe_combine` only its static reduction.
@@ -669,6 +682,23 @@ pub struct MoePrefillPlan {
     pub max_tiles: u32,
     /// The down kernel's N group: 128-column N-tiles every M-tile finishes before the next group.
     pub down_group: u32,
+    /// Whether a `down` block keeps [`MOE_PREFILL_DOWN_ROWS`] rows' whole activations in shared memory and
+    /// walks the N group over them, streaming only weights (SHA-1455). False where they do not fit with two
+    /// blocks on an SM: a block then takes one N-tile and gathers its rows for each k-block.
+    pub down_stationary: bool,
+}
+
+impl MoePrefillPlan {
+    /// The grid of one `gemm_moe_down_fp4*` launch over `tiles` M-tiles: a block per
+    /// [`MOE_PREFILL_DOWN_ROWS`] rows of each with stationary activations, else one per N-tile of the group.
+    pub fn down_grid(&self, tiles: u32) -> [u32; 3] {
+        [if self.down_stationary { self.bm / MOE_PREFILL_DOWN_ROWS } else { self.down_group }, tiles, 1]
+    }
+
+    /// Rows of one `gemm_moe_down_fp4*` block.
+    pub fn down_rows(&self) -> u32 {
+        if self.down_stationary { MOE_PREFILL_DOWN_ROWS } else { self.bm }
+    }
 }
 
 /// CUDA's largest grid y dimension: the grouped prefill GEMMs' M-tile bound must fit it.
@@ -687,11 +717,38 @@ pub const MOE_PREFILL_A_ROW: u32 = MOE_PREFILL_BK / 2 + 16;
 /// in banks.
 pub const MOE_PREFILL_TILE_SMEM: u32 = 544;
 
-/// Bytes of one pipeline stage of a grouped prefill GEMM at `bm` rows: the A rows, their scales
-/// (BK/16 per row), BK/16 x BN/64 packed weight tiles, and the weight scales (BK/16 x BN).
-pub fn moe_prefill_stage_bytes(bm: u32) -> u32 {
+/// Rows of one `gemm_moe_down_fp4*` block with stationary activations. 128 would leave no room for a second
+/// block on GB10's SM.
+pub const MOE_PREFILL_DOWN_ROWS: u32 = 64;
+
+/// The BF16 accumulator slice of one N group takes at most one part in this many of L2 with stationary
+/// activations.
+pub const MOE_PREFILL_DOWN_L2_SHARE: u64 = 3;
+
+/// The most N-tiles one stationary `gemm_moe_down_fp4*` block walks. A small chunk's accumulator slice fits the L2
+/// share at any group, yet at 2,048 tokens 5 tiles took 2.04 ms against 2.21 for 10 and 2.52 for 20 (SHA-1455,
+/// spark-5, medians of 2).
+pub const MOE_PREFILL_DOWN_WALK: u32 = 5;
+
+/// Bytes of one stage's weights in a grouped prefill GEMM: BK/16 x BN/64 packed tiles and their scales
+/// (BK/16 x BN).
+pub fn moe_prefill_weight_bytes() -> u32 {
     let (bn, bk) = (MOE_PREFILL_BN, MOE_PREFILL_BK);
-    bm * MOE_PREFILL_A_ROW + bm * (bk / 16) + (bk / 16) * (bn / 64) * MOE_PREFILL_TILE_SMEM + (bk / 16) * bn
+    (bk / 16) * (bn / 64) * MOE_PREFILL_TILE_SMEM + (bk / 16) * bn
+}
+
+/// Shared memory of `gemm_moe_down_fp4*` with stationary activations and `stages` weight stages: its rows'
+/// I/2 code bytes (plus 16 of pad, so `ldmatrix` reads of 8 rows hit distinct banks) and I/16 scale bytes, the
+/// stages, and an f32 routing weight a row.
+pub fn moe_prefill_down_smem(inter: u32, stages: u32) -> u32 {
+    MOE_PREFILL_DOWN_ROWS * (inter / 2 + 16 + inter / 16 + 4) + stages * moe_prefill_weight_bytes()
+}
+
+/// Bytes of one pipeline stage of a grouped prefill GEMM that streams its rows, at `bm` rows: the A rows, their
+/// scales (BK/16 per row) and the stage's weights.
+pub fn moe_prefill_stage_bytes(bm: u32) -> u32 {
+    let bk = MOE_PREFILL_BK;
+    bm * MOE_PREFILL_A_ROW + bm * (bk / 16) + moe_prefill_weight_bytes()
 }
 
 /// Blocks of a grouped prefill GEMM that share an SM: the plan's shared memory and the compiled
@@ -759,16 +816,21 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
         notes.push(format!("a {tokens}-token chunk needs {max_tiles} M-tiles, over CUDA's grid height of {CUDA_MAX_GRID_Y}; the grouped W4A4 prefill GEMMs are not planned at this chunk size"));
         return None;
     }
-    // The largest divisor G of the N-tiles whose BF16 accumulator slice (T x G x 128 x 2 B) fits half the L2.
+    // Stationary activations where two blocks on an SM have room for them and two weight stages.
+    let stationary = moe_prefill_down_smem(e.expert_intermediate, 2);
+    let down_stationary = stationary <= limit;
+    // The largest divisor G of the N-tiles whose BF16 accumulator slice (T x G x 128 x 2 B) fits its share of L2,
+    // within the longest walk of a stationary block.
     let n_tiles = m.hidden / tile;
     let slice = |g: u32| u64::from(tokens) * u64::from(g) * u64::from(tile) * 2;
-    let down_group = (1..=n_tiles).filter(|g| n_tiles.is_multiple_of(*g) && slice(*g) <= t.l2_bytes / 2).max().unwrap_or(1);
+    let (share, walk) = if down_stationary { (t.l2_bytes / MOE_PREFILL_DOWN_L2_SHARE, MOE_PREFILL_DOWN_WALK) } else { (t.l2_bytes / 2, n_tiles) };
+    let down_group = (1..=n_tiles.min(walk)).filter(|g| n_tiles.is_multiple_of(*g) && slice(*g) <= share).max().unwrap_or(1);
     Some(MoePrefillPlan {
         experts: e.num_experts, topk: e.experts_per_tok, hidden: m.hidden, inter: e.expert_intermediate, tokens,
         bm, bn: MOE_PREFILL_BN, bk: MOE_PREFILL_BK, warps: 8,
         gate_up_stages: gu, gate_up_smem: moe_prefill_smem(bm, gu, true),
-        down_stages: dn, down_smem: moe_prefill_smem(bm, dn, false),
-        max_tiles: u32::try_from(max_tiles).ok()?, down_group,
+        down_stages: if down_stationary { 2 } else { dn }, down_smem: if down_stationary { stationary } else { moe_prefill_smem(bm, dn, false) },
+        max_tiles: u32::try_from(max_tiles).ok()?, down_group, down_stationary,
     })
 }
 
@@ -1041,8 +1103,10 @@ pub struct HcPrefillPlan {
     pub up: HcPrefillTile,
     /// The plan stores down weights in 12 bits, so `hc_prefill_unpack` rebuilds a mixer's first.
     pub unpack: bool,
-    /// `hc_prefill_combine_down` replaces the combine and the down kernel ([`Plan::with_hc_one_pass`]).
+    /// `hc_prefill_combine_down` replaces the combine and the down kernel, wherever a block holds it.
     /// Faster, but it applies the norm factor after a BF16 rounding that decode does after the factor.
+    /// The model's scores with both were held to a limit fixed first (probes SHA-1430-one-pass-accuracy);
+    /// [`Plan::with_hc_exact`] plans the other one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub one_pass: bool,
 }
@@ -1081,6 +1145,11 @@ pub const HC_PREFILL_UP_COLUMNS: u32 = 32;
 /// Blocks per SM that `hc_prefill_combine` launches in total.
 const HC_PREFILL_ROW_BLOCKS_PER_SM: u32 = 4;
 
+/// Shared memory that `hc_prefill_combine_down` needs beyond `hc_prefill_down`'s.
+fn hc_one_pass_smem(tokens: u32, k: u32) -> u64 {
+    u64::from(tokens) * u64::from(1 + k / 8) * 4
+}
+
 /// The mixers' prefill plan, or None with a note that names what is missing. The tiles are the
 /// fastest measured at 16,384 tokens on spark-5 (probes SHA-1360-hc-prefill).
 fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: &mut Vec<String>) -> Option<HcPrefillPlan> {
@@ -1115,10 +1184,16 @@ fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: 
         notes.push(format!("no mixer prefill plan (HyperConnection over a prompt chunk): {}", missing.join("; ")));
         return None;
     }
+    // The one pass keeps a factor per token and a sum of squares per token and 8 elements of a step after the stages.
+    let one_pass_smem = down_smem + hc_one_pass_smem(tile, k);
+    let one_pass = one_pass_smem <= u64::from(t.smem_per_block_optin);
+    if !one_pass {
+        notes.push(format!("the mixer prefill plan combines and multiplies in two kernels: hc_prefill_combine_down needs {one_pass_smem} B of shared memory, a block has {} B", t.smem_per_block_optin));
+    }
     let tile = |threads: u32, smem: u64, blocks_per_sm: u32| HcPrefillTile { tokens: tile, k, stages, threads, smem_bytes: smem as u32, blocks_per_sm };
     Some(HcPrefillPlan {
         tokens, hidden, streams, lowrank, combine_blocks: HC_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
-        down: tile(down_threads, down_smem, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass: false,
+        down: tile(down_threads, if one_pass { one_pass_smem } else { down_smem }, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass,
     })
 }
 
@@ -1332,7 +1407,7 @@ pub struct MoeMixedWidth {
     pub dn_workspace_bytes: u64,
     pub dn_counter_bytes: u64,
     /// Weight and scale bytes one distinct routed expert adds (gate/up and down, NVFP4), and the
-    /// shared expert's (MXFP8, read once for every row).
+    /// shared expert's (MXFP8, or BF16 for `shared_bf16`, read once for every row).
     pub expert_bytes: u64,
     pub shared_bytes: u64,
 }
@@ -1368,7 +1443,7 @@ pub fn plan_moe_mixed_width(l: &MoeLayerPlan, rw: &MoeRouterWidth, t: &Target, n
         dn_workspace_bytes: r * k64 * u64::from(f.dn_splits) * h64 * 4 + r * h64 * 8,
         dn_counter_bytes: u64::from(h_tiles) * 4,
         expert_bytes: w / 2 + w / 16,
-        shared_bytes: w + w / 32,
+        shared_bytes: if l.shared_bf16 { 2 * w } else { w + w / 32 },
     })
 }
 
@@ -1510,6 +1585,9 @@ pub struct Plan {
     /// there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moe_mixed_widths: Vec<MoeMixedWidth>,
+    /// The MTP layer for speculative decoding (`PlanOpts::mtp`); absent without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<MtpPlan>,
     pub notes: Vec<String>,
 }
 
@@ -1519,7 +1597,14 @@ pub struct PlanOpts {
     /// Verify widths: the activation-row counts M (2..=8) that speculative verification launches
     /// at, normalized by [`verify_widths`]. Empty plans exactly what a plan without the option did.
     pub verify_rows: Vec<u32>,
+    /// MTP speculative decoding with this many drafts per round (1..=[`MAX_MTP_DRAFTS`], design
+    /// D9): plans the MTP layer ([`Plan::mtp`]) and adds the verify width drafts + 1. `None` plans
+    /// exactly what a plan without the option did.
+    pub mtp: Option<u32>,
 }
+
+/// The most drafts per speculative round.
+pub const MAX_MTP_DRAFTS: u32 = 4;
 
 /// The widest verify launch: 8 activation rows (k = 7 drafts and the bonus token).
 pub const MAX_VERIFY_ROWS: u32 = 8;
@@ -2119,7 +2204,7 @@ pub fn bytes_by_group(p: &Plan) -> Vec<(&'static str, f64)> {
 }
 
 
-fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
+pub(crate) fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
     // Aim for >= 4 resident blocks per SM worth of work so DRAM requests stay in flight.
     let warps_per_block = 8;
     let target_blocks = 4 * t.sm_count;
@@ -2334,7 +2419,7 @@ fn plan_gemm(l: &Linear, m: u32, t: &Target) -> Option<GemmTile> {
 }
 
 /// `plan_gemm` for each of `ls`, with a note for each linear that gets no tile.
-fn plan_gemms<'a>(ls: impl Iterator<Item = &'a Linear>, m: u32, t: &Target, notes: &mut Vec<String>) -> Vec<GemmTile> {
+pub(crate) fn plan_gemms<'a>(ls: impl Iterator<Item = &'a Linear>, m: u32, t: &Target, notes: &mut Vec<String>) -> Vec<GemmTile> {
     ls.filter_map(|l| {
         let tile = plan_gemm(l, m, t);
         if tile.is_none() {
@@ -2546,18 +2631,16 @@ fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) ->
 }
 
 impl Plan {
-    /// This plan with the mixers' combine and down product in one pass over the streams
-    /// (`hc_prefill_combine_down`). Off by default: its rounding differs from decode's.
-    pub fn with_hc_one_pass(mut self) -> anyhow::Result<Plan> {
+    /// This plan with the mixers' combine and down product in two kernels, which round where decode
+    /// does. Slower than the default, `hc_prefill_combine_down`: a reference to compare it with.
+    pub fn with_hc_exact(mut self) -> anyhow::Result<Plan> {
         let Some(x) = &mut self.hc_prefill else {
             let why = self.notes.iter().find(|n| n.starts_with("no mixer prefill plan"));
-            anyhow::bail!("the one-pass mixer needs a mixer prefill plan: {}", why.map_or("this model has no HyperConnection mixers", |n| n));
+            anyhow::bail!("the exact mixer needs a mixer prefill plan: {}", why.map_or("this model has no HyperConnection mixers", |n| n));
         };
-        if !x.one_pass {
-            // A factor per token and a sum of squares per token and 8 elements of a step follow the stages.
-            let smem = x.down.smem_bytes + x.down.tokens * (1 + x.down.k / 8) * 4;
-            anyhow::ensure!(smem <= self.target.smem_per_block_optin, "hc_prefill_combine_down needs {smem} B of shared memory, a block has {} B", self.target.smem_per_block_optin);
-            (x.down.smem_bytes, x.one_pass) = (smem, true);
+        if x.one_pass {
+            x.down.smem_bytes -= hc_one_pass_smem(x.down.tokens, x.down.k) as u32;
+            x.one_pass = false;
         }
         Ok(self)
     }
@@ -2751,7 +2834,14 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         g.bf12 = true;
         g.est_us = crate::bf12::decode_bytes(g.n as usize, g.k as usize) as f64 / (t.dram_bw_effective_gbs * 1e3);
     }
-    let verify_rows = verify_widths(&o.verify_rows)?;
+    // Speculation verifies drafts + 1 rows (design D9).
+    let mtp_drafts = match o.mtp {
+        None => None,
+        Some(k) if !(1..=MAX_MTP_DRAFTS).contains(&k) => anyhow::bail!("--mtp {k} is outside 1..{MAX_MTP_DRAFTS}: the drafts per speculative round"),
+        Some(_) if m.hybrid.as_ref().is_none_or(|h| h.mtp_layers == 0) => anyhow::bail!("{} has no MTP layer, so it cannot draft with --mtp", m.arch),
+        Some(k) => Some(k),
+    };
+    let verify_rows = verify_widths(&o.verify_rows.iter().copied().chain(mtp_drafts.map(|k| k + 1)).collect::<Vec<_>>())?;
     let mut gemv_widths = vec![];
     for &rows in &verify_rows {
         for g in &gemv {
@@ -2849,6 +2939,10 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
             gemm.extend(tiles);
         }
     }
+    let mtp = match (mtp_drafts, &m.hybrid) {
+        (Some(k), Some(h)) => Some(plan_mtp(m, h, &formats, k, t, &mut notes)?),
+        _ => None,
+    };
     // Sparse attention reads at most the selected positions, so its splits are sized for those.
     let attn_ctx = m.hybrid.as_ref().map_or(o.ctx, |h| o.ctx.min(h.qsa.selected_positions()));
 
@@ -2880,6 +2974,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         gemv_widths,
         moe_router_widths,
         moe_mixed_widths,
+        mtp,
         notes,
     })
 }
@@ -2889,8 +2984,152 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
 /// time of those steps measures. Panics on an empty span.
 pub fn decode_ceiling_over(m: &ModelSpec, t: &Target, prefill_tokens: u32, from: usize, to: usize) -> f64 {
     assert!(from < to, "an empty span of positions {from}..{to}");
-    let secs: f64 = (from..to).map(|p| 1.0 / build(m, t, &PlanOpts { prefill_tokens, ctx: (p + 1) as u32, verify_rows: vec![] }).budget.decode_tok_s_ceiling).sum();
+    let secs: f64 = (from..to).map(|p| 1.0 / build(m, t, &PlanOpts { prefill_tokens, ctx: (p + 1) as u32, verify_rows: vec![], mtp: None }).budget.decode_tok_s_ceiling).sum();
     (to - from) as f64 / secs
+}
+
+/// Rows of one MTP prefill launch (design D7): the prompt's MTP positions run in groups of 8 on
+/// the width-8 variants.
+pub const MTP_PREFILL_ROWS: u32 = 8;
+
+/// The MTP layer of a speculative plan (design D9, D10): its linears and GEMVs, the widths the
+/// catch-up (drafts + 1 rows) and the MTP prefill ([`MTP_PREFILL_ROWS`]) launch at, and its MoE
+/// layer. Every name carries the `mtp_` prefix; the GEMV kernels themselves are those of the same
+/// class, shape and format, so an MTP class that matches a main-model one reuses its kernel.
+#[derive(Debug, Clone, Serialize)]
+pub struct MtpPlan {
+    pub drafts: u32,
+    pub linears: Vec<Linear>,
+    pub gemv: Vec<GemvPlan>,
+    /// `mtp_fc_hidden` at the residual streams (one token's streams) and 8; every other GEMV at
+    /// drafts + 1 and 8. Routed experts have the MoE layer's own widths.
+    pub gemv_widths: Vec<GemvPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_router: Option<MoeRouterPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_layer: Option<MoeLayerPlan>,
+    pub moe_router_widths: Vec<MoeRouterWidth>,
+    pub moe_mixed_widths: Vec<MoeMixedWidth>,
+    /// The MTP layer's decode ops for one draft, with their bytes per draft.
+    pub ops: Vec<OpClass>,
+}
+
+impl Plan {
+    /// The decode GEMVs at M = 1: the main model's, then the MTP layer's when it is planned.
+    pub fn decode_gemvs(&self) -> impl Iterator<Item = &GemvPlan> {
+        self.gemv.iter().chain(self.mtp.iter().flat_map(|m| &m.gemv))
+    }
+
+    /// The width routers codegen emits: the target's (`moe_router_widths`), then the MTP layer's
+    /// at widths the target lacks (the MTP prefill's 8 rows). The MTP layer runs the target's router
+    /// kernel at each width, so one kernel serves both.
+    pub fn router_widths(&self) -> Vec<MoeRouterWidth> {
+        let mut all = self.moe_router_widths.clone();
+        for w in self.mtp.iter().flat_map(|m| &m.moe_router_widths) {
+            if !all.iter().any(|a| a.rows == w.rows) {
+                all.push(w.clone());
+            }
+        }
+        all
+    }
+
+    /// The decode GEMVs' width variants: the main model's, then the MTP layer's when it is planned.
+    pub fn decode_gemv_widths(&self) -> impl Iterator<Item = &GemvPlan> {
+        self.gemv_widths.iter().chain(self.mtp.iter().flat_map(|m| &m.gemv_widths))
+    }
+}
+
+/// The MTP plan of `h`'s one MTP layer at `drafts` drafts per round. Refuses an MTP layer whose
+/// formats the decode kernels don't cover: BF16 or MXFP8 dense projections (one format for the
+/// stacked attention input), NVFP4 routed experts (W4A4 or weight-only) and a BF16 router.
+fn plan_mtp(m: &ModelSpec, h: &Hybrid, f: &Formats, drafts: u32, t: &Target, notes: &mut Vec<String>) -> anyhow::Result<MtpPlan> {
+    use anyhow::Context;
+    anyhow::ensure!(h.mtp_layers == 1, "{} has {} MTP layers; speculation drafts with exactly one", m.arch, h.mtp_layers);
+    let e = m.moe.as_ref().context("the MTP layer is an MoE layer, but the model has no MoE block")?;
+    let (q, hd) = (&h.qsa, m.hidden);
+    let res = h.hc.streams * hd;
+    let at = |rel: &str| f.mtp(0, rel);
+    let dense = |name: &str, fmt: WeightFormat| -> anyhow::Result<()> {
+        anyhow::ensure!(matches!(fmt, WeightFormat::Bf16 | WeightFormat::Mxfp8), "MTP {name} is {fmt:?}; the MTP plan covers BF16 and MXFP8 dense projections");
+        Ok(())
+    };
+    // The attention input projections stack into one GEMV, as the main QSA layers' do.
+    let parts = [("q_proj", m.q_dim() * (1 + u32::from(q.output_gate)), "self_attn.q_proj"), ("k_proj", m.kv_dim(), "self_attn.k_proj"),
+        ("v_proj", m.kv_dim(), "self_attn.v_proj"), ("index_qk_proj", q.index_qk_dim(), "self_attn.indexer.index_qk_proj")];
+    let in_fmt = at(parts[0].2);
+    anyhow::ensure!(parts.iter().all(|p| at(p.2) == in_fmt), "the MTP attention projections differ in format; the MTP plan stacks them into one GEMV");
+    dense("attention input", in_fmt)?;
+    let (gate_fmt, up_fmt) = (at("mlp.shared_expert.gate_proj"), at("mlp.shared_expert.up_proj"));
+    anyhow::ensure!(gate_fmt == up_fmt, "the MTP shared expert's gate_proj and up_proj differ in format; F9 reads them as one stacked matrix");
+    let experts = f.mtp_group(0, "mlp.experts");
+    anyhow::ensure!(matches!(experts, WeightFormat::Nvfp4 | WeightFormat::Nvfp4WeightOnly), "MTP routed experts are {experts:?}; the MTP plan covers NVFP4 experts");
+    let mixers = 3;  // the attention and MLP mixers (with injection rows) and the final mixer
+    // Bare class names, so the shape planners (HyperConnection kernels by name, the router and the
+    // MoE layer by class) apply unchanged; the prefix is added to everything returned.
+    let bare = vec![
+        lin("fc_embedding", hd, hd, f.mtp_shared("fc_embedding"), 1),
+        lin("fc_hidden", hd, hd, f.mtp_shared("fc_hidden"), h.hc.streams),
+        lin("qsa_in_proj", parts.iter().map(|p| p.1).sum(), hd, in_fmt, 1),
+        lin("qsa_o_proj", hd, m.q_dim(), at("self_attn.o_proj"), 1),
+        lin("hc_down_inject", h.hc.lowrank + h.hc.streams, res, WeightFormat::Bf16, mixers - 1),
+        lin("hc_down_final", h.hc.lowrank, res, WeightFormat::Bf16, 1),
+        lin("hc_up", res, h.hc.lowrank, WeightFormat::Bf16, mixers),
+        lin("router", e.num_experts, hd, at("mlp.gate"), 1),
+        Linear { name: "expert_gate_up".into(), n: 2 * e.expert_intermediate, k: hd, copies: e.num_experts, active: e.experts_per_tok, format: experts, per_token: 1 },
+        Linear { name: "expert_down".into(), n: hd, k: e.expert_intermediate, copies: e.num_experts, active: e.experts_per_tok, format: experts, per_token: 1 },
+        lin("shared_gate_up", 2 * e.shared_intermediate, hd, gate_fmt, 1),
+        lin("shared_down", hd, e.shared_intermediate, at("mlp.shared_expert.down_proj"), 1),
+        lin("shared_expert_gate", 1, hd, at("mlp.shared_expert_gate"), 1),
+    ];
+    for l in bare.iter().filter(|l| !l.name.starts_with("expert_") && !l.name.starts_with("hc_")) {
+        dense(&l.name, l.format)?;
+    }
+    // The standalone GEMVs (`codegen::MTP_STANDALONE_GEMVS`) are generated for BF16 weights only; an
+    // MXFP8 one would plan and then have no kernel, so it is refused here (codex-review fp:dd0dd4ad0355).
+    // The router and the shared expert run inside F9, which takes MXFP8.
+    for l in bare.iter().filter(|l| ["fc_embedding", "fc_hidden", "qsa_in_proj", "qsa_o_proj"].contains(&l.name.as_str())) {
+        anyhow::ensure!(l.format == WeightFormat::Bf16,
+            "MTP mtp_{} is {:?}; speculation generates that projection's GEMV for BF16 weights only", l.name, l.format);
+    }
+    let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv_hc(l, m, t).unwrap_or_else(|| plan_gemv(l, t)) };
+    let bare_gemv: Vec<GemvPlan> = bare.iter().map(gemv_of).collect();
+    let mut own = vec![];
+    let moe_router = plan_moe_router(m, &bare, t, &mut own);
+    anyhow::ensure!(moe_router.is_some(), "the MTP router has no plan: {}", own.join("; "));
+    let moe_layer = plan_moe_layer(m, &bare, &bare_gemv, moe_router.as_ref(), t, &mut own);
+    anyhow::ensure!(moe_layer.as_ref().is_some_and(|l| l.path == MoePath::MixedFused), "the MTP MoE layer has no F9 plan: {}", own.join("; "));
+    let widths = |name: &str| -> Vec<u32> {
+        let mut w = if name == "fc_hidden" { vec![h.hc.streams, MTP_PREFILL_ROWS] } else { vec![drafts + 1, MTP_PREFILL_ROWS] };
+        w.sort_unstable();
+        w.dedup();
+        w
+    };
+    let mut bare_widths = vec![];
+    for g in &bare_gemv {
+        for rows in widths(&g.linear) {
+            if let Some(w) = plan_gemv_width(g, rows, t, &mut own) {
+                bare_widths.push(w);
+            }
+        }
+    }
+    let router = moe_router.as_ref().expect("checked above");
+    let moe_router_widths: Vec<MoeRouterWidth> = widths("router").into_iter().filter_map(|rows| plan_moe_router_width(router, rows, t, &mut own)).collect();
+    let layer = moe_layer.as_ref().expect("checked above");
+    let moe_mixed_widths: Vec<MoeMixedWidth> = moe_router_widths.iter().filter_map(|w| plan_moe_mixed_width(layer, w, t, &mut own)).collect();
+    anyhow::ensure!(moe_mixed_widths.len() == widths("router").len(), "the MTP MoE layer lacks a width variant: {}", own.join("; "));
+    notes.extend(own.into_iter().map(|n| format!("MTP layer: {n}")));
+    let prefixed = |name: &str| format!("mtp_{name}");
+    let linears: Vec<Linear> = bare.iter().map(|l| Linear { name: prefixed(&l.name), ..l.clone() }).collect();
+    let rename = |g: &GemvPlan| GemvPlan { linear: prefixed(&g.linear), ..g.clone() };
+    let ops = linears.iter().map(|l| linear_op(l, "mtp")).collect();
+    notes.push(format!("MTP layer: {drafts} drafts per round; catch-up and verify at {} rows, MTP prefill at {MTP_PREFILL_ROWS}; F9 with a {} shared expert",
+        drafts + 1, if layer.shared_bf16 { "BF16" } else { "MXFP8" }));
+    Ok(MtpPlan {
+        drafts, linears,
+        gemv: bare_gemv.iter().map(rename).collect(),
+        gemv_widths: bare_widths.iter().map(rename).collect(),
+        moe_router, moe_layer, moe_router_widths, moe_mixed_widths, ops,
+    })
 }
 
 /// The QSA indexer plan of a hybrid model, or None when its shapes are outside what the generated

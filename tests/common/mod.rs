@@ -176,6 +176,23 @@ pub fn tiny_config() -> Value {
     v
 }
 
+/// The tiny hybrid config at the shapes the fused decode program takes (hidden 256: four streams
+/// of 256 for the HyperConnection down kernel, a 256-wide head).
+pub fn decodable_tiny_config() -> serde_json::Value {
+    let mut config = tiny_config();
+    let text = config["text_config"].as_object_mut().unwrap();
+    for (name, value) in [
+        ("hidden_size", 256), ("head_dim", 128), ("moe_intermediate_size", 64),
+        ("shared_expert_intermediate_size", 64), ("linear_key_head_dim", 128),
+        ("linear_value_head_dim", 128), ("indexer_head_dim", 128),
+        ("hc_lowrank", 16), ("eos_token_id", 0),
+    ] {
+        text.insert(name.into(), json!(value));
+    }
+    text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
+    config
+}
+
 /// The tiny config's per-head PLE table sizes (each at least `ngram_vocab_size_base` 10): 60 rows,
 /// already a multiple of 4, in 4 shards of 15 rows.
 pub const TINY_VOCAB_SIZES: [i64; 4] = [11, 13, 17, 19];

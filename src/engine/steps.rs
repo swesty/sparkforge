@@ -142,7 +142,7 @@ mod device {
         }
         /// Runs the prompt through the decode step a token at a time, as `generate --token-by-token` does.
         fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
-            self.graph.clear()?;
+            self.graph.zero_arena()?;
             self.history.clear();
             let mut next = None;
             for &token in tokens {

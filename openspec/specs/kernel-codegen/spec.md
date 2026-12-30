@@ -727,7 +727,7 @@ A route table SHALL reach the device only through a constructor that validates i
 The host call SHALL fail before launching unless the engine's compiled source holds the grouped kernels generated for the launch's plan: plans of one model at two chunk sizes share kernel names but not their N group or tile bound.
 
 #### Scenario: Engine built for another chunk size
-- **WHEN** an engine compiled for 2,048 tokens (N group 20) is launched with the 4,096-token plan (N group 10)
+- **WHEN** an engine compiled for 4,096 tokens (N group 5) is launched with the 8,192-token plan (N group 4)
 - **THEN** the launch fails before any GPU work, naming the plan the kernels were not generated for
 
 ### Requirement: Grouped prefill launches go through a checked host call
@@ -1081,7 +1081,7 @@ The host calls SHALL refuse, before any launch and naming the buffer, a chunk ou
 
 ### Requirement: The mixer prefill kernels compute what decode computes
 
-For 1 to T tokens, the mixer prefill kernels SHALL combine the pending block output into the streams, normalize each stream, project down, activate, project up, gate and average with the BF16 rounding points of the decode kernels. Without a pending block output the state SHALL pass through bit for bit. The final mixer has no injection matrix: it SHALL write no injection values. Nothing past the chunk's last token MAY be written in any output.
+For 1 to T tokens, the mixer prefill kernels SHALL combine the pending block output into the streams, normalize each stream, project down, activate, project up, gate and average with decode's BF16 rounding points, but the one pass applies the norm factor after the down product. Without a pending block output the state SHALL pass through bit for bit. The final mixer has no injection matrix: it SHALL write no injection values. Nothing past the chunk's last token MAY be written in any output.
 
 #### Scenario: First mixer
 - **WHEN** a mixer has no pending block output and its state holds -0
@@ -1326,18 +1326,6 @@ At prefill the shared expert SHALL read the MXFP8 weight bytes that decode reads
 - **WHEN** Flash Next is generated with a MoE-layer prefill plan
 - **THEN** the manifest lists `quant_mx8_rows_gate`, `gemm_shared_act`, `gemm_shared_down_gated`, `gemm_shared_gate_up`, `gemm_shared_down` and `quant_mx8_rows` once each, and no BF16 GEMM of the shared expert and no kernel that copies its weights
 
-### Requirement: The one-pass down kernel applies the norm factor after the product
-
-With the one-pass option, `hc_prefill_combine_down` SHALL replace `hc_prefill_combine` and `hc_prefill_down`. It SHALL write the same combined state and norm factors as the combine. It SHALL multiply `bf16(c + c w)` by the down rows, `c` the combined stream and `w` the norm weight, and scale each stream's sum by that stream's factor. Every other rounding point SHALL be the down kernel's.
-
-#### Scenario: Source with the option
-- **WHEN** the source is generated with the option
-- **THEN** it has the one-pass, up and any unpack kernels, and neither the combine nor the down kernel
-
-#### Scenario: Two runs
-- **WHEN** the same chunk runs twice through the one pass
-- **THEN** the outputs are bitwise equal
-
 ### Requirement: The shared expert at prefill runs in three launches
 
 A layer call SHALL launch three kernels for the shared expert, in this order:
@@ -1382,3 +1370,111 @@ as without it.
 #### Scenario: Decode does not use the copy
 - **WHEN** the decode program is built from a plan with a draft head
 - **THEN** no command launches a `gemv_lm_head_draft` kernel or binds one of the copy's buffers
+
+### Requirement: A stationary down block reads its activations once per N group
+
+Where the plan makes `down` stationary, a `gemm_moe_down_fp4` block (both modes) SHALL read each of its rows' activations from global memory once per launch, whatever the number of N-tiles in the group. Its results SHALL meet the same tolerances and bounds as the streaming form's, and blocks whose 64 rows lie past the end of a ragged M-tile SHALL exit without writing.
+
+#### Scenario: Flash Next's source
+- **WHEN** Flash Next's source is generated
+- **THEN** the copies of the rows' activations come before the walk over the group's N-tiles, and the walk loads only weights and their scales
+
+#### Scenario: Ragged M-tile
+- **WHEN** an expert has 37 rows in a 128-row M-tile
+- **THEN** the first block writes 37 rows' outputs, and the second writes nothing
+
+#### Scenario: Inkling's source
+- **WHEN** Inkling 2 mini's source is generated
+- **THEN** its `down` gathers its rows for each k-block, one N-tile a block
+
+### Requirement: The default mixer down kernel applies the norm factor after the product
+
+In a plan with the one pass, `hc_prefill_combine_down` SHALL replace `hc_prefill_combine` and `hc_prefill_down`. It SHALL write the same combined state and norm factors as the combine. It SHALL multiply `bf16(c + c w)` by the down rows, `c` the combined stream and `w` the norm weight, and scale each stream's sum by that stream's factor. Every other rounding point SHALL be the down kernel's.
+
+#### Scenario: Source of the default
+- **WHEN** Flash Next's source is generated without an option
+- **THEN** it has the one-pass, up and any unpack kernels, and neither the combine nor the down kernel
+
+#### Scenario: Two runs
+- **WHEN** the same chunk runs twice through the one pass
+- **THEN** the outputs are bitwise equal
+
+### Requirement: The draft head's kernels can overlap the kernel before them
+
+Every `gemv_lm_head_draft` kernel SHALL wait for the kernel launched before it and SHALL load no activation ahead of that
+wait, so a draft pass may launch the two overlapped. The source of every other NVFP4 GEMV SHALL NOT change.
+
+#### Scenario: Overlapped launch
+- **WHEN** Flash Next is generated with `--draft-head` and widths 2 to 7
+- **THEN** all seven `gemv_lm_head_draft` kernels are listed among the kernels that wait, and their activations are neither
+  `__restrict__` nor read with `__ldg`
+
+### Requirement: Drafter kernels load nothing the pass writes before they wait
+
+Every drafter kernel of a round SHALL wait for the kernel launched before it. A parameter that an earlier kernel or the
+engine writes SHALL NOT be declared `__restrict__` for reading, since the compiler may then move its load above the wait.
+Weights MAY be. The source of the target's kernels made from the same templates SHALL NOT change.
+
+#### Scenario: Generated signatures
+- **WHEN** the Flash Next drafter's module is generated
+- **THEN** the only `const T* __restrict__` parameters of its waiting kernels are weights
+
+### Requirement: The MTP input fusion is generated
+
+For a model with an MTP layer, codegen SHALL generate the MTP input: a Gemma RMSNorm of the token's embedding and one
+Gemma RMSNorm over all residual streams of the target's hidden state, then `fc_embedding` on the first and
+`fc_hidden` on each stream with shared weights, the embedding projection added to every stream. Both projections stay
+BF16.
+
+#### Scenario: Flash Next MTP input
+- **WHEN** codegen runs for `configs/qwen3.8-flash-next-nvfp4.json`
+- **THEN** it generates the MTP input kernels with one norm over 4 x 2,560 values and 2,560 x 2,560 BF16 projections
+
+### Requirement: PLE rows are hashed on the device
+
+For a model with n-gram PLE, codegen SHALL generate a kernel that computes each n-gram head's table row from the device
+token history with the same hash as the host: multiply-xor of the current and preceding tokens by the layer
+multipliers, past tokens stopping at the previous EOS and padded with EOS. It SHALL copy those rows from the resident
+table into the gather's input.
+
+#### Scenario: Hash across an EOS
+- **WHEN** the token history before position p holds an EOS two tokens back
+- **THEN** the device rows for position p equal the host `PleHash` rows for the same history, with EOS in place of tokens before it
+
+### Requirement: Acceptance runs on the device
+
+Codegen SHALL generate an accept kernel that reads each verify row's draft and the target's per-row result, applies
+the greedy or sampled acceptance rule, writes the emitted tokens and their count to a result slot, and advances the
+committed position, token history, remaining budget and RNG offset. Random numbers SHALL come from the same Philox
+stream as plain sampling, keyed by the seed and offset.
+
+#### Scenario: All drafts accepted at temperature 0
+- **WHEN** all four drafts equal the target's argmax at their rows
+- **THEN** the accept kernel writes five tokens, the four drafts and row 4's argmax, and advances the position by five
+
+### Requirement: The accepted row's state is selected on the device
+
+Codegen SHALL generate a kernel that copies the recurrent state and conv history of the row the accept kernel chose
+into the slot the next round reads, with the row index read from device memory, so a captured graph resumes from it.
+
+#### Scenario: One draft accepted
+- **WHEN** the accept kernel records that one draft was accepted
+- **THEN** the select kernel copies the state written after verify row 1 into the next round's input slot
+
+### Requirement: Verify rows read their own position
+
+Each per-row launch in a verify pass SHALL read its position from a per-row header that holds the committed position
+plus the row index, written on the device before the pass, so the captured graph needs no host update.
+
+#### Scenario: Row positions after an accept
+- **WHEN** a round leaves the committed position at 140
+- **THEN** the next verify pass's rows read positions 140 to 144
+
+### Requirement: The fused MoE layer takes the shared expert's format
+
+Codegen SHALL generate the fused MoE layer (F9, at M = 1 and at each verify width) for a BF16 shared expert as well as
+an MXFP8 one, the routed experts unchanged. The MXFP8 source SHALL stay byte-identical to the source before this change.
+
+#### Scenario: Flash Next MTP layer
+- **WHEN** codegen runs for `configs/qwen3.8-flash-next-nvfp4.json` with the MTP layer planned
+- **THEN** it generates F9 kernels whose shared expert reads 640 x 2,560 BF16 rows, beside the main layers' unchanged MXFP8 F9 kernels

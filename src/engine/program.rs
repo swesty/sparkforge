@@ -14,6 +14,32 @@ pub enum Stage {
     Moe { layer: u32 },
     MixFinal,
     Head,
+    /// A part of the MTP layer's program over `rows` rows (`DecodeProgram::bind_mtp`): rows 1 for
+    /// a draft, drafts + 1 for the catch-up (design D1). Each width has its own stage outputs.
+    Mtp { part: MtpPart, rows: u32 },
+}
+
+/// The parts of the MTP layer in program order: the input fusion, the decoder layer's attention
+/// mixer, sparse attention, MoE mixer and MoE, the final mixer, and the target's head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MtpPart {
+    Input,
+    MixAttention,
+    Qsa,
+    MixMoe,
+    Moe,
+    MixFinal,
+    Head,
+}
+
+impl Stage {
+    /// Rows of the stage's launches: an MTP stage's width, otherwise one.
+    pub fn rows(self) -> u32 {
+        match self {
+            Self::Mtp { rows, .. } => rows,
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +68,8 @@ impl Stage {
             Self::Moe { .. } => work == Work::Moe,
             Self::MixFinal => matches!(work, Work::MixFinal | Work::MixUp),
             Self::Head => work == Work::Head,
+            // The MTP layer's ops are planned apart (`Plan::mtp`) and never placed here.
+            Self::Mtp { .. } => false,
         }
     }
 }

@@ -582,7 +582,7 @@ pub fn layer_launches(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) 
         Launch { kernel: "moe_route_scan", grid: [1, 1, 1], block: et },
         Launch { kernel: "moe_route_scatter", grid: [blocks, 1, 1], block: et },
         Launch { kernel: "gemm_moe_gate_up_fp4", grid: [g.inter / 64, tiles, 1], block: 256 },
-        Launch { kernel: "gemm_moe_down_fp4", grid: [g.down_group, tiles, 1], block: 256 },
+        Launch { kernel: "gemm_moe_down_fp4", grid: g.down_grid(tiles), block: 256 },
         Launch { kernel: "quant_mx8_rows_gate", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
         shared("gemm_shared_act", &l.shared_gate_up),
         shared("gemm_shared_down_gated", &l.shared_down),
@@ -1681,7 +1681,7 @@ mod device {
                     _ => b.arg(&mut *a.acc),
                 };
                 // SAFETY: as in `quant`.
-                unsafe { b.arg(&g).launch(cfg([p.down_group, self.tiles, 1], p.down_smem))? };
+                unsafe { b.arg(&g).launch(cfg(p.down_grid(self.tiles), p.down_smem))? };
             }
             Ok(())
         }
@@ -2264,7 +2264,7 @@ mod gpu_tests {
     #[test]
     fn a_poisoned_route_table_is_refused_until_a_rebuild_succeeds() {
         let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
-        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![] });
+        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![], mtp: None });
         let e = Engine::load(&codegen::generate(&p), "/usr/local/cuda/include").expect("Flash Next's kernels compile and load");
         let (l, g) = (p.moe_layer_prefill.unwrap(), p.moe_prefill.unwrap());
         let s = e.stream();

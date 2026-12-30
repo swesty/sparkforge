@@ -5,7 +5,9 @@ Author: swesty
 
 # Playbook: Gated DeltaNet at decode (conv1d epilogue and `gdn_recurrence`) and at prefill (`gdn_prefill`)
 
-Last checked: 2026-12-27 for the prefill section (SHA-778; no new search of published work). The rest: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
+MTP rows added 2026-12-29 from SHA-775's round trace (sparkforge `410a89b`; no new search of published work).
+Last checked: 2026-12-27 for the prefill section (SHA-778; no new search of published work) and by SHA-775's planning check at sparkforge `8f9d730`
+(no GDN kernel changed since `7514697`; published work looked up for MTP rollback, HybridSpec added). The rest: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
 SHA-1194; 2026-12-24, SHA-1318: FlashInfer's two Cake KDA PRs only). Labels and source names are defined in
 [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
@@ -157,6 +159,25 @@ written) and time it against five single-step launches that each write a snapsho
 the graph. Choose snapshots if the difference is under 0.5 ms per verify step; the slot design is simpler and already
 supported.
 
+**What SHA-775 built and measured (2026-12-29).** Snapshot slots (design D3 of `add-mtp-speculative-decoding`):
+`gdn_recurrence` row i reads slot i and writes slot i + 1, the M = 1 kernel per row; `gemv_gdn_in_proj_m5` writes conv
+block i per row; after acceptance `state_select` copies slot j + 1, conv block j and the PLE history block j into slot
+0 (code). The log-and-fold prototype was not built. The round trace, with PDL overlap removed, gives (measured shares,
+probes:SHA-775-mtp/round-shares.txt from runs/2026-12-28-SHA-775-round-nsys, sparkforge `410a89b`; `cpu_shared: yes`
+from nsys itself, so for planning):
+
+| term | per round | share of a 73.3 ms round |
+|---|---|---|
+| `gdn_recurrence`, 180 launches (36 layers × 5 rows) | 4.20 ms, 23.3 µs a launch | 5.7% |
+| all per-row verify kernels (recurrence, QSA attention and indexer per row, PLE per row) | 5.96 ms | 8.1% |
+| `state_select`, 2 launches | 1.02 ms | 1.4% |
+
+Both decisions stand: the per-row kernels are under D2's 15%, so no width recurrence is filed by that rule (SHA-1432
+already tracks a faster verify pass, the recurrence among its terms), and the copy is under D3's 2%, so indirection is
+not needed. The copy's time matches the arithmetic above (about 1.0 ms at 226.1 GB/s): in isolation `state_select`
+copies 115.6 MB in 1,066.2 µs, 217 GB/s counting read and write, and `ple_history_save` takes 2.1 µs (measured:
+probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)).
+
 ## Prefill: one layer over a 16,384-token chunk
 
 **`gdn_prefill` takes 3.49 to 3.58 ms a layer at 16,384 tokens, so 36 layers take 126 to 129 ms: 80 to 82% of the speed that the DRAM peak
@@ -223,11 +244,32 @@ patch, reports a GB10 measurement, on a much smaller model.
 | Multi-token verify (MTP) for the batch-invariant KDA recurrence: one slot per request, a span-form step over all `1 + S` rows in one launch, and a settle kernel that records what the span overwrites and rolls the slot back to the kept position, so settling with `a` rows kept leaves the slot bit for bit in the state `a` single decode steps leave; two launches, no host read, CUDA-graph capturable. Same release train: cake_gdp state pools with write slots and BF16/FP16 state with stochastic rounding | FlashInfer PR #9782, Apache-2.0, merged 2026-12-03; cake_gdp PRs #9917 and #9991 (merged 2026-11-24) and follow-ups in v0.7.7 | SM100/SM103/SM107 parts only (B200, GB200, B300, GB300, Vera Rubin); the Cake prefill is SM90/SM100a/SM103a — cc 12.1 is in no gate list. Setup: one layer, 16 heads (GLM-5.3-Flash at TP 4), 6 tokens per request, 3.6–5 rows kept on average; CUPTI kernel time of one round, cold L2 | Not portable — the gate lists exclude cc 12.1. A published point in the MTP verify design space SHA-775 is sizing: the frost row above (per-token slots, resume from `accepted − 1`) versus one slot per request plus settle. The bit-for-bit settle property is the acceptance criterion to copy |
 | Cake's generated KDA decode kernels: 23 modules across window lengths T = 1 to 6, most lengths built with 1, 2, 4 and 8 splits. At T = 1, 5 and 6 a rule picks the split from (value heads × batch) against the SM count. T = 5 and 6 use a different formulation (`coefficient-Gram`) from T = 1 to 4 | FlashInfer [PR #4279](https://github.com/flashinfer-ai/flashinfer/pull/4279), Apache-2.0, merged 2026-08-03, read 2026-12-24. Method: CAKE, [arXiv 2608.12629](https://arxiv.org/abs/2608.12629), 2026-08-12 | B200, batch 8 to 128, cold L2, geomean over FlashInfer main: 1.09× at T = 1, 1.07× at T = 2, 1.19× at T = 5, 1.24× at T = 6. No batch-1 number | Not portable: gated to cc 10.0, with BF16 state where Flash Next keeps FP32. Two ideas for the MTP verify recurrence (SHA-775): choose the split for 48 SMs at each T instead of keeping the T = 1 one, and look at what the T = 5 formulation saves before writing a loop over rows |
 | Cake's generated KDA prefill: one CTA per (sequence, head), or two with disjoint 64-row halves of the state; each CTA loads all the state rows it owns before it stores any, so the update is in place | FlashInfer [PR #4262](https://github.com/flashinfer-ai/flashinfer/pull/4262), Apache-2.0, merged 2026-08-03, read 2026-12-24 | B200, 8,192 tokens in 1 to 8 sequences, 64 and 96 heads: geomean 2.05× over MoonshotAI's FlashKDA (`_fwd_raw`), the PR's baseline | GDN prefill (SHA-778): the one-CTA-per-head layout is what our decode kernel uses. The PR's kernel keeps BF16 state; Flash Next's is FP32. Gated to cc 10.0; re-derive for 48 SMs. `gdn_prefill` was built from the block algebra, not from this kernel |
+| Block-parallel GDN verify that stores no state per token, and one commit launch that rebuilds every GDN layer's accepted state | [HybridSpec, arXiv 2611.04055](https://arxiv.org/abs/2611.04055) (Wang, Zhang, Liu, Li), 2026-11-02, CC BY 4.0, read 2026-12-27 (abstract only); no code link | GPU not stated in the abstract: GDN kernels 1.54–4.04× over the default kernels at lengths 4–16, accepted-state rebuild included; 1.75–1.88× over autoregressive decoding at one request, greedy | The log-and-fold design at verify width, done in one commit launch for all 36 layers rather than one per layer |
 | GDN identity fast path in vLLM prefill: skip the gather and scatter around the conv and recurrence when a batch has no MTP verification rows | lab:REPORT.md §13.6 (gb10-kernel-lab, live vLLM on GB10) | measured on GB10: prefill 5.95–5.97 → 5.71–5.73 s (−4.0%); a later cleanup also dropped a zero fill (§13.7) | A prefill lesson: a verify-shaped code path should cost nothing when no verify rows are present. Relevant when sparkforge adds MTP and GDN prefill (SHA-778) |
 
 ## Open questions
 
-- **Snapshots or log and fold for MTP?** Decision experiment in "What MTP needs" above (SHA-775).
+- **Snapshots or log and fold for MTP?** SHA-775 built snapshots; the recurrence's rows take 5.7% of a round
+  (measured, "What MTP needs" above). Log and fold stays untried; it is worth timing only as part of a faster verify
+  pass (SHA-1432).
+- **How does a captured graph resume from the accepted slot? (SHA-775, 2026-12-27.)** The decode graph binds each GDN
+  layer's `state_in` and `state_out` to the same `gdn_state` buffer, and `conv_in` and `conv_out` to the same
+  `gdn_conv` buffer, so the step updates in place (code: `src/engine/binding.rs`), and a replay always uses the pointers
+  it was captured with (code: `src/engine/graph.rs`). A verify step that chains slots (row m reads slot m and writes
+  slot m + 1, using the M = 1 kernel per row) leaves the accepted state in slot j, which the next replay cannot pick by
+  itself. Three ways, none measured:
+  - **copy** slot j and conv block j − 1 back to slot 0 after acceptance: 113 MB of state read and written, about 1.0 ms
+    per round at `cudaMemcpy`'s measured 226.1 GB/s counting both directions ([../gb10.md](../gb10.md)), plus 2.2 MB of
+    conv history (unverified arithmetic);
+  - **indirection**: the GDN kernels of the next round read their input slot through a device-side index the accept
+    kernel writes. No copy, but the M = 1 kernels' arguments change, and `verify`'s M = 1 checks must cover the indexed
+    form;
+  - **one graph per outcome** (k + 1 graphs, or CUDA conditional nodes) chosen after acceptance: no copy and no kernel
+    change, k + 1 times the capture and graph memory.
+
+  Decision experiment: build the copy first (simplest), time it in the round's node trace, and switch to indirection
+  only if the copy is more than about 2% of the round. **Answered (SHA-775, 2026-12-29): the copy, `state_select`,
+  takes 1.02 ms, 1.4% of a 73.3 ms round (measured share, "What MTP needs" above), so the copy stays.**
 - **What does the recurrence read from DRAM in the graph?** Decision experiment in item 2. If the reads come from DRAM
   and only the writes are absorbed, the graph's 20.8 µs means the kernel's reads already run at about 151 GB/s with
   48 CTAs, and a multi-row verify kernel will pay its state read in full.

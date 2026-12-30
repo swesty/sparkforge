@@ -113,10 +113,13 @@ See proposal.md (Why). The numbers below come from the research recorded in the 
    - Both are off by default. A target-numerics option (MXFP8 HC) must pass the precision gate on the reference set (decision 10). It must pass every correctness limit, and its mean and 99th-percentile absolute logprob difference may exceed the checkpoint-precision engine's own figures by at most 10%. Otherwise it reports FAIL and stays off. The baseline is the checkpoint-precision engine, not zero, because the reference engine itself differs from sparkforge by kernel rounding. A draft-only option (truncated head) can't change greedy output, so it reports acceptance instead.
 
 10. **Correctness gates.**
-   - **Per-layer golden diff:** activations dumped teacher-forced from a 4-layer side engine of the fleet stack, compared with the engine's per-layer output.
-   - **Reference set:** checked into the repo as token ids: the 4 fleet A/B prompts plus 16 chat transcripts, 256 target tokens each.
-   - **Noise floor, measured once:** two fleet-engine runs on the reference set that differ only in kernel rounding (the comparison behind the fleet's 96.5–97.1% top-1 band [obs]). It records:
-     - per-layer activation error, from the side engine: the relative RMS ‖engine − reference‖₂ / ‖reference‖₂ at each layer boundary, pooled over every prompt of the set (squared differences summed over the set's positions, over squared reference values summed). The largest element's error, max|d| / max|r|, is reported for information only;
+   - **Reference (SHA-1225):** Hugging Face transformers' own `qwen4_exp` modules (5.26.0, the harness's pinned version), run one decoder layer at a time from the checkpoint's dequantized weights with float32 activations. All 48 layers are compared, and it fits beside the serving lane.
+     - *Why not the fleet engine:* it decodes with the serving formats. At one row its routed experts take NVFP4 activations and its projections MXFP8 activations, and the lane rounds the BF16 `lm_head` to MXFP8. sparkforge's decode keeps BF16 activations and the BF16 `lm_head`, which is the arithmetic the model card gives for distillation. The expert formats alone put one layer's expert output 0.10–0.11 rms apart (SHA-1361), so a correct decode would fail.
+     - A fleet dump remains the natural reference for prompt chunks, which do use the serving formats.
+   - **Per-layer golden diff:** the reference's activations at every layer boundary, compared with what the captured decode graph leaves in its arena after each teacher-forced step.
+   - **Reference set:** the harness's fixed prompts (up to 256 tokens) and one of 2,560 tokens, because the indexer leaves nothing out until a prompt passes 2,051 tokens. The held-out set also ends with a 2,560-token prompt. Token ids and checksums are in sparkforge-probes; the activations (about 2 MB per token) are not checked in.
+   - **Noise floor, measured once:** a second run of the same modules with BF16 activations, so the two runs differ only in rounding. It records:
+     - per-layer activation error: the relative RMS ‖engine − reference‖₂ / ‖reference‖₂ at each layer boundary, pooled over every prompt of the set (squared differences summed over the set's positions, over squared reference values summed). The largest element's error, max|d| / max|r|, is reported for information only;
      - top-1 agreement;
      - mean and 99th-percentile absolute logprob difference of the reference tokens;
      - the difference in mean reference-token log-likelihood.
@@ -203,7 +206,7 @@ GPU suffix graph:                          wait for prefix done + copy done → 
 - **[Unread model math: router normalization, indexer compression and scoring, PLE apply, HC SiLU scale, MTP input combination]** → Each kernel ticket starts by reading the fork's source, and the golden diff (M3) catches any misreading before speed is measured.
 - **[A resident PLE table leaves about 10 GiB of margin]** → Start with disk mode. Move to resident only after the guard and a soak run show margin.
 - **[Full-model runs interrupt the experimental serving lane]** → Ask before each stop, use the runbook procedure, and health-check after restart.
-- **[The checkpoint-precision engine misses a 1.5× noise-floor limit for a legitimate reason, such as W8A16 decode against the fleet's MXFP8 activations]** → First match the reference's activation quantization in the affected kernels. If the difference is intended, change the limit through a reviewed change to this spec, with the measured figures. Never widen it silently in code.
+- **[The checkpoint-precision engine misses a 1.5× noise-floor limit for a legitimate reason, such as its FP8 KV cache, which the checkpoint does not ask for]** → First match the reference's formats in the affected kernels. If the difference is intended, change the limit through a reviewed change to this spec, with the measured figures. Never widen it silently in code.
 - **[Distinct experts per verify step are unknown (30–48 assumed)]** → Measure them in M6. The MTP ceiling moves by about 8% across that range.
 
 ## Open Questions

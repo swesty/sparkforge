@@ -44,10 +44,12 @@ pub struct QsaChunk {
 }
 
 /// Fails unless every buffer holds `tokens` tokens from position `start`, is aligned for the kernels,
-/// no written buffer overlaps another, and the chunk ends within the model's positions.
-pub fn check_qsa(plan: &QsaPrefillPlan, w: &QsaWeights, caches: &QsaCaches, x: &QsaChunk, start: u32, tokens: u32) -> Result<()> {
+/// no written buffer overlaps another, and the chunk ends within the model's positions. `ring` is the
+/// raw key ring's slot count the kernels were generated for (`codegen::qsa_prefill_ring`).
+pub fn check_qsa(plan: &QsaPrefillPlan, ring: u32, w: &QsaWeights, caches: &QsaCaches, x: &QsaChunk, start: u32, tokens: u32) -> Result<()> {
     let u = u64::from;
     let (t, end) = (u(tokens), u(start) + u(tokens));
+    ensure!(ring >= plan.compress_ratio, "a raw key ring of {ring} slots holds less than a group of {}", plan.compress_ratio);
     ensure!(end <= u(plan.positions()), "{tokens} tokens from position {start} pass the model's {} positions", plan.positions());
     let (d, id) = (u(plan.head_dim), u(plan.index_head_dim));
     // Scratch sizes are of a chunk within the plan; `check` refuses the others.
@@ -61,7 +63,7 @@ pub fn check_qsa(plan: &QsaPrefillPlan, w: &QsaWeights, caches: &QsaCaches, x: &
         Use("the index query norm", w.index_q_norm, id * 2, 2, false),
         Use("the index key norm", w.index_k_norm, id * 2, 2, false),
         Use("the projection", x.projection, t * u(plan.projection_width) * 2, 16, false),
-        Use("the raw key ring", caches.raw_ring, u(plan.compress_ratio) * id * 2, 2, true),
+        Use("the raw key ring", caches.raw_ring, u(ring) * id * 2, 2, true),
         Use("the compressed keys", caches.compressed, compressed, 16, true),
         Use("the key cache", caches.keys, cache, 16, true),
         Use("the value cache", caches.values, cache, 16, true),
@@ -101,6 +103,8 @@ mod device {
     /// The QSA prefill kernels of one plan, loaded.
     pub struct QsaPrefill<'a> {
         pub(crate) plan: &'a QsaPrefillPlan,
+        /// Slots of the raw key ring the kernels index (`codegen::qsa_prefill_ring`).
+        pub(crate) ring: u32,
         engine: &'a Engine,
         kernels: [(&'a KernelEntry, &'a CudaFunction); QSA_PREFILL_KERNELS.len()],
     }
@@ -114,7 +118,7 @@ mod device {
                 let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
                 anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
             }).collect::<Result<Vec<_>>>()?;
-            Ok(Self { plan, engine: e, kernels: found.try_into().ok().expect("one per name") })
+            Ok(Self { plan, ring: crate::codegen::qsa_prefill_ring(p), engine: e, kernels: found.try_into().ok().expect("one per name") })
         }
 
         /// One layer's attention over a chunk's `tokens` tokens from position `start`.
@@ -124,7 +128,7 @@ mod device {
         /// Every range must be live device memory of the engine's context until the launches have
         /// finished, and the caches must hold every position before `start`.
         pub unsafe fn attention(&self, w: &QsaWeights, caches: &QsaCaches, x: &QsaChunk, start: u32, tokens: u32) -> Result<()> {
-            check_qsa(self.plan, w, caches, x, start, tokens)?;
+            check_qsa(self.plan, self.ring, w, caches, x, start, tokens)?;
             unsafe {
                 self.prep(w, caches, x, start, tokens)?;
                 self.select(caches, x, start, tokens)?;
