@@ -382,11 +382,12 @@ over the layers that use them; section 1 has the measured prompt.
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
 | Prompt: chunk runner, 2.76 s to the first token at 16K with the one-pass mixer | SHA-1361, SHA-1430 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`); checks: #219 (`d15b600`), #222 (`1b7307a`) |
 | Correctness gate and logprob harness against the fleet stack | SHA-773 | `sparkforge gate` merged; ticket still open | PR #133 |
-| Flash Next decode against Hugging Face's own model code (step pipe, float32 reference) | SHA-1225 | step pipe merged; decode is as close to the reference as Hugging Face's BF16 run, but `sparkforge gate` still reports FAIL on two limits that run fails too | run of `cf25e73`: sparkforge-probes `SHA-1225-flash-next-golden/engine-1` |
+| Flash Next decode against Hugging Face's own model code (step pipe, float32 reference) | SHA-1225 | merged; `sparkforge gate` PASS on both prompt sets: top-1 agreement 94.4% / 95.0% (Hugging Face's own BF16 run: 94.3% / 94.9%), error after layer 48 0.138 / 0.124 against a limit of 0.198. Decode only, up to position 2,560 | PRs #239, #243; run of `660cca7`: sparkforge-probes `SHA-1225-flash-next-golden/engine-2` |
 
 SHA-774's open items against its own done-when: the 28 tok/s gate at 128K (met at 4K and 32K since SHA-915, not re-measured at 128K) and
 teacher-forced logprob agreement with the fleet engine. In the one greedy comparison on record, sparkforge and vLLM
-agreed on the first 12 output tokens of the 103-token smoke prompt and then diverged.
+agreed on the first 12 output tokens of the 103-token smoke prompt and then diverged. Decode's correctness is judged against Hugging Face's
+model code instead (SHA-1225, above), because the fleet engine decodes with other activation formats.
 
 ## 6. Prefill (dense models)
 
