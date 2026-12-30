@@ -2547,8 +2547,8 @@ impl Ctx<'_> {
     /// list ends at its first -1), and the full width again with K and V one byte past an aligned
     /// base, which takes the kernel's byte path (codex-review fp:91209686e711). With `--bench`,
     /// microseconds at the full width, K/V warm in L2. The tensor-core form (SHA-1315) also runs
-    /// its multi-row entry, `qsa_sparse_attention_rows`, when generated: each row against the
-    /// reference, and bit for bit against the one-row kernel on the same row.
+    /// its multi-row entry, `qsa_sparse_attention_rows`, when generated, as a row of its own: each
+    /// row against the reference, and bit for bit against the one-row kernel on the same row.
     fn qsa_attention(&mut self) -> Result<()> {
         use crate::qsa;
         let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
@@ -2628,8 +2628,12 @@ impl Ctx<'_> {
                 Ok(())
             })?)
         } else { None };
+        // Bytes: each KV head's selected K and V rows once, queries, gates, output, selection.
+        self.push("qsa_sparse_attention", format!("{h} q / {kv} kv heads x {d}: {}", what.join(", ")), err, us,
+            (width * kv * d * 2 + h * d * 2 * 3 + width * 4) as f64);
         // The verify pass's rows in one launch: rows at consecutive positions, each with its own
-        // selection, laid out at the strides the kernel was generated for.
+        // selection, laid out at the strides the kernel was generated for. With `--bench`, the
+        // launch against as many one-row launches, K/V warm in L2.
         if let Some((kr, fr)) = kernel(self.g, self.e, "qsa_sparse_attention_rows") {
             let [qrow, prow, srow, posrow] = crate::codegen::qsa_tc_row_strides(self.p)
                 .context("qsa_sparse_attention_rows without row strides")?.map(|x| x as usize);
@@ -2667,12 +2671,32 @@ impl Ctx<'_> {
                     &sels[r * srow..r * srow + width], positions - rows + r, &keys, &values, h, kv, d);
                 e_rows = e_rows.max(max_err_scaled(&to_f32(got), &want));
             }
-            what.push(format!("{rows} rows in one launch {e_rows:.1e}, {}", if same { "bit for bit as one-row launches" } else { "DIFFERS FROM one-row launches" }));
-            err = err.max(if same { e_rows } else { f64::INFINITY });
+            let mut case = format!("{rows} rows at positions {}..{}, each its own selection: {e_rows:.1e}, {}", positions - rows, positions - 1,
+                if same { "bit for bit as one-row launches" } else { "DIFFERS FROM one-row launches" });
+            let us = if self.o.bench {
+                let one = time_us(&s, 200, |_| {
+                    for r in 0..rows {
+                        let (qv, pv, sv) = (dqs.slice(r * qrow..), dps.slice(r * prow..), dsels.slice(r * srow..));
+                        let pp = dposs.slice(r * posrow..);
+                        let mut b = s.launch_builder(f);
+                        b.arg(&qv).arg(&pv).arg(&sv).arg(&pp).arg(&dk).arg(&dv).arg(&mut dout);
+                        if tc { b.arg(&mut dpart).arg(&mut dcnt); }
+                        unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                    }
+                    Ok(())
+                })?;
+                let all = time_us(&s, 200, |_| {
+                    let mut b = s.launch_builder(fr);
+                    b.arg(&dqs).arg(&dps).arg(&dsels).arg(&dposs).arg(&dk).arg(&dv).arg(&mut dall).arg(&mut dpart).arg(&mut dcnt);
+                    unsafe { b.launch(cfg(kr.grid, kr.block, kr.dyn_smem))? };
+                    Ok(())
+                })?;
+                case += &format!("; {rows} one-row launches {one:.1} us");
+                Some(all)
+            } else { None };
+            self.push("qsa_sparse_attention_rows", case, if same { e_rows } else { f64::INFINITY }, us,
+                (rows * (width * kv * d * 2 + h * d * 2 * 3 + width * 4)) as f64);
         }
-        // Bytes: each KV head's selected K and V rows once, queries, gates, output, selection.
-        self.push("qsa_sparse_attention", format!("{h} q / {kv} kv heads x {d}: {}", what.join(", ")), err, us,
-            (width * kv * d * 2 + h * d * 2 * 3 + width * 4) as f64);
         Ok(())
     }
 
