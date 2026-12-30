@@ -12,11 +12,11 @@
 
 - [x] 2.1 Compare the states and histories after select and fold, and add the second pass and its control (D4); `cargo check --features cuda` passes
 - [ ] 2.2 On a GB10, run the round checks (verify pass, round graph, MTP prefill, speculative run) on a tiny checkpoint; then, in the lane stop of 3.2, on Flash Next's weights; all pass
-- [ ] 2.3 Break the wiring on purpose (count left at 0, one layer's log bound to another's) and confirm the check fails each time on the tiny checkpoint
+- [x] 2.3 Break the wiring on purpose (count left at 0, one layer's log bound to another's) and confirm the check fails each time on the tiny checkpoint
 
 ## 3. Kernels and timing on a GB10
 
-- [ ] 3.1 Run `verify configs/qwen3.8-flash-next-nvfp4.json --mtp 4 --verify-rows 2,3,4,5,6,7,8 --bench` on spark-5 and save the run; 0 failing rows
+- [x] 3.1 Run `verify configs/qwen3.8-flash-next-nvfp4.json --mtp 4 --verify-rows 2,3,4,5,6,7,8 --bench` on spark-5 and save the run; 0 failing rows
 - [ ] 3.2 With the user's go-ahead to stop the lane, trace a round on `main` and on this branch, two traces a side; the branch's trace has 36 `gdn_recurrence_m5` and no `gdn_recurrence`
 - [ ] 3.3 In the same stop, run `generate --mtp 4 --token-by-token` on the eight fleet prompts, alternating `main` and this branch; the output ids equal `main`'s and plain decode's on every prompt, and every timing cited comes from a run with `gpu_shared: no` and `cpu_shared: no`
 
