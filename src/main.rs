@@ -87,9 +87,9 @@ enum Cmd {
     /// Correctness gate over a step-pipe engine (`generate --serve-steps`): `--requests` prints the
     /// request lines that drive it teacher-forced over an onboarding oracle bundle's prompts, and
     /// `--answers` judges the transcript of its answers against the oracle's reference (top-1
-    /// tokens, logprobs and activations). Passes when top-1 agreement is at least 96.5% and every
-    /// other metric is at most 1.5 times the oracle's noise floor (1/64 where the floor is zero).
-    /// Exits 1 on FAIL. The gate never runs the engine: for example
+    /// tokens, logprobs and activations). Limits come from the oracle's noise floor: errors and top-1
+    /// disagreement at most 1.5 times it (1/64 for an error whose floor is zero; 96.5% agreement always
+    /// passes), and mean log-likelihood within 3 standard errors of its noise. Exits 1 on FAIL. The gate never runs the engine: for example
     /// `(set -euo pipefail; t=$(mktemp -d); sparkforge gate --oracle O --requests | <engine> > "$t/answers"; sparkforge gate --oracle O --answers "$t/answers")`.
     Gate {
         /// The oracle's fixed-set bundle (manifest.json, floor.json, reference/ and floor/)

@@ -126,10 +126,19 @@ See proposal.md (Why). The numbers below come from the research recorded in the 
 
      A metric whose measured floor is zero falls back to the repo's verify tolerance (relative error 1/64).
    - **Checkpoint-precision gate:**
-     - top-1 agreement of at least 96.5%, the band's lower edge. Agreement above the band passes.
-     - every other metric at most 1.5 times its noise floor. The log-likelihood term catches errors that keep the argmax, such as a mis-scaled output head.
+     - every error at most 1.5 times its noise floor.
+     - top-1 disagreement at most 1.5 times the floor's: agreement of at least min(96.5%, 1 − 1.5 × (1 − the floor's agreement)). 96.5% is the lower edge of the fleet engine's band, and agreement above it always passes.
+     - mean log-likelihood within 3 standard errors: 3 σ √(Σ 1/Tᵢ) / n, where σ is the floor's RMS logprob difference and Tᵢ the logprobs compared in the judged set's prompt i of n. It catches errors that keep the argmax, such as a mis-scaled output head.
 
      Only a passing run's logprob figures become the baseline for the precision gate (decision 9).
+   - **Why top-1 and the log-likelihood follow the floor's spread (SHA-1247; runs in sparkforge-probes `SHA-1247-gate-limits/`):**
+     - The first gate had a fixed 96.5% top-1 minimum and allowed 1.5 times the floor's own mean log-likelihood difference. Two correct runs of Flash Next agree on only 94.3% of tokens. The mean difference is a signed average that can land near zero by chance, and its limit then did too.
+     - Seven correct runs of Llama 3.2 1B (1,376 positions each) give 210 combinations of reference, floor and engine. The old log-likelihood limit fails 73 of them, by up to 33 times. Three standard errors fail none (worst 0.96 of the limit), and doubling every logit exceeds the limit 353 times. The combinations reuse the same seven runs, so they are not 210 independent trials.
+     - A limit of three standard deviations over prompts, scaled to the set, was the alternative. It fails 10 of the 210, because eight prompts estimate a spread poorly.
+     - The rule assumes that errors at neighbouring positions are independent. Flash Next's floor supports this: its autocorrelation is within ±0.03 at lags 1 to 8. In a simulation with Flash Next's prompt lengths, an engine as noisy as the floor fails the fixed set 0.3% of the time (the old limit: 37%). If errors were equal over runs of 8 positions, it would fail 28% of the time.
+     - Hugging Face's Flash Next with one planted mistake at a time: both correct runs pass (worst figure 0.87 of its limit). One GDN head zeroed, the PLE module left out, RoPE θ 1e6, RMSNorm ε 1e-5, MLP gate and up swapped, and doubled logits all fail, on both sets.
+     - **Known miss:** an indexer budget of 1,024 tokens instead of 2,048 passes. At 2,560 tokens it changes the logprobs about as much as rounding does, so the gate does not check the budget. The limits were not tuned to catch it.
+     - The serving kernels' W4A4 activation rounding fails (layer boundary 1.64 times its limit), so this BF16 reference can't judge an engine path that uses it.
    - **Why the per-layer error is a pooled relative RMS (SHA-1001, measured on spark-5, Llama 3.1 8B, HF oracle run 6368f66b14374120a20ef707d4489a4f, gate at e6863b7):**
      - The largest-element error moves in whole bf16 steps of the largest value, and its floor is one or two such steps, so it put a correct GPU engine at exactly 1.000× its limit (layers 29 and 30).
      - An engine's error grows with position, and so does the floor's (layer 18: 1.25e-2 at positions 1–31, 1.62e-2 at 192–255). With 4 fixed prompts of at most 109 tokens, the correct engine failed 8 held-out prompts of up to 256 tokens by 1.03–1.10×. The fixed set must therefore reach every position the gate judges: four fixed prompts reach the 256-token cut, and a held-out prompt longer than every fixed prompt is refused.

@@ -176,7 +176,7 @@ fn timed(name: &str, contexts: &[usize], reps: usize) -> Timed {
 }
 
 fn limits() -> Limits {
-    Limits { min_top1: MIN_TOP1, per_layer_rel_rms: vec![], mean_abs_logprob_diff: 1e-3, p99_abs_logprob_diff: 1e-3, mean_loglik_diff: 1e-3 }
+    Limits { min_top1: MIN_TOP1, per_layer_rel_rms: vec![], mean_abs_logprob_diff: 1e-3, p99_abs_logprob_diff: 1e-3, logprob_noise: 1e-3 }
 }
 
 fn config() -> Config {
