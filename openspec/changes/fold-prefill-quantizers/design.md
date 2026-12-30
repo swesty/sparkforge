@@ -42,6 +42,8 @@ already runs in every layer call, and the routed experts run after it, so its ro
 separate steps use, and `quant_fp4_rows` what the grouped checks use. Both are the merged kernel's reference.
 
 **D6. The new forms are checked against the host quantizer of the BF16 form's own output.** Any difference in a byte fails.
+The host quantizer is defined for finite values only, so where the output holds a NaN the byte must be a NaN code, and the
+whole output is also compared with what `quant_mx8_rows` makes of it.
 Checking them against f64 was the alternative. MXFP8 has steps of 1/16 to 1/8 of a value, so that check would have to allow a
 whole step wherever a value lies near a threshold, and could not see a wrong scale choice there.
 

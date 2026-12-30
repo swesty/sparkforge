@@ -484,9 +484,10 @@ impl Ctx<'_> {
             // SAFETY: as above.
             unsafe { run.attend(&dev.weights(&s), &dev.caches(&s), &dev.chunk_mx8(&s, z, 0), start as u32, tokens as u32)? };
             let differ = dev.out_mx8.differ(&s, &out[..tokens * z.q * z.d])?;
-            self.push(QSA_PREFILL_ATTENTION_MX8_KERNEL, format!("{tokens} tok from {start}, {} NaN bytes in V: {differ} bytes differ from the host quantizer of {}'s output", bad.len(), QSA_PREFILL_KERNELS[2]),
-                exact(differ), None, 0.0);
-            all = all.max(err).max(exact(differ));
+            let from_kernel = dev.out_mx8.differ_from_kernel(self.e, &dev.out, tokens)?;
+            self.push(QSA_PREFILL_ATTENTION_MX8_KERNEL, format!("{tokens} tok from {start}, {} NaN bytes in V: of {}'s output, {differ} bytes differ from the host quantizer and {from_kernel} from quant_mx8_rows", bad.len(), QSA_PREFILL_KERNELS[2]),
+                exact(differ + from_kernel), None, 0.0);
+            all = all.max(err).max(exact(differ + from_kernel));
         }
         Ok(all)
     }
