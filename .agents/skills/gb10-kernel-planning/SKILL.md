@@ -34,6 +34,7 @@ Identify the kernel (from the ticket, a kernel name, or the user's question) and
 | `gemv_hc_up`, `gemv_hc_down_inject`, `gemv_hc_down_final`, `hc_*` mixer kernels | `knowledge/playbooks/hyperconnection.md` |
 | `embed_gather`, `embed_prefill`, `ple_*`, `gemv_ple_*`, `gemm_ple_*` | `knowledge/playbooks/ple.md` |
 | `argmax_advance`, temperature sampling, MTP verify's accept/reject | `knowledge/playbooks/sampler.md` |
+| `dflash_*`, `gemm_dflash_*`: the DFlash2 drafter's context, block, attention and selector | `knowledge/playbooks/dflash2-drafter.md` |
 
 Also read, when they apply:
 

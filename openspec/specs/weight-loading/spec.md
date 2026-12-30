@@ -672,3 +672,77 @@ command SHALL report the largest difference from the BF16 matrix's product as in
 #### Scenario: Flash Next on GB10
 - **WHEN** the command runs on the Flash Next checkpoint on spark-5
 - **THEN** 357.6 MB are loaded and read back, and the kernel's scores pass
+
+### Requirement: A drafter checkpoint is checked before it loads
+
+Every tensor the drafter's plan needs SHALL be present with the planned shape and dtype BF16. A missing tensor, a wrong
+shape or dtype, or a tensor the plan does not use SHALL fail the load before any GPU work and name the tensor. Only
+`.safetensors` files SHALL be opened.
+
+#### Scenario: The Flash Next drafter
+- **WHEN** `incoai/Qwen3.8-Flash-Next-DFlash2` is opened
+- **THEN** all 81 tensors are matched to the plan
+
+#### Scenario: An extra tensor
+- **WHEN** a drafter checkpoint also holds its own `lm_head.weight`
+- **THEN** the load fails and names `lm_head.weight`
+
+### Requirement: The drafter uses the target's embedding and head
+
+The drafter SHALL read the target's embedding in place. It SHALL score drafts with the target's 4-bit copy of `lm_head`
+where the target's plan has one (`--draft-head`), and otherwise with `lm_head` itself, in the storage form the target loaded
+it in. It SHALL NOT make a copy of its own. A target whose 4-bit copy lacks a kernel for 2 to 7 rows SHALL be refused.
+
+#### Scenario: 12-bit head
+- **WHEN** the target's `lm_head` is stored in the 12-bit form
+- **THEN** the drafter's logits come from that copy, and loading the drafter adds no second head
+
+#### Scenario: 4-bit head
+- **WHEN** Flash Next is planned with `--draft-head` and widths 2 to 7
+- **THEN** a pass with 4 drafts launches `gemv_lm_head_draft_m4`, and reads 1,362 MB of weights in place of 1,960
+
+#### Scenario: A missing width
+- **WHEN** the target's 4-bit copy has kernels for 2 and 3 rows only
+- **THEN** planning the drafter fails and names 4 rows
+
+### Requirement: Drafter memory is admitted with its weights
+
+Loading a drafter SHALL count its weights, window cache and working buffers in the serialized memory admission before
+allocating them.
+
+#### Scenario: Not enough memory
+- **WHEN** the drafter's bytes would take MemAvailable below the admission reserve
+- **THEN** the load is refused before any allocation, and the message states the bytes needed and available
+
+### Requirement: The decode load carries the MTP layer with or without speculation
+
+For a checkpoint with an MTP layer, the decode weight load SHALL check, copy and admit every `mtp.*` tensor whether or
+not `--mtp` is given, its routed experts repacked for the decode GEMV as the target's are, so `--mtp` adds no weight
+bytes and plain decode's plans and admitted bytes are unchanged by this change.
+
+#### Scenario: Flash Next with MTP
+- **WHEN** `generate --mtp 4` loads Flash Next
+- **THEN** the MTP layer's tensors, about 1.60 GB including 512 W4A16 NVFP4 experts, are among the copied decode weights, and the admitted weight bytes equal those of the same load without `--mtp`
+
+#### Scenario: Flash Next without MTP
+- **WHEN** `generate` loads Flash Next without `--mtp`
+- **THEN** the admitted bytes are the same as before this change
+
+### Requirement: Speculative decode admits its extra state
+
+With `--mtp`, admission SHALL also cover the MTP layer's KV and indexer caches, the recurrent-state slots for every
+verify row, room for k + 1 provisional positions in every cache and ring, and the resident PLE table, and SHALL refuse
+before any weight is copied when they do not fit. Whether speculation runs is settled before admission: with the PLE
+table on disk (`--ple disk`) `generate --mtp` decodes without speculation (spec `speculative-decoding`) and is admitted
+as plain decode is. A resident table that does not fit is refused, not moved to disk: the fallback happens only when
+`--ple disk` asks for it.
+
+#### Scenario: Not enough memory
+- **WHEN** `generate --mtp 4` runs while another engine holds most of the GPU's memory
+- **THEN** admission refuses before any copy and names the bytes asked for and available
+
+#### Scenario: Room for plain decode but not for speculation
+- **WHEN** `generate --mtp 4` runs with memory for plain decode's load but not for the resident PLE table and the
+  speculative state
+- **THEN** admission refuses and names the bytes asked for and available, and `generate --mtp 4 --ple disk` on the same
+  host decodes without speculation, admitted at plain decode's bytes
