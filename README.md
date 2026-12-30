@@ -50,6 +50,10 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
   chunk. A prompt's output can differ from run to run at temperature 0, most likely because the routed experts' rows are added in the order they finish in (not confirmed).
+- **Decode checked against Hugging Face's model code** (SHA-1225, `660cca7`): `sparkforge gate` passes on both prompt sets, 12 prompts
+  and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
+  Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
+  seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
 - **Speculative decoding** (SHA-775): `generate --mtp 4 --token-by-token` decodes the fleet's 8 A/B prompts at
   42.7 tok/s (29.8 to 57.1 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position
   (0.761 / 0.562 / 0.409 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and the same output ids as plain decode. With
