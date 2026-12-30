@@ -28,6 +28,12 @@ mod input_prefill;
 mod moe_layer_prefill;
 mod moe_prefill;
 mod qsa_prefill;
+mod accept;
+mod mtp_input;
+mod draft_selection;
+mod ple_rows;
+mod state_select;
+mod verify_rows;
 
 /// Layers of random weights the decode-step check runs.
 pub const STEP_LAYERS: usize = 2;
@@ -1022,7 +1028,7 @@ impl Ctx<'_> {
         let other = candidates.iter().filter(|&&(h, kv, hd)| h > 0 && kv > 0 && h % kv == 0 && hd % 16 == 0).find_map(|&(h, kv, hd)| {
             let mut o = m.clone();
             (o.heads, o.kv_heads, o.head_dim) = (h, kv, hd);
-            let op = crate::plan::build(&o, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx, verify_rows: vec![] });
+            let op = crate::plan::build(&o, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx, verify_rows: vec![], mtp: None });
             let og = crate::codegen::generate(&op);
             let complete = op.prefill_attn.is_some() && crate::codegen::missing_prefill_kernels(&op, &og).is_empty()
                 && crate::forward::KERNELS.iter().chain(&crate::forward::PREFILL_KERNELS).all(|n| og.kernels.iter().any(|k| k.entry == *n && k.status == "generated"));
@@ -2322,7 +2328,7 @@ impl Ctx<'_> {
         let to_f64 = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<_>>();
         let (qw, kw) = (self.rng.bf16(d), self.rng.bf16(d));
         let (dqw, dkw) = (s.memcpy_stod(&qw)?, s.memcpy_stod(&kw)?);
-        let mut ring = s.alloc_zeros::<u16>(r * d)?;
+        let mut ring = s.alloc_zeros::<u16>(crate::codegen::qsa_ring_slots(self.p, &qi) as usize * d)?;
         let mut comp = s.alloc_zeros::<u16>(max_groups * d)?;
         let mut q_out = s.alloc_zeros::<u16>(h * d)?;
         let mut dpos = s.alloc_zeros::<i32>(1)?;
@@ -2886,7 +2892,7 @@ impl Ctx<'_> {
         let Some(r) = self.p.moe_router.clone() else { return Ok(()) };
         // With no width requested, draw nothing: every later check keeps the inputs it gets
         // without --verify-rows.
-        if self.p.moe_router_widths.is_empty() { return Ok(()); }
+        if self.p.router_widths().is_empty() { return Ok(()); }
         let Some((k1, f1)) = kernel(self.g, self.e, "moe_router") else { return Ok(()) };
         let s = self.e.stream().clone();
         let (e, h, topk) = (r.experts as usize, r.hidden as usize, r.topk as usize);
@@ -2897,7 +2903,7 @@ impl Ctx<'_> {
         let row = w[(e - 2) * h..(e - 1) * h].to_vec();
         w[h..2 * h].copy_from_slice(&row);
         let dw = s.memcpy_stod(&w)?;
-        for wr in self.p.moe_router_widths.clone() {
+        for wr in self.p.router_widths() {
             let entry = format!("moe_router_m{}", wr.rows);
             let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
             let (m, umax) = (wr.rows as usize, wr.u_max as usize);
@@ -3005,11 +3011,25 @@ impl Ctx<'_> {
     /// every other counter must be back at 0. With `--bench`, the recorded and U_max routings are
     /// timed against M back-to-back M = 1 layers on the same routes.
     fn moe_mixed_widths(&mut self) -> Result<()> {
+        if let (Some(r), Some(l)) = (self.p.moe_router.clone(), self.p.moe_layer.clone()) {
+            let widths = self.p.moe_mixed_widths.clone();
+            self.f9_widths(r, l, widths, "")?;
+        }
+        if let Some((Some(r), Some(l), widths)) = self.p.mtp.as_ref().map(|m| (m.moe_router.clone(), m.moe_layer.clone(), m.moe_mixed_widths.clone())) {
+            self.f9_widths(r, l, widths, "mtp_")?;
+        }
+        Ok(())
+    }
+
+    /// The width F9 kernels of one F9 layer (`prefix` "" for the main layers, "mtp_" for the MTP
+    /// layer's, design D10) against its M = 1 kernels row by row, bit for bit, and every row against
+    /// an f64 reference, with the layer's shared-expert format (MXFP8, or BF16 without scales).
+    fn f9_widths(&mut self, r: crate::plan::MoeRouterPlan, l: crate::plan::MoeLayerPlan, widths: Vec<crate::plan::MoeMixedWidth>, prefix: &str) -> Result<()> {
         use crate::{fp4, mx8};
-        let (Some(r), Some(l)) = (self.p.moe_router.clone(), self.p.moe_layer.clone()) else { return Ok(()) };
         let Some(f) = l.mixed.clone() else { return Ok(()) };
-        if self.p.moe_mixed_widths.is_empty() { return Ok(()); }
-        let (Some((ka, fa)), Some((kb, fb))) = (kernel(self.g, self.e, "moe_mixed_gate_up"), kernel(self.g, self.e, "moe_mixed_down")) else { return Ok(()) };
+        if widths.is_empty() { return Ok(()); }
+        let (Some((ka, fa)), Some((kb, fb))) = (kernel(self.g, self.e, &format!("{prefix}moe_mixed_gate_up")), kernel(self.g, self.e, &format!("{prefix}moe_mixed_down")))
+        else { return Ok(()) };
         let s = self.e.stream().clone();
         let (e, h, topk, inter) = (r.experts as usize, l.hidden as usize, l.topk as usize, l.inter as usize);
         let slots = topk + 1;
@@ -3019,7 +3039,7 @@ impl Ctx<'_> {
         let silu = |g: f64, u: f64| { let e = (-g.abs()).exp(); if g >= 0.0 { g * u / (1.0 + e) } else { g * u * e / (1.0 + e) } };
         // Each routing of each width, as per-row ids.
         let mut routings: Vec<(u32, &str, Vec<Vec<i32>>)> = vec![];
-        for w in &self.p.moe_mixed_widths {
+        for w in &widths {
             let m = w.rows as usize;
             // Flash Next's routes (top 10 of 512); another model's experts keep them only while each
             // row's ids stay distinct.
@@ -3043,7 +3063,7 @@ impl Ctx<'_> {
         let mut used: Vec<i32> = routings.iter().flat_map(|r| r.2.iter().flatten().copied()).collect();
         used.sort_unstable();
         used.dedup();
-        let fp = |n: &str| self.p.gemv.iter().find(|g| g.linear == n).and_then(|g| g.fp4.clone()).expect("planned");
+        let fp = |n: &str| self.p.decode_gemvs().find(|g| g.linear == format!("{prefix}{n}")).and_then(|g| g.fp4.clone()).expect("planned");
         let (f1, f2) = (fp("expert_gate_up"), fp("expert_down"));
         let mut frng = fp4::Rng(self.rng.next_u64() | 1);
         let o1 = fp4::Operands::random(&f1, 2 * inter, h, used.len(), &mut frng);
@@ -3051,6 +3071,23 @@ impl Ctx<'_> {
         let mut mrng = fp4::Rng(self.rng.next_u64() | 1);
         let m1 = mx8::Operands::random(2 * inter, h, &mut mrng)?;
         let m2 = mx8::Operands::random(h, inter, &mut mrng)?;
+        // A BF16 shared expert's rows (design D10): random BF16 at a sixteenth of the generator's
+        // range, so its activations stay near 1. The MXFP8 operands above go unused then.
+        let bf16_shared = if l.shared_bf16 {
+            let mut q = |n: usize| self.rng.bf16(n).iter().map(|&v| f2bf(bf2f(v) / 16.0)).collect::<Vec<u16>>();
+            Some((q(2 * inter * h), q(h * inter)))
+        } else { None };
+        let bf = bf16_shared.is_some();
+        // The shared expert's gate/up (which 0, K = h) or down (which 1, K = inter) rows in f64.
+        let shared_ref = |which: usize, x: &[f64]| -> Result<Vec<f64>> {
+            match &bf16_shared {
+                Some((gu, dn)) => {
+                    let (w, k) = if which == 0 { (gu, h) } else { (dn, inter) };
+                    Ok(w.chunks(k).map(|row| row.iter().zip(x).map(|(&a, b)| f64::from(bf2f(a)) * b).sum()).collect())
+                }
+                None => if which == 0 { m1.reference(x) } else { m2.reference(x) },
+            }
+        };
         let place = |o: &fp4::Operands, g: &crate::plan::Fp4Gemv| -> Result<(CudaSlice<u8>, CudaSlice<u8>, CudaSlice<f32>)> {
             let (w, sf) = o.packed()?;
             let (cb, sb, gst) = (o.n * o.k / 2, o.n * o.k / 16, g.gscale_stride as usize);
@@ -3067,7 +3104,12 @@ impl Ctx<'_> {
         };
         let (w1, sf1, gs1) = place(&o1, &f1)?;
         let (w2, sf2, gs2) = place(&o2, &f2)?;
-        let (mw1, ms1, mw2, ms2) = (s.memcpy_stod(&m1.w)?, s.memcpy_stod(&m1.s)?, s.memcpy_stod(&m2.w)?, s.memcpy_stod(&m2.s)?);
+        let le = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (mw1, mw2) = match &bf16_shared {
+            Some((gu, dn)) => (s.memcpy_stod(&le(gu))?, s.memcpy_stod(&le(dn))?),
+            None => (s.memcpy_stod(&m1.w)?, s.memcpy_stod(&m2.w)?),
+        };
+        let (ms1, ms2) = (s.memcpy_stod(&m1.s)?, s.memcpy_stod(&m2.s)?);
         let gate: Vec<u16> = self.rng.bf16(h).iter().map(|&v| f2bf(bf2f(v) / 32.0)).collect();
         let dgate = s.memcpy_stod(&gate)?;
         let words = |bytes: u64| (bytes as usize / 4).max(1);
@@ -3076,16 +3118,28 @@ impl Ctx<'_> {
         let (mut p2, mut c2) = (s.alloc_zeros::<u8>((f.dn_workspace_bytes as usize).max(4))?, s.alloc_zeros::<u32>(words(f.dn_counter_bytes))?);
         // The M = 1 layer on one row: (act [slots][inter], gate bits, out [h]).
         let mut m1_layer = |x: &CudaSlice<u16>, ids: &CudaSlice<i32>, wts: &CudaSlice<f32>, act: &mut CudaSlice<u16>, sg: &mut CudaSlice<f32>, out: &mut CudaSlice<u16>| -> Result<()> {
+            // A BF16 shared expert's kernels take no scales (`Ss`).
             unsafe {
-                s.launch_builder(fa).arg(&w1).arg(&sf1).arg(&gs1).arg(ids).arg(x).arg(&mw1).arg(&ms1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
-                    .arg(&mut p1).arg(&mut c1).launch(cfg(ka.grid, ka.block, ka.dyn_smem))?;
-                s.launch_builder(fb).arg(&w2).arg(&sf2).arg(&gs2).arg(ids).arg(wts).arg(&*act).arg(&mw2).arg(&ms2).arg(&*sg)
-                    .arg(&mut *out).arg(&mut p2).arg(&mut c2).launch(cfg(kb.grid, kb.block, kb.dyn_smem))?;
+                let mut b = s.launch_builder(fa);
+                b.arg(&w1).arg(&sf1).arg(&gs1).arg(ids).arg(x).arg(&mw1);
+                if !bf { b.arg(&ms1); }
+                b.arg(&dgate).arg(&mut *act).arg(&mut *sg).arg(&mut p1).arg(&mut c1).launch(cfg(ka.grid, ka.block, ka.dyn_smem))?;
+                let mut b = s.launch_builder(fb);
+                b.arg(&w2).arg(&sf2).arg(&gs2).arg(ids).arg(wts).arg(&*act).arg(&mw2);
+                if !bf { b.arg(&ms2); }
+                b.arg(&*sg).arg(&mut *out).arg(&mut p2).arg(&mut c2).launch(cfg(kb.grid, kb.block, kb.dyn_smem))?;
             }
             Ok(())
         };
-        for w in self.p.moe_mixed_widths.clone() {
-            let (gu_e, dn_e) = (format!("moe_mixed_gate_up_m{}", w.rows), format!("moe_mixed_down_m{}", w.rows));
+        // The M = 1 kernels' worst row against the f64 reference, over every width's rows.
+        // (gate/up: activations and gate; down: output).
+        let (mut m1_worst, mut m1_rows) = ((0f64, 0f64), 0usize);
+        // One M = 1 layer's time (gate/up then down) and bytes, from the width rows' M = 1 series:
+        // recorded routes when a width has them, else the first timed routing.
+        let mut m1_recorded: Option<(f64, f64)> = None;
+        let mut m1_first: Option<(f64, f64)> = None;
+        for w in widths.clone() {
+            let (gu_e, dn_e) = (format!("{prefix}moe_mixed_gate_up_m{}", w.rows), format!("{prefix}moe_mixed_down_m{}", w.rows));
             let (Some((kwa, bwa)), Some((kwb, bwb))) = (bound(self.g, self.e, &gu_e), bound(self.g, self.e, &dn_e)) else { continue };
             // One shared row covers both kernels, on the evidence of their recorded launches.
             let log = self.rows;
@@ -3148,10 +3202,18 @@ impl Ctx<'_> {
                 let mut out = s.memcpy_stod(&vec![0xffffu16; m * h])?;
                 let mut layer = |act: &mut CudaSlice<u16>, sg: &mut CudaSlice<f32>, out: &mut CudaSlice<u16>, cw1: &mut CudaSlice<u32>, cw2: &mut CudaSlice<u32>| -> Result<()> {
                     unsafe {
-                        launched(log, &bwa, |f| s.launch_builder(f).arg(&w1).arg(&sf1).arg(&gs1).arg(&dgroups).arg(&dx).arg(&mw1).arg(&ms1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
-                            .arg(&mut pw1).arg(&mut *cw1).launch(cfg(kwa.grid, kwa.block, kwa.dyn_smem)))?;
-                        launched(log, &bwb, |f| s.launch_builder(f).arg(&w2).arg(&sf2).arg(&gs2).arg(&dgroups).arg(&dwts).arg(&*act).arg(&mw2).arg(&ms2).arg(&*sg)
-                            .arg(&mut *out).arg(&mut pw2).arg(&mut *cw2).launch(cfg(kwb.grid, kwb.block, kwb.dyn_smem)))?;
+                        launched(log, &bwa, |f| {
+                            let mut b = s.launch_builder(f);
+                            b.arg(&w1).arg(&sf1).arg(&gs1).arg(&dgroups).arg(&dx).arg(&mw1);
+                            if !bf { b.arg(&ms1); }
+                            b.arg(&dgate).arg(&mut *act).arg(&mut *sg).arg(&mut pw1).arg(&mut *cw1).launch(cfg(kwa.grid, kwa.block, kwa.dyn_smem))
+                        })?;
+                        launched(log, &bwb, |f| {
+                            let mut b = s.launch_builder(f);
+                            b.arg(&w2).arg(&sf2).arg(&gs2).arg(&dgroups).arg(&dwts).arg(&*act).arg(&mw2);
+                            if !bf { b.arg(&ms2); }
+                            b.arg(&*sg).arg(&mut *out).arg(&mut pw2).arg(&mut *cw2).launch(cfg(kwb.grid, kwb.block, kwb.dyn_smem))
+                        })?;
                     }
                     Ok(())
                 };
@@ -3168,20 +3230,28 @@ impl Ctx<'_> {
                     let xf = to_f64(&x[i * h..(i + 1) * h]);
                     let local: Vec<u32> = ids[i].iter().map(|v| used.binary_search(v).expect("every routed id has operands") as u32).collect();
                     let mut gu_ref = o1.reference(&f1, &local, &xf)?;
-                    gu_ref.extend(m1.reference(&xf)?);
+                    gu_ref.extend(shared_ref(0, &xf)?);
                     let act_ref: Vec<f64> = (0..slots).flat_map(|si| { let g = &gu_ref; (0..inter).map(move |rr| silu(g[si * 2 * inter + rr], g[si * 2 * inter + inter + rr])) }).collect();
-                    let ra = &gact[i * slots * inter..(i + 1) * slots * inter];
-                    let ga = to_f64(ra);
-                    let mut dn_ref = o2.reference(&f2, &local, &ga[..topk * inter])?;
-                    dn_ref.extend(m2.reference(&ga[topk * inter..])?);
                     let sig = crate::moe::sigmoid(xf.iter().zip(&gate).map(|(a, &b)| a * bf2f(b) as f64).sum());
                     let rw = &wts[i * topk..(i + 1) * topk];
-                    let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| rw[si] as f64 * dn_ref[si * h + hh]).sum::<f64>() + sig * dn_ref[topk * h + hh]).collect();
-                    let (sa, ta) = (to_f32(ra), topk * inter);
-                    let ea = max_err_scaled(&sa[..ta], &act_ref[..ta]).max(max_err_scaled(&sa[ta..], &act_ref[ta..]));
-                    let eo = max_err_scaled(&to_f32(&gout[i * h..(i + 1) * h]), &out_ref);
-                    let es = (gsg[i] as f64 - sig).abs() / sig.abs().max(1e-30);
+                    // One row's errors (activations, output, gate): the output's reference is built
+                    // from that row's own activations.
+                    let score = |ra: &[u16], sgv: f32, orow: &[u16]| -> Result<(f64, f64, f64)> {
+                        let ga = to_f64(ra);
+                        let mut dn_ref = o2.reference(&f2, &local, &ga[..topk * inter])?;
+                        dn_ref.extend(shared_ref(1, &ga[topk * inter..])?);
+                        let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| rw[si] as f64 * dn_ref[si * h + hh]).sum::<f64>() + sig * dn_ref[topk * h + hh]).collect();
+                        let (sa, ta) = (to_f32(ra), topk * inter);
+                        let ea = max_err_scaled(&sa[..ta], &act_ref[..ta]).max(max_err_scaled(&sa[ta..], &act_ref[ta..]));
+                        Ok((ea, max_err_scaled(&to_f32(orow), &out_ref), (sgv as f64 - sig).abs() / sig.abs().max(1e-30)))
+                    };
+                    let (ea, eo, es) = score(&gact[i * slots * inter..(i + 1) * slots * inter], gsg[i], &gout[i * h..(i + 1) * h])?;
                     let ei = ea.max(eo).max(es);
+                    // The M = 1 layer's own output for the row, against the same reference.
+                    let (ma, mo, ms) = score(&want[i].0, f32::from_bits(want[i].1), &want[i].2)?;
+                    let nan_inf = |e: f64| if e.is_nan() { f64::INFINITY } else { e };
+                    m1_worst = (m1_worst.0.max(nan_inf(ma.max(ms))), m1_worst.1.max(nan_inf(mo)));
+                    m1_rows += 1;
                     // NaN (a sentinel the kernel never wrote) counts as the worst error.
                     let ei = if ei.is_nan() { f64::INFINITY } else { ei };
                     if ei >= TOL { bad.push(format!("ROW {i} OFF THE f64 REFERENCE ({label}, U {u}): act {ea:.1e}, out {eo:.1e}, gate {es:.1e}")); }
@@ -3201,6 +3271,9 @@ impl Ctx<'_> {
                     timing.push(format!("{label}: {tw:.1} us ({:.0} GB/s over U x {:.2} MB + shared {:.2} MB) vs {t1:.1} us for {m} M = 1 layers ({:.2}x)",
                         bytes / (tw * 1e3), w.expert_bytes as f64 / 1e6, w.shared_bytes as f64 / 1e6, t1 / tw));
                     if *label == "recorded" { last_us = Some(tw); last_bytes = bytes; }
+                    let m1 = (t1 / m as f64, l.topk as f64 * w.expert_bytes as f64 + w.shared_bytes as f64);
+                    if *label == "recorded" && m1_recorded.is_none() { m1_recorded = Some(m1); }
+                    if m1_first.is_none() { m1_first = Some(m1); }
                     // Leave no stale state for a later case.
                     if s.memcpy_dtov(&cw2)?.iter().any(|&c| c != 0) || s.memcpy_dtov(&cw1)?.iter().any(|&c| c != 0) { bad.push(format!("COUNTERS NOT RESET AFTER TIMING ({label})")); }
                 }
@@ -3213,6 +3286,23 @@ impl Ctx<'_> {
             if !timing.is_empty() { case += &format!("; {}", timing.join("; ")); }
             let err = if bad.is_empty() { worst.0 } else { f64::INFINITY };
             self.push_case(row_case, case, err, last_us, last_bytes);
+        }
+        // The main layers' M = 1 F9 has its own layer check (`moe_layer`); another F9 layer's M = 1
+        // kernels are checked here, on the rows above.
+        if !prefix.is_empty() && m1_rows > 0 {
+            let what = format!("{} shared expert, top {} of {}, {m1_rows} rows of every width's routings, one row at a time", if l.shared_bf16 { "BF16" } else { "MXFP8" },
+                l.topk, r.experts);
+            let err = |e: f64| if e < TOL { e } else { f64::INFINITY };
+            let timed = m1_recorded.or(m1_first);
+            let note = match (timed, m1_recorded) {
+                (None, _) => "",
+                (Some(_), Some(_)) => "; timed: one M = 1 layer (gate/up then down) over recorded routes",
+                (Some(_), None) => "; timed: one M = 1 layer (gate/up then down) over disjoint routes",
+            };
+            self.push(&format!("{prefix}moe_mixed_gate_up"), format!("{what}: activations and gate within the f64 reference (worst {:.1e}){note}", m1_worst.0),
+                err(m1_worst.0), timed.map(|t| t.0), timed.map_or(0.0, |t| t.1));
+            self.push(&format!("{prefix}moe_mixed_down"), format!("{what}: output from the row's activations within the f64 reference (worst {:.1e}){}", m1_worst.1,
+                if timed.is_some() { "; timed with gate/up on its row" } else { "" }), err(m1_worst.1), None, 0.0);
         }
         Ok(())
     }
@@ -4123,7 +4213,7 @@ impl Ctx<'_> {
     fn gemvs(&mut self) -> Result<()> {
         let s = self.e.stream().clone();
         let l2 = self.p.target.l2_bytes as usize;
-        for gp in self.p.gemv.clone() {
+        for gp in self.p.decode_gemvs().cloned().collect::<Vec<_>>() {
             let entry = format!("gemv_{}", gp.linear);
             let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
             if let Some(fp) = &gp.fp4 {
@@ -4207,7 +4297,8 @@ impl Ctx<'_> {
         // `hc_down_pre_m<M>`'s row, by width: both downs launch it, each on its own inputs, so its row
         // is reported after both, with the failures and the worst error of either.
         let mut pre_rows = std::collections::BTreeMap::<u32, HcPreRow>::new();
-        for wp in self.p.gemv_widths.clone() {
+        // The target's widths, then the MTP layer's mixers' (`gemv_mtp_hc_*_m<M>`).
+        for wp in self.p.decode_gemv_widths().cloned().collect::<Vec<_>>() {
             let Some(hc) = wp.hc.clone() else { continue };
             let base = format!("gemv_{}", wp.linear);
             let entry = format!("{base}_m{}", wp.rows);
@@ -4667,7 +4758,7 @@ impl Ctx<'_> {
         use cudarc::driver::CudaSlice;
         let s = self.e.stream().clone();
         let mut linears: Vec<String> = vec![];
-        for g in &self.p.gemv_widths {
+        for g in self.p.decode_gemv_widths() {
             if !linears.contains(&g.linear) { linears.push(g.linear.clone()); }
         }
         // One leak control per width template: BF16, MXFP8, 12-bit.
@@ -4683,9 +4774,9 @@ impl Ctx<'_> {
         } else { vec![] };
         for lin in linears {
             let base = format!("gemv_{lin}");
-            let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
+            let widths: Vec<crate::plan::GemvPlan> = self.p.decode_gemv_widths()
                 .filter(|g| g.linear == lin && kernel(self.g, self.e, &format!("{base}_m{}", g.rows)).is_some()).cloned().collect();
-            let Some(m1) = self.p.gemv.iter().find(|g| g.linear == lin).cloned() else { continue };
+            let Some(m1) = self.p.decode_gemvs().find(|g| g.linear == lin).cloned() else { continue };
             // The HyperConnection kernels and dense NVFP4 GEMVs have inputs of their own
             // (`hc_widths`, `fp4_widths`).
             if m1.hc.is_some() || m1.fp4.is_some() {
@@ -5302,12 +5393,18 @@ fn philox_words(group: u32, step: u64, seed: u64) -> [u32; 4] {
 }
 
 fn temperature_reference(logits: &[u16], temp: f64, seed: u64, step: u64) -> usize {
-    let top = logits.iter().map(|&x| f64::from(bf2f(x))).fold(f64::NEG_INFINITY, f64::max);
+    temperature_reference_excluding(logits, temp, seed, step, None)
+}
+
+/// [`temperature_reference`] over every token but `exclude`, with the same noise: the verify
+/// pass's draw from a row's distribution with its rejected draft removed (design D4).
+fn temperature_reference_excluding(logits: &[u16], temp: f64, seed: u64, step: u64, exclude: Option<usize>) -> usize {
+    let top = logits.iter().enumerate().filter(|&(i, _)| Some(i) != exclude).map(|(_, &x)| f64::from(bf2f(x))).fold(f64::NEG_INFINITY, f64::max);
     let mut best = None;
     for (group, chunk) in logits.chunks(4).enumerate() {
         for (lane, (&raw, bits)) in chunk.iter().zip(philox_words(group as u32, step, seed)).enumerate() {
             let logit = f64::from(bf2f(raw));
-            if logit.is_nan() || (top == f64::INFINITY && logit != top) {
+            if Some(group * 4 + lane) == exclude || logit.is_nan() || (top == f64::INFINITY && logit != top) {
                 continue;
             }
             let uniform = (f64::from(bits >> 9) + 0.5) / 8_388_608.0;
@@ -5395,8 +5492,13 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.residual().context("residual_add")?;
     c.token_kernels().context("embed_gather and argmax_advance")?;
     c.temperature_sampler().context("temperature sampler")?;
+    c.verify_rows().context("verify pass header and per-row results")?;
+    c.accept().context("speculative round acceptance")?;
+    c.state_select().context("speculative round rollback")?;
+    c.ple_history_save().context("verify pass PLE save")?;
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
+    c.mtp_input().context("MTP input fusion")?;
     c.hc_widths().context("HyperConnection width variants")?;
     c.fp4_widths().context("NVFP4 width variants")?;
     c.router_widths().context("MoE router width variants")?;
@@ -5404,8 +5506,11 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
     c.qsa_attention().context("qsa sparse attention")?;
+    c.qsa_draft_selection().context("MTP draft selection reuse")?;
+    c.qsa_attention_shared().context("qsa sparse attention over a shared draft's list")?;
     c.qsa_append().context("qsa q/k norm, rope and kv append")?;
     c.ple_gather().context("ple ngram gather")?;
+    c.ple_rows().context("ple ngram rows")?;
     c.ple_conv().context("ple conv, norm and apply")?;
     c.moe_router().context("moe router")?;
     c.moe_layer().context("moe layer")?;

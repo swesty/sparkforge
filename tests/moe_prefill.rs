@@ -19,7 +19,7 @@ fn spec_of(v: &Value) -> ModelSpec {
 }
 
 fn plan_at(v: &Value, tokens: u32, t: &Target) -> plan::Plan {
-    plan::build(&spec_of(v), t, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![] })
+    plan::build(&spec_of(v), t, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![], mtp: None })
 }
 
 fn grouped(tokens: u32) -> MoePrefillPlan {
@@ -119,7 +119,7 @@ fn a_40960_byte_target_gets_no_grouped_plan_and_a_note() {
 fn experts_too_wide_for_stationary_activations_stream_their_rows() {
     assert_eq!(plan::moe_prefill_down_smem(1_152, 2), 62_208);
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/inkling-2-mini.json").unwrap(), None).unwrap();
-    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![] });
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![], mtp: None });
     let g = p.moe_prefill.as_ref().expect("Inkling 2 mini keeps its grouped plan");
     assert_eq!((g.inter, g.down_stationary, g.down_rows(), g.down_stages, g.down_smem), (1_152, false, 128, 2, 43_008));
     // Half the L2, as before: 3 of 18 N-tiles are 12 MiB at 16,384 tokens.
@@ -540,7 +540,7 @@ fn without_a_grouped_plan_no_grouped_kernel_is_listed() {
         }
     }
     for p in [plan_at(&v, 16_384, &GB10), plan_at(&raw(), 16_384, &Target { arch: "sm_121", ..GB10 }),
-        plan::build(&spec_of(&serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap()), &GB10, &plan::PlanOpts { prefill_tokens: 4096, ctx: 4096, verify_rows: vec![] })] {
+        plan::build(&spec_of(&serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap()), &GB10, &plan::PlanOpts { prefill_tokens: 4096, ctx: 4096, verify_rows: vec![], mtp: None })] {
         let g = codegen::generate(&p);
         let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
         for k in MOE_PREFILL_KERNELS {

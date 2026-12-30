@@ -184,7 +184,7 @@ impl DecodeProgram<'_> {
             Layer(_, "gdn_conv") => u128::from(h.gdn.conv_state_bytes()) * u(slots),
             Layer(_, "gdn_state") => u128::from(h.gdn.state_bytes()) * u(slots),
             Layer(_, "qsa_k" | "qsa_v") => cap * u(m.kv_dim()),
-            Layer(_, "qsa_raw_ring") => u(indexer()?.compress_ratio) * u(indexer()?.head_dim) * 2,
+            Layer(_, "qsa_raw_ring") => u(crate::codegen::qsa_ring_slots(p, indexer()?)) * u(indexer()?.head_dim) * 2,
             Layer(_, "qsa_compressed_keys") => {
                 (cap / u(indexer()?.compress_ratio)).max(1) * u(indexer()?.head_dim) * 2
             }

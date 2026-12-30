@@ -566,7 +566,7 @@ v_nonfinite(const bf16* __restrict__ v, long long n, unsigned* __restrict__ flag
 
 const QSA_INDEXER: &str = r#"
 namespace qsa_idx_ns {
-constexpr int D = @D@, H = @H@, R = @R@, ROT = @ROT@, GROUP_BUDGET = @GB@, WIDTH = @WIDTH@;
+constexpr int D = @D@, H = @H@, R = @R@, RING = @RING@, ROT = @ROT@, GROUP_BUDGET = @GB@, WIDTH = @WIDTH@;
 constexpr int MAX_GROUPS = @MAXG@, CTAS = @CTAS@, THREADS = @THREADS@, WARPS = THREADS / 32;
 // Keys of the selection live in shared memory, CAND of them: SAMPLES sorted samples used to find a
 // threshold, then up to CAND - SAMPLES candidates at or above it.
@@ -574,7 +574,7 @@ constexpr int CAND = 4096, SAMPLES = 256, CAND_MAX = CAND - SAMPLES;
 constexpr float EPS = @EPS@f, SCALE = @SCALE@f;  // SCALE = 1 / sqrt(D) in f32
 // inv_freq[i] = 1 / theta^(2i/ROT), computed on the host in f32 exactly as HF transformers does.
 __constant__ float INV_FREQ[ROT / 2] = {@INV_FREQ@};
-static_assert(D == 128 && ROT % 2 == 0 && ROT <= D && GROUP_BUDGET >= 1 && 2 * GROUP_BUDGET <= CAND_MAX && THREADS % 32 == 0, "qsa indexer shape");
+static_assert(D == 128 && RING >= R && ROT % 2 == 0 && ROT <= D && GROUP_BUDGET >= 1 && 2 * GROUP_BUDGET <= CAND_MAX && THREADS % 32 == 0, "qsa indexer shape");
 
 // Gemma RMSNorm of one D-vector held one element per thread (blockDim.x == D): x * rsqrt(mean(x^2)
 // + EPS) * (1 + w), rounded to bf16 (the reference stores the normalized value before RoPE).
@@ -601,13 +601,17 @@ __device__ __forceinline__ float2 rope_sincos(int p) {
 }
 
 // NeoX half-split RoPE of one D-vector held one element per thread, with this thread's `rope_sincos`.
+// The rounding is spelled out, because --use_fast_math lets nvcc fuse either product of
+// `x * cos + y * sin` into an FMA, and QSA prefill's `rotate<false>` must give the same bits:
+// x * cos - y * sin rounds both products, x * cos + y * sin is fma(x, cos, rounded y * sin).
 __device__ __forceinline__ float rope_neox(float xn, float2 sc, float* xs) {
   const int t = threadIdx.x;
   __syncthreads();
   xs[t] = xn;
   __syncthreads();
   if (t >= ROT) return xn;
-  return t < ROT / 2 ? xs[t] * sc.y - xs[t + ROT / 2] * sc.x : xs[t] * sc.y + xs[t - ROT / 2] * sc.x;
+  return t < ROT / 2 ? __fsub_rn(__fmul_rn(xs[t], sc.y), __fmul_rn(xs[t + ROT / 2], sc.x))
+                     : __fmaf_rn(xs[t], sc.y, __fmul_rn(xs[t - ROT / 2], sc.x));
 }
 
 // An unsigned key in the order the selection ranks scores: every NaN above every number, -0 equal
@@ -652,10 +656,12 @@ __device__ __forceinline__ int pow2_at_least(int n) {
 // QSA indexer, decode step at position *pos_p (one block of D threads). The index projection row
 // idx_qk holds H query heads then one raw key, each D wide. Every query head is Gemma-RMSNormed with
 // the shared weight q_w and rotated at the position (q_out, [H][D]). The raw key goes into slot
-// pos % R of the ring [R][D]; when the position completes a group of R, the group's representative
+// pos % RING of the ring [RING][D]; when the position completes a group of R, the group's representative
 // (the mean of the R raw keys, an f32 sum in position order then a divide by R, both IEEE-rounded
 // with subnormals kept, rounded to bf16, Gemma-RMSNormed with k_w, rotated at the group's first
-// position) is written to comp[pos / R]. Positions must arrive in order, one per step.
+// position) is written to comp[pos / R]. Positions must arrive in order, one per step. RING is R in
+// plain decode; a speculative verify pass of M rows needs R + M - 1, so that the raw keys of rows a
+// round rejects never land on the slots of the open group's committed positions (design D3).
 extern "C" __global__ void __launch_bounds__(qsa_idx_ns::D)
 qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, const bf16* __restrict__ k_w,
                bf16* __restrict__ raw_ring, bf16* __restrict__ comp, const int* __restrict__ pos_p, bf16* __restrict__ q_out) {
@@ -670,16 +676,16 @@ qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, co
     const float xn = gemma_norm(__bfloat162float(idx_qk[h * D + t]), qw, red);
     q_out[h * D + t] = __float2bfloat16(rope_neox(xn, sc, xs));
   }
-  raw_ring[(pos % R) * D + t] = idx_qk[H * D + t];
+  raw_ring[(pos % RING) * D + t] = idx_qk[H * D + t];
   // The same for the whole block, so its barriers are uniform.
   if ((pos + 1) % R == 0) {
-    // Slots 0..R-1 hold positions pos - R + 1 .. pos in order; this thread wrote its own element of
-    // the last one above. The mean is defined exactly (the CPU reference forms it the same way): an
-    // f32 sum in slot order with every add rounded to nearest and subnormals kept, then an
-    // IEEE-rounded divide by R. --use_fast_math would flush subnormals and approximate the divide.
+    // Positions pos - R + 1 .. pos, each at its slot; this thread wrote its own element of the last
+    // one above. The mean is defined exactly (the CPU reference forms it the same way): an f32 sum
+    // in position order with every add rounded to nearest and subnormals kept, then an IEEE-rounded
+    // divide by R. --use_fast_math would flush subnormals and approximate the divide.
     float sum = 0.f;
-    for (int sl = 0; sl < R; ++sl) {
-      const float v = __bfloat162float(raw_ring[sl * D + t]);
+    for (int q = pos - R + 1; q <= pos; ++q) {
+      const float v = __bfloat162float(raw_ring[(q % RING) * D + t]);
       asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(v));
     }
     float mean;
@@ -1791,12 +1797,18 @@ __device__ void attend(const float* x, uint4 k0, uint4 k1, uint4 v0, uint4 v1, u
 }
 }
 
-// Each block handles one query head; its 32 lane groups walk the selected list in parallel, one
+"#;
+
+/// The sparse attention kernel, after [`HYBRID_ATTENTION`] (whose `qsa_attn_ns` it uses): `@NAME@`
+/// is its entry and `@LIST@` the `qsa_attn_ns` constant giving its selected list's length. Plain
+/// decode fills `qsa_sparse_attention` and `WIDTH`; the MTP layer's shared drafts (design D6) add
+/// `qsa_sparse_attention_shared` over `SHARED_WIDTH`, room for the reused list and its tail.
+const QSA_SPARSE_ATTENTION: &str = r#"// Each block handles one query head; its 32 lane groups walk the selected list in parallel, one
 // key per group at a time, each with its own online FP32 softmax over the selected causal
 // positions. The selected list ends at its first -1 (the indexer pads with -1). Groups merge by an
 // XOR butterfly within the warp, then warps in fixed order: the result does not depend on timing.
 extern "C" __global__ void __launch_bounds__(qsa_attn_ns::D)
-qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
+@NAME@(const bf16* q, const bf16* projection, const int* selected,
     const int* position, const unsigned char* keys, const unsigned char* values, bf16* out) {
   pdl_entry();
   using namespace qsa_attn_ns;
@@ -1811,7 +1823,7 @@ qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
     __shared__ float totals[WARPS];
     const float x = __bfloat162float(q[head * D + t]);
     float maximum = NEG_INF, denom = 0.f, accum = 0.f;
-    for (int slot = 0; slot < WIDTH; ++slot) {
+    for (int slot = 0; slot < @LIST@; ++slot) {
       const int key = selected[slot];
       if (key < 0) break; // The indexer pads the selected prefix with -1.
       if (key > pos) continue;
@@ -1831,14 +1843,14 @@ qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
   }
   const int warp = t >> 5, lane = t & 31, sub = lane % G, group = warp * GROUPS + lane / G;
   const unsigned group_mask = G == 32 ? 0xffffffffu : ((1u << G) - 1u) << (lane - sub);
-  __shared__ int live, causal[WIDTH];
+  __shared__ int live, causal[@LIST@];
   __shared__ float warp_top[WARPS], warp_denom[WARPS], merged[D];
-  if (t == 0) live = WIDTH;
+  if (t == 0) live = @LIST@;
   merged[t] = 0.f;
   __syncthreads();
   // Stage the selection in shared memory (-1 for a position past pos), so the walk below has no
   // dependent global load before each row.
-  for (int slot = t; slot < WIDTH; slot += D) {
+  for (int slot = t; slot < @LIST@; slot += D) {
     const int key = selected[slot];
     if (key < 0) atomicMin(&live, slot);
     causal[slot] = key > pos ? -1 : key;
@@ -1901,6 +1913,44 @@ qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
   const float sigmoid = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-gate))));
   const float attn = total == 0.f ? 0.f : __bfloat162float(__float2bfloat16(merged[t] / total));
   out[head * D + t] = __float2bfloat16(attn * sigmoid);
+}
+"#;
+
+/// Arguments of the MTP layer's shared-draft selection (design D6), in launch order.
+pub const QSA_DRAFT_SELECTION_ARGS: [&str; 5] = ["rows", "anchors", "accepted", "pos_p", "selected"];
+
+const QSA_DRAFT_SELECTION: &str = r#"
+// Index sharing across drafts (design D6), as b12x 1.5.0's `qsa_prepare_draft_selection`
+// (Apache-2.0) maps a draft's query to its anchor: a draft after the first reads the selection the
+// catch-up recorded for row j = *accepted (the row whose output was the first draft) and appends the
+// causal tail anchor + 1 .. pos, where anchor is row j's position. A position outside
+// anchor + 1 .. anchor + TAIL, or a row j outside the catch-up's SOURCES rows, selects nothing.
+// The lists here end at their first -1 (the indexer pads with -1), so the tail follows row j's live
+// prefix rather than starting at column WIDTH as in b12x; the set of positions is the same.
+// rows: SOURCES rows of ROW ints, WIDTH of them live; anchors: one 16-byte slot per row, the
+// position in its first int; selected: WIDTH + TAIL ints.
+extern "C" __global__ void __launch_bounds__(256)
+qsa_draft_selection(const int* rows, const int* anchors, const int* accepted,
+                    const int* pos_p, int* __restrict__ selected) {
+  pdl_entry();
+  constexpr int WIDTH = @WIDTH@, ROW = @ROW@, SOURCES = @SOURCES@, TAIL = @TAIL@;
+  const int j = *accepted, pos = *pos_p;
+  const bool in_rows = j >= 0 && j < SOURCES;
+  const int anchor = in_rows ? anchors[4 * j] : -1;
+  const bool valid = in_rows && anchor >= 0 && pos >= anchor + 1 && pos < anchor + 1 + TAIL;
+  const int* src = rows + (size_t)(in_rows ? j : 0) * ROW;
+  __shared__ int live;
+  if (threadIdx.x == 0) live = WIDTH;
+  __syncthreads();
+  if (valid)
+    for (int c = threadIdx.x; c < WIDTH; c += blockDim.x)
+      if (src[c] < 0) atomicMin(&live, c);
+  __syncthreads();
+  const int n = valid ? live : 0;
+  for (int c = threadIdx.x; c < WIDTH + TAIL; c += blockDim.x) {
+    const int t = anchor + 1 + (c - n);
+    selected[c] = c < n ? src[c] : valid && c < n + TAIL && t <= pos ? t : -1;
+  }
 }
 "#;
 
@@ -1999,6 +2049,591 @@ embed_gather(const bf16* __restrict__ table, const int* token, const int* pos,
   if (i < S * H) wide[i] = table[(size_t)*token * H + i % H];
 }
 "#;
+
+/// Arguments of `mtp_input_norm`, in launch order.
+pub const MTP_INPUT_NORM_ARGS: [&str; 7] = ["table", "tokens", "hidden", "w_embedding", "w_hidden", "embedding_out", "hidden_out"];
+/// Arguments of `mtp_input_add`, in launch order.
+pub const MTP_INPUT_ADD_ARGS: [&str; 3] = ["y", "e", "out"];
+/// The MTP layer's projections that run as standalone decode GEMVs: the input fusion's two, and
+/// the attention input (q, k, v and the index query stacked) and output projections. The router,
+/// the shared expert and the mixers run inside their own kernel classes.
+pub const MTP_STANDALONE_GEMVS: [&str; 4] = ["mtp_fc_embedding", "mtp_fc_hidden", "mtp_qsa_in_proj", "mtp_qsa_o_proj"];
+
+/// Arguments of `mtp_norm_widen`, in launch order.
+pub const MTP_NORM_WIDEN_ARGS: [&str; 2] = ["in", "out"];
+
+const MTP_NORM_WIDEN: &str = r#"
+// One MTP mixer norm widened from BF16 to F32 (design D11), exact: out[i] = in[i] for its N values.
+extern "C" __global__ void __launch_bounds__(256) mtp_norm_widen(const bf16* __restrict__ in, float* __restrict__ out) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < @N@) out[i] = __bfloat162float(in[i]);
+}
+"#;
+
+const MTP_INPUT: &str = r#"
+namespace mtp_in_ns {
+constexpr int H = @H@, S = @S@, HC = H / 8, NW = HC / 32;
+constexpr float EPS = @EPS@;
+static_assert(H % 256 == 0 && HC <= 1024, "MTP input shape");
+}
+// The MTP input norms (vLLM GroupedGemmaRMSNorm with group_size None), row r = blockIdx.y. CTA x = 0
+// gathers token tokens[r]'s embedding row and normalizes its H values with w_embedding; CTA x = 1
+// normalizes all S x H values of the target's streams for row r as one vector with w_hidden (S x H
+// weights). Each sums the squares of the BF16 inputs in f32, u = x * rsqrt(sum / count + EPS), and
+// rounds once: bf16(u * (1 + w)), the BF16 weight widened to f32. Thread t owns 16-byte chunk t of
+// each H-wide stream. All pointers 16-byte aligned.
+extern "C" __global__ void __launch_bounds__(mtp_in_ns::HC)
+mtp_input_norm(const bf16* __restrict__ table, const int* tokens, const bf16* hidden,
+               const bf16* __restrict__ w_embedding, const bf16* __restrict__ w_hidden,
+               bf16* __restrict__ embedding_out, bf16* __restrict__ hidden_out) {
+  using namespace mtp_in_ns;
+  __shared__ float red[NW];
+  const int r = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  pdl_entry();
+  const bool emb = blockIdx.x == 0;
+  const int n = emb ? 1 : S;
+  const uint4* in = reinterpret_cast<const uint4*>(emb ? table + (size_t)tokens[r] * H : hidden + (size_t)r * S * H);
+  const uint4* wv = reinterpret_cast<const uint4*>(emb ? w_embedding : w_hidden);
+  uint4* out = reinterpret_cast<uint4*>(emb ? embedding_out + (size_t)r * H : hidden_out + (size_t)r * S * H);
+  uint4 v[S];
+  float ss = 0.f;
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    if (s >= n) break;
+    v[s] = in[s * HC + t];
+    float f[8];
+    unpack8(v[s], f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) ss += f[j] * f[j];
+  }
+  ss = warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float tot = 0.f;
+#pragma unroll
+  for (int q = 0; q < NW; ++q) tot += red[q];
+  const float rr = rsqrtf(tot / (n * H) + EPS);
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    if (s >= n) break;
+    float f[8], w[8];
+    unpack8(v[s], f);
+    unpack8(wv[s * HC + t], w);
+    uint4 o;
+    bf16* oe = reinterpret_cast<bf16*>(&o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) oe[j] = __float2bfloat16(f[j] * rr * (1.f + w[j]));
+    out[s * HC + t] = o;
+  }
+}
+
+// The fused MTP input, row r = blockIdx.y: out[r][s] = bf16(y[r][s] + e[r]) for each of the S
+// streams (vLLM `fc_hidden(streams) + embedding.unsqueeze(1)`), y the per-stream fc_hidden output
+// and e the fc_embedding output. One thread per 8 elements of one stream.
+extern "C" __global__ void __launch_bounds__(256)
+mtp_input_add(const bf16* y, const bf16* e, bf16* __restrict__ out) {
+  using namespace mtp_in_ns;
+  pdl_entry();
+  const int i = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
+  if (i >= S * HC) return;
+  float a[8], b[8];
+  unpack8(reinterpret_cast<const uint4*>(y + (size_t)r * S * H)[i], a);
+  unpack8(reinterpret_cast<const uint4*>(e + (size_t)r * H)[i % HC], b);
+  uint4 o;
+  bf16* oe = reinterpret_cast<bf16*>(&o);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) oe[j] = __float2bfloat16(a[j] + b[j]);
+  reinterpret_cast<uint4*>(out + (size_t)r * S * H)[i] = o;
+}
+"#;
+
+/// Arguments of `ple_ngram_rows`, in launch order: the device token history and the step's position,
+/// the checkpoint's layer multipliers, per-head table sizes and first rows (I64), the two tables of
+/// per-shard device pointers (weights, scales), and the gather's input.
+pub const PLE_NGRAM_ROWS_ARGS: [&str; 8] = ["history", "position", "multipliers", "sizes", "offsets", "shard_weights", "shard_scales", "rows"];
+
+const PLE_NGRAM_ROWS: &str = r#"
+namespace ple_rows_ns {
+constexpr int HEADS = @HEADS@, PER = @PER@, ORDERS = @ORDERS@, RBW = @RBW@, RBS = @RBS@, LANES = 8, BLOCK = HEADS * (RBW + RBS);
+constexpr long long EOS = @EOS@;
+constexpr unsigned long long MULT = @MULT@, PARTS = @PARTS@;
+static_assert(HEADS == PER * ORDERS && RBW % 16 == 0 && RBW / 16 <= LANES && RBS % 2 == 0 && RBS / 2 <= LANES && BLOCK % 16 == 0, "PLE row shape");
+}
+// The PLE table rows of verify row j = blockIdx.y, at position p = *position + j, copied from the
+// resident shards into block j of `rows` in the layout `ple_ngram_gather` reads (the host
+// `PleTable::gather` of one token: HEADS x RBW weight bytes, then HEADS x RBS scale bytes). The row
+// of head h is the host `PleHash`'s: hash = tok(p) * m[0], then for each n-gram order o the token o + 1
+// back xor-ed in times m[o + 1], past tokens stopping at the previous EOS (or the history's start)
+// and EOS after that, wrapping at 64 bits; the head's first row plus the hash's non-negative remainder
+// by its size. Global row g is row g % R of shard g / R, R the padded table's rows per shard (the
+// per-head sizes summed, rounded up to MULT, over PARTS). Thread (h, lane) copies one 16-byte weight
+// chunk and one 2-byte scale chunk of head h's row.
+extern "C" __global__ void __launch_bounds__(ple_rows_ns::HEADS * ple_rows_ns::LANES)
+ple_ngram_rows(const int* history, const unsigned* position, const long long* __restrict__ multipliers,
+               const long long* __restrict__ sizes, const long long* __restrict__ offsets,
+               const unsigned char* const* __restrict__ shard_weights, const unsigned char* const* __restrict__ shard_scales,
+               unsigned char* __restrict__ rows) {
+  using namespace ple_rows_ns;
+  pdl_entry();
+  const int j = blockIdx.y, h = threadIdx.x / LANES, lane = threadIdx.x % LANES;
+  const long long p = (long long)*position + j;
+  unsigned long long total = 0;
+#pragma unroll
+  for (int i = 0; i < HEADS; ++i) total += (unsigned long long)sizes[i];
+  const unsigned long long per_shard = (total + MULT - 1) / MULT * MULT / PARTS;
+  // Unsigned arithmetic has the bits of the host's wrapping i64 multiply and xor.
+  unsigned long long hash = (unsigned long long)(long long)history[p] * (unsigned long long)multipliers[0];
+  bool stopped = false;
+  const int order = h / PER;
+  for (int o = 0; o <= order; ++o) {
+    const long long q = p - 1 - o;
+    long long tok = EOS;
+    if (!stopped && q >= 0 && history[q] != EOS) tok = history[q];
+    else stopped = true;
+    hash ^= (unsigned long long)tok * (unsigned long long)multipliers[o + 1];
+  }
+  const long long size = sizes[h];
+  long long r = (long long)hash % size;
+  if (r < 0) r += size;
+  const unsigned long long g = (unsigned long long)offsets[h] + (unsigned long long)r;
+  const unsigned long long shard = g / per_shard, row = g % per_shard;
+  unsigned char* block = rows + (size_t)j * BLOCK;
+  if (lane < RBW / 16)
+    reinterpret_cast<uint4*>(block + h * RBW)[lane] = reinterpret_cast<const uint4*>(shard_weights[shard] + row * RBW)[lane];
+  if (lane < RBS / 2)
+    reinterpret_cast<unsigned short*>(block + HEADS * RBW + h * RBS)[lane] = reinterpret_cast<const unsigned short*>(shard_scales[shard] + row * RBS)[lane];
+}
+"#;
+
+/// Arguments of `ple_history_save`: a PLE layer's history ring, then the block it is saved into.
+pub const PLE_HISTORY_SAVE_ARGS: [&str; 2] = ["history", "block"];
+
+/// Bytes of a PLE layer's conv history ring: (kernel - 1) x dilation rows of every stream.
+pub fn ple_history_bytes(p: &Plan) -> Option<u64> {
+    let h = p.model.hybrid.as_ref()?;
+    Some(u64::from(h.ple.conv_kernel - 1) * u64::from(h.ple.ngram_size) * u64::from(h.hc.streams) * u64::from(p.model.hidden) * 2)
+}
+
+const PLE_HISTORY_SAVE: &str = r#"
+// The verify pass's PLE save (design D3): after verify row i's `ple_conv_norm_apply`, the layer's
+// whole history ring (BYTES, a multiple of 16) copied into block i, which `state_select` copies back
+// into the ring when the round keeps i drafts. One 16-byte chunk per thread.
+extern "C" __global__ void __launch_bounds__(256)
+ple_history_save(const uint4* history, uint4* __restrict__ block) {
+  pdl_entry();
+  constexpr size_t N = @BYTES@ / 16;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < N) block[i] = history[i];
+}
+"#;
+
+/// Bytes between two rows' positions written by `verify_row_positions`: one 16-byte slot each.
+pub const ROW_POSITION_BYTES: u64 = 16;
+/// Arguments of the verify pass's per-row header and result kernels, in launch order.
+pub const VERIFY_ROW_POSITIONS_ARGS: [&str; 2] = ["pos", "row_positions"];
+pub const ARGMAX_ROWS_ARGS: [&str; 2] = ["logits", "out"];
+pub const SAMPLE_ROWS_PARTIALS_ARGS: [&str; 6] = ["logits", "temperature", "seed", "rng_offset", "drafts", "partials"];
+/// Bytes of one `sample_rows_partials` record (`verify_rows_ns::RowPartial`).
+pub const ROW_PARTIAL_BYTES: usize = 48;
+
+const VERIFY_ROWS: &str = r#"
+namespace verify_rows_ns {
+// The least temperature the sampled verify rows and acceptance use: f32's smallest positive value.
+constexpr double MIN_TEMPERATURE = 1.401298464324817e-45;
+// One block's share of a verify row's sampling inputs (design D4): the Gumbel-max candidate over
+// every token and over every token but the row's draft, with the same noise; the max of z/T and
+// the sum of exp(z/T - max) over the finite logits; the count of +inf logits; and, in block 0's
+// record, the draft's logit (NaN with no draft).
+struct RowPartial {
+  sampler_ns::Candidate all, other;
+  double max, sum;
+  int inf;
+  float draft;
+};
+static_assert(sizeof(RowPartial) == 48, "verify sampler workspace layout");
+__device__ __forceinline__ double neg_inf() { return __longlong_as_double(0xfff0000000000000ll); }
+}
+
+// The verify pass's per-row header (design D2): row i's position is *pos + i, for the pass's
+// blockDim.x rows, each in its own 16-byte slot (row_positions[4 i]), so a per-row kernel's
+// position pointer is a 16-byte-aligned view.
+extern "C" __global__ void verify_row_positions(const int* pos, int* __restrict__ row_positions) {
+  pdl_entry();
+  row_positions[4 * threadIdx.x] = *pos + (int)threadIdx.x;
+}
+
+// The greedy result of verify row r = blockIdx.x: out[r] = argmax of the row's VOCAB logits, in
+// argmax_advance's order (lowest index on ties; NaN never wins, so -inf can; all NaN gives 0),
+// with no advance.
+extern "C" __global__ void __launch_bounds__(token_ns::THREADS)
+argmax_rows(const bf16* logits, int* __restrict__ out) {
+  pdl_entry();
+  using namespace token_ns;
+  logits += (size_t)blockIdx.x * VOCAB;
+  float best = NEG_INF; int idx = VOCAB;
+  for (int i = threadIdx.x; i < VOCAB; i += THREADS) {
+    const float v = __bfloat162float(logits[i]);
+    if (!isnan(v) && token_better(v, i, best, idx)) { best = v; idx = i; }
+  }
+  __shared__ float sv[THREADS / 32]; __shared__ int si[THREADS / 32];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, best, o); const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+    if (token_better(ov, oi, best, idx)) { best = ov; idx = oi; }
+  }
+  if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = best; si[threadIdx.x >> 5] = idx; }
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    best = sv[threadIdx.x]; idx = si[threadIdx.x];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, best, o); const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+      if (token_better(ov, oi, best, idx)) { best = ov; idx = oi; }
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = idx < VOCAB ? idx : 0;
+  }
+}
+
+// The sampling partials of verify row r = blockIdx.y at temperature T (design D4), one record per
+// block: sample_temperature_partials' Gumbel-max over the row's logits with the Philox noise of step
+// *rng_offset + r, once over every token and once without the row's draft drafts[r] (none when it is
+// outside the vocabulary); and the row's softmax terms over its finite logits, as an online max and
+// sum of exp(z/T - max), with the +inf logits counted. Records are row-major: partials[r * BLOCKS + b].
+extern "C" __global__ void __launch_bounds__(sampler_ns::THREADS)
+sample_rows_partials(const bf16* logits, const double* temperature, const unsigned long long* seed,
+    const unsigned long long* rng_offset, const int* drafts, verify_rows_ns::RowPartial* partials) {
+  pdl_entry();
+  using namespace sampler_ns;
+  const int r = blockIdx.y;
+  logits += (size_t)r * VOCAB;
+  // T at least f32's smallest positive value (any temperature `generate` accepts): z/T of a BF16
+  // logit then stays below 2.4e83, so neither the max nor a draft's term overflows f64.
+  const double temp = fmax(*temperature, verify_rows_ns::MIN_TEMPERATURE), scale = 1.0 / temp;
+  const unsigned long long step = *rng_offset + r, key = *seed;
+  const int draft = drafts[r];
+  Candidate all = empty(), other = empty();
+  // The per-element exponent is f32 (GB10's FP64 rate is low) of a difference at most zero; the sum
+  // and the cross-thread rescaling are f64.
+  double mx = verify_rows_ns::neg_inf(), sum = 0.0;
+  int inf = 0;
+  for (unsigned group = blockIdx.x * THREADS + threadIdx.x; group < (VOCAB + 3u) / 4;
+       group += BLOCKS * THREADS) {
+    const uint4 bits = philox(group, step, key);
+    const unsigned words[] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+    for (int lane = 0; lane < 4; ++lane) {
+      const unsigned id = group * 4 + lane;
+      if (id >= VOCAB) break;
+      const float logit = __bfloat162float(logits[id]);
+      if (isnan(logit)) continue;
+      const Candidate c{logit, gumbel(words[lane]), (int)id};
+      all = better(all, c, temp);
+      if ((int)id != draft) other = better(other, c, temp);
+      if (isinf(logit)) { inf += logit > 0.f; continue; }
+      // Rounded on its own (no multiply-add contraction), as accept_sampled forms a draft's z/T.
+      const double x = __dmul_rn((double)logit, scale);
+      if (x > mx) { sum = sum * expf((float)(mx - x)) + 1.0; mx = x; }
+      else sum += expf((float)(x - mx));
+    }
+  }
+  __shared__ Candidate warps_all[THREADS / 32], warps_other[THREADS / 32];
+  __shared__ double wmax[THREADS / 32], wsum[THREADS / 32];
+  __shared__ int winf[THREADS / 32];
+  all = block_best(all, temp, warps_all);
+  other = block_best(other, temp, warps_other);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const double om = __shfl_xor_sync(0xffffffffu, mx, o), os = __shfl_xor_sync(0xffffffffu, sum, o);
+    const double m = fmax(mx, om);
+    sum = (sum == 0.0 ? 0.0 : sum * exp(mx - m)) + (os == 0.0 ? 0.0 : os * exp(om - m));
+    mx = m;
+    inf += __shfl_xor_sync(0xffffffffu, inf, o);
+  }
+  if ((threadIdx.x & 31) == 0) { wmax[threadIdx.x >> 5] = mx; wsum[threadIdx.x >> 5] = sum; winf[threadIdx.x >> 5] = inf; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    double m = verify_rows_ns::neg_inf(), s = 0.0;
+    int n = 0;
+    for (int w = 0; w < THREADS / 32; ++w) {
+      const double nm = fmax(m, wmax[w]);
+      s = (s == 0.0 ? 0.0 : s * exp(m - nm)) + (wsum[w] == 0.0 ? 0.0 : wsum[w] * exp(wmax[w] - nm));
+      m = nm;
+      n += winf[w];
+    }
+    const bool has_draft = draft >= 0 && draft < VOCAB;
+    partials[(size_t)r * BLOCKS + blockIdx.x] = {all, other, m, s, n,
+        blockIdx.x == 0 && has_draft ? __bfloat162float(logits[draft]) : __int_as_float(0x7fc00000)};
+  }
+}
+"#;
+
+/// Stop-token slots the accept kernels read (unused slots hold -1).
+pub const STOP_TOKEN_SLOTS: u32 = 8;
+/// Arguments of the accept kernels, in launch order: the drafts and the rows' results, then the
+/// round's device state, then `next`, the next round's catch-up tokens. `accept_sampled` takes the
+/// rows' sampling partials and the sampler's temperature, seed and RNG offset in place of `argmax`.
+pub const ACCEPT_GREEDY_ARGS: [&str; 14] = ["drafts", "argmax", "stop_tokens", "token", "pos", "remaining", "finished", "history",
+    "accepted", "ring_slot", "ring", "counters", "rounds", "next"];
+pub const ACCEPT_SAMPLED_ARGS: [&str; 17] = ["drafts", "partials", "temperature", "seed", "rng_offset", "stop_tokens", "token", "pos",
+    "remaining", "finished", "history", "accepted", "ring_slot", "ring", "counters", "rounds", "next"];
+
+const ACCEPT: &str = r#"
+namespace accept_ns {
+constexpr int K = @K@, STOPS = @STOPS@, VOCAB = token_ns::VOCAB, ACCEPT_GROUP = (VOCAB + 3) / 4;
+
+// A round's end (design D4), on thread 0: of the e[0..count) tokens the round produced (the j
+// accepted drafts, then the row j token), emit those that fit the remaining budget, up to and
+// including the first stop token; write them after the committed position into the history, the
+// result ring slot *ring_slot ([count, tokens], K + 2 ints a slot) and the step header (position,
+// token), decrement the budget, set *finished when the budget is spent or a stop token was emitted,
+// and count the round. The last emitted token is the pending one, so of n emitted the state to keep
+// is verify row n - 1's: *accepted = n - 1 for state_select, and the drafts counted as accepted by
+// position are the n - 1 before it. That is j for a whole round and less when the budget or a stop
+// token cut it, so a cut round neither commits a discarded row's state nor counts unemitted drafts.
+// All count tokens, whatever the budget, go to next[0..count): the tokens after the round's positions
+// P..P + j, which the next round's catch-up embeds (design D1). Its K + 1 rows all embed a token, so
+// next[count..K] repeat the last one: a slot is never left holding something outside the vocabulary.
+__device__ void finish(const int* e, int count, const int* stop_tokens, int* token, int* pos, int* remaining,
+                       int* finished, int* history, int* accepted, int* ring_slot, int* ring,
+                       unsigned long long* counters, unsigned long long* rounds, int* next) {
+  // Every row of the next catch-up embeds a token, so the slots past count repeat the last one.
+  for (int i = 0; i <= K; ++i) next[i] = e[i < count ? i : count - 1];
+  const int p = *pos, budget = *remaining;
+  int n = 0;
+  bool stop = false;
+  for (int i = 0; i < count && n < budget && !stop; ++i) {
+    const int t = e[i];
+    for (int s = 0; s < STOPS; ++s) stop |= stop_tokens[s] == t;
+    history[p + 1 + n] = t;
+    ring[*ring_slot * (K + 2) + 1 + n] = t;
+    ++n;
+  }
+  ring[*ring_slot * (K + 2)] = n;
+  *ring_slot += 1;
+  if (n > 0) { *pos = p + n; *token = e[n - 1]; }
+  *remaining = budget - n;
+  *finished = stop || budget - n <= 0;
+  *accepted = n - 1;
+  for (int i = 0; i < n - 1; ++i) counters[i] += 1;
+  *rounds += 1;
+}
+}
+
+// The greedy round's acceptance (design D4, temperature 0): j = the longest prefix of drafts equal
+// to their row's argmax, then the row j argmax; nothing once *finished is set.
+extern "C" __global__ void __launch_bounds__(32)
+accept_greedy(const int* drafts, const int* argmax, const int* stop_tokens, int* token,
+    int* pos, int* remaining, int* finished, int* history, int* accepted, int* ring_slot, int* ring,
+    unsigned long long* counters, unsigned long long* rounds, int* next) {
+  pdl_entry();
+  using namespace accept_ns;
+  if (threadIdx.x != 0 || *finished) return;
+  int e[K + 1], j = 0;
+  while (j < K && drafts[j] == argmax[j]) { e[j] = drafts[j]; ++j; }
+  e[j] = argmax[j];
+  finish(e, j + 1, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
+}
+
+// The sampled round's acceptance (design D4, temperature T > 0, greedy drafts): warp r reduces
+// row r's sample_rows_partials records; then row i < K keeps its draft d with probability p_i(d)
+// (exp(z_d/T - max) / sum over the finite logits, or 1 / count over the +inf logits when there are
+// any), tested with a 53-bit uniform from Philox group ACCEPT_GROUP (past every vocabulary group)
+// at step *rng_offset + i. The first rejected row emits its candidate without the draft; if every
+// draft is kept, row K's candidate over every token follows them. The offset then advances by
+// K + 1, the steps the round's rows used.
+extern "C" __global__ void __launch_bounds__(32 * (accept_ns::K + 1))
+accept_sampled(const int* drafts, const verify_rows_ns::RowPartial* partials, const double* temperature,
+    const unsigned long long* seed, unsigned long long* rng_offset, const int* stop_tokens, int* token, int* pos,
+    int* remaining, int* finished, int* history, int* accepted, int* ring_slot, int* ring,
+    unsigned long long* counters, unsigned long long* rounds, int* next) {
+  pdl_entry();
+  using namespace accept_ns;
+  using sampler_ns::Candidate;
+  __shared__ int done;
+  if (threadIdx.x == 0) done = *finished;
+  __syncthreads();
+  if (done) return;
+  // As sample_rows_partials clamps it, so both kernels use the same T.
+  const double temp = fmax(*temperature, verify_rows_ns::MIN_TEMPERATURE);
+  const int r = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  Candidate all = sampler_ns::empty(), other = sampler_ns::empty();
+  double m = verify_rows_ns::neg_inf(), s = 0.0;
+  int inf = 0;
+  for (int b = lane; b < sampler_ns::BLOCKS; b += 32) {
+    const verify_rows_ns::RowPartial q = partials[r * sampler_ns::BLOCKS + b];
+    all = sampler_ns::better(all, q.all, temp);
+    other = sampler_ns::better(other, q.other, temp);
+    const double nm = fmax(m, q.max);
+    s = (s == 0.0 ? 0.0 : s * exp(m - nm)) + (q.sum == 0.0 ? 0.0 : q.sum * exp(q.max - nm));
+    m = nm;
+    inf += q.inf;
+  }
+  all = sampler_ns::warp_best(all, temp);
+  other = sampler_ns::warp_best(other, temp);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const double om = __shfl_xor_sync(0xffffffffu, m, o), os = __shfl_xor_sync(0xffffffffu, s, o);
+    const double nm = fmax(m, om);
+    s = (s == 0.0 ? 0.0 : s * exp(m - nm)) + (os == 0.0 ? 0.0 : os * exp(om - nm));
+    m = nm;
+    inf += __shfl_xor_sync(0xffffffffu, inf, o);
+  }
+  __shared__ Candidate sh_all[K + 1], sh_other[K + 1];
+  __shared__ double sh_m[K + 1], sh_s[K + 1];
+  __shared__ int sh_inf[K + 1];
+  if (lane == 0) { sh_all[r] = all; sh_other[r] = other; sh_m[r] = m; sh_s[r] = s; sh_inf[r] = inf; }
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  const unsigned long long step = *rng_offset, key = *seed;
+  const auto id = [](Candidate c) { return c.id == VOCAB ? 0 : c.id; };
+  int e[K + 1], j = 0;
+  for (; j < K; ++j) {
+    const float zd = partials[j * sampler_ns::BLOCKS].draft;
+    double pd;
+    if (sh_inf[j] > 0) pd = zd == __int_as_float(0x7f800000) ? 1.0 / sh_inf[j] : 0.0;
+    // z/T exactly as sample_rows_partials rounds it (__dmul_rn: a contracted multiply-add would keep
+    // the product's rounding residual, so the max token's exponent could fall far below 0).
+    else pd = isfinite(zd) && sh_s[j] > 0.0 ? exp(__dmul_rn((double)zd, 1.0 / temp) - sh_m[j]) / sh_s[j] : 0.0;
+    const uint4 bits = sampler_ns::philox(ACCEPT_GROUP, step + j, key);
+    const double u = ((double)(((unsigned long long)bits.x << 21) ^ (bits.y >> 11)) + 0.5) * 0x1p-53;
+    if (!(u < pd)) break;
+    e[j] = drafts[j];
+  }
+  e[j] = j < K ? id(sh_other[j]) : id(sh_all[K]);
+  *rng_offset = step + K + 1;
+  finish(e, j + 1, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
+}
+"#;
+
+/// Arguments of `state_select`: the accept kernel's j, then the copy table and its length, both in
+/// device memory (`select_ns::Copy`, [`STATE_SELECT_COPY_BYTES`] each).
+pub const STATE_SELECT_ARGS: [&str; 3] = ["accepted", "copies", "copy_count"];
+/// Bytes of one `select_ns::Copy`: destination, source, source stride and length, 8 bytes each.
+pub const STATE_SELECT_COPY_BYTES: usize = 32;
+/// Threads of a `state_select` block.
+pub const STATE_SELECT_THREADS: u32 = 512;
+
+const STATE_SELECT: &str = r#"
+namespace select_ns {
+constexpr int K = @K@;
+// One rolled-back buffer: bytes from src + j x stride to dst. Addresses and sizes are multiples
+// of 16.
+struct Copy { unsigned long long dst, src, stride, bytes; };
+static_assert(sizeof(Copy) == 32, "state_select table layout");
+}
+
+// The round's rollback (design D3): with j = *accepted (the drafts kept, so the state after verify
+// row j), copy every table entry's block j into its committed slot: GDN state slot j + 1, conv
+// block j and PLE history block j into slot 0, as the table's addresses say. Every block strides
+// every copy's 16-byte chunks, so large and small copies spread over the whole grid. A j outside
+// 0..K copies nothing.
+extern "C" __global__ void __launch_bounds__(@THREADS@)
+state_select(const int* accepted, const select_ns::Copy* __restrict__ copies, const int* __restrict__ copy_count) {
+  pdl_entry();
+  const int j = *accepted, count = *copy_count;
+  if (j < 0 || j > select_ns::K) return;
+  const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x, threads = (size_t)gridDim.x * blockDim.x;
+  for (int c = 0; c < count; ++c) {
+    const select_ns::Copy e = copies[c];
+    const uint4* src = reinterpret_cast<const uint4*>(e.src + (unsigned long long)j * e.stride);
+    uint4* dst = reinterpret_cast<uint4*>(e.dst);
+    const size_t n = e.bytes / 16;
+    size_t i = tid;
+    // Four independent 16-byte loads in flight per thread before their stores.
+    for (; i + 3 * threads < n; i += 4 * threads) {
+      const uint4 a = src[i], b = src[i + threads], d = src[i + 2 * threads], f = src[i + 3 * threads];
+      dst[i] = a; dst[i + threads] = b; dst[i + 2 * threads] = d; dst[i + 3 * threads] = f;
+    }
+    for (; i < n; i += threads) dst[i] = src[i];
+  }
+}
+"#;
+
+/// The MTP layer's input kernels and standalone GEMVs (`MTP_STANDALONE_GEMVS`), each `generated`
+/// when its shape and format have a kernel and `planned` otherwise. Their width variants come from
+/// [`width_kernels`] over `MtpPlan::gemv_widths`.
+fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let (m, streams) = (&p.model, p.model.hybrid.as_ref().map_or(1, |h| h.hc.streams));
+    let hc = m.hidden / 8;
+    let fits = m.hidden % 256 == 0 && hc <= 1024;
+    if fits {
+        *src += &fill(MTP_INPUT, &[("H", m.hidden.to_string()), ("S", streams.to_string()), ("EPS", format!("{:e}", m.rms_eps as f32))]);
+    }
+    let status = if fits { "generated" } else { "planned" };
+    kernels.push(KernelEntry { entry: "mtp_input_norm".into(), file: "model.cu".into(), grid: [2, 1, 1], block: hc, dyn_smem: 0, status,
+        args: MTP_INPUT_NORM_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "mtp_input_add".into(), file: "model.cu".into(), grid: [(streams * hc).div_ceil(256), 1, 1], block: 256,
+        dyn_smem: 0, status, args: MTP_INPUT_ADD_ARGS.to_vec() });
+    // The verify pass's per-row header and results (designs D2 and D4), after the step's own
+    // sampler, whose helpers they share.
+    let rows = mt.drafts + 1;
+    let sampler_blocks = m.vocab.div_ceil(4 * 256).min(p.target.sm_count).max(1);
+    *src += VERIFY_ROWS;
+    kernels.push(KernelEntry { entry: "verify_row_positions".into(), file: "model.cu".into(), grid: [1, 1, 1], block: rows, dyn_smem: 0,
+        status: "generated", args: VERIFY_ROW_POSITIONS_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "argmax_rows".into(), file: "model.cu".into(), grid: [rows, 1, 1], block: 1024, dyn_smem: 0,
+        status: "generated", args: ARGMAX_ROWS_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "sample_rows_partials".into(), file: "model.cu".into(), grid: [sampler_blocks, rows, 1], block: 256, dyn_smem: 0,
+        status: "generated", args: SAMPLE_ROWS_PARTIALS_ARGS.to_vec() });
+    *src += &fill(ACCEPT, &[("K", mt.drafts.to_string()), ("STOPS", STOP_TOKEN_SLOTS.to_string())]);
+    kernels.push(KernelEntry { entry: "accept_greedy".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0,
+        status: "generated", args: ACCEPT_GREEDY_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "accept_sampled".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32 * rows, dyn_smem: 0,
+        status: "generated", args: ACCEPT_SAMPLED_ARGS.to_vec() });
+    *src += &fill(STATE_SELECT, &[("K", mt.drafts.to_string()), ("THREADS", STATE_SELECT_THREADS.to_string())]);
+    kernels.push(KernelEntry { entry: "state_select".into(), file: "model.cu".into(), grid: [3 * p.target.sm_count, 1, 1],
+        block: STATE_SELECT_THREADS, dyn_smem: 0, status: "generated", args: STATE_SELECT_ARGS.to_vec() });
+    mtp_moe_mixed_kernels(mt, src, kernels);
+    // The MTP layer's three mixers (`gemv_mtp_hc_*`): BF16 as stored, whatever storage the
+    // target's mixers use, so the MTP layer's weights load unchanged (spec weight-loading); their
+    // width variants follow from `width_kernels`. Their norms are BF16 in the checkpoint and the
+    // kernels read F32: `mtp_norm_widen` widens them once at load (design D11).
+    for (g, hc) in mt.gemv.iter().filter_map(|g| g.hc.as_ref().map(|h| (g, h))) {
+        let entry = format!("gemv_{}", g.linear);
+        *src += &hc_source(&entry, g, hc, m.rms_eps);
+        kernels.push(hc_entry(entry, g, hc));
+    }
+    let widen = streams * m.hidden;
+    *src += &fill(MTP_NORM_WIDEN, &[("N", widen.to_string())]);
+    kernels.push(KernelEntry { entry: "mtp_norm_widen".into(), file: "model.cu".into(), grid: [widen.div_ceil(256), 1, 1], block: 256,
+        dyn_smem: 0, status: "generated", args: MTP_NORM_WIDEN_ARGS.to_vec() });
+    // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
+    // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
+    if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {
+        let nvfp4 = matches!(crate::plan::Formats::new(m).ple_table(), crate::config::WeightFormat::Nvfp4 | crate::config::WeightFormat::Nvfp4WeightOnly);
+        let (rbw, rbs) = (ple.head_dim() / 2, ple.head_dim() / 16);
+        let fits = nvfp4 && ple.ngram_size >= 2 && rbw % 16 == 0 && rbw / 16 <= 8 && rbs % 2 == 0 && rbs / 2 <= 8;
+        let (status, args) = match (ple.eos_token, ple.split_parts) {
+            (Some(eos), Some(parts)) if fits => {
+                *src += &fill(PLE_NGRAM_ROWS, &[("HEADS", ple.heads().to_string()), ("PER", ple.heads_per_ngram.to_string()),
+                    ("ORDERS", (ple.ngram_size - 1).to_string()), ("RBW", rbw.to_string()), ("RBS", rbs.to_string()), ("EOS", eos.to_string()),
+                    ("MULT", ple.vocab_multiple.unwrap_or(1).to_string()), ("PARTS", parts.to_string())]);
+                ("generated", PLE_NGRAM_ROWS_ARGS.to_vec())
+            }
+            _ => ("planned", vec![]),
+        };
+        kernels.push(KernelEntry { entry: "ple_ngram_rows".into(), file: "model.cu".into(), grid: [1, 1, 1], block: ple.heads() * 8, dyn_smem: 0, status, args });
+        let bytes = ple_history_bytes(p).expect("a hybrid plan");
+        let fits = bytes % 16 == 0;
+        if fits {
+            *src += &fill(PLE_HISTORY_SAVE, &[("BYTES", bytes.to_string())]);
+        }
+        kernels.push(KernelEntry { entry: "ple_history_save".into(), file: "model.cu".into(), grid: [u32::try_from((bytes / 16).div_ceil(256)).unwrap_or(u32::MAX), 1, 1],
+            block: 256, dyn_smem: 0, status: if fits { "generated" } else { "planned" }, args: if fits { PLE_HISTORY_SAVE_ARGS.to_vec() } else { vec![] } });
+    }
+    for g in mt.gemv.iter().filter(|g| MTP_STANDALONE_GEMVS.contains(&g.linear.as_str())) {
+        let entry = format!("gemv_{}", g.linear);
+        let bf16 = mt.linears.iter().any(|l| l.name == g.linear && l.format == crate::config::WeightFormat::Bf16);
+        let plain = bf16 && !g.bf12 && !g.mxfp8 && g.hc.is_none() && g.fp4.is_none();
+        let generated = plain && g.k % 8 == 0 && g.smem_bytes <= p.target.smem_per_block_optin;
+        if generated {
+            *src += &fill(GEMV, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", g.n.to_string()),
+                ("K", g.k.to_string()), ("WARPS", g.warps_per_block.to_string()), ("RPW", g.rows_per_warp.to_string())]);
+        }
+        kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
+            status: if generated { "generated" } else { "planned" }, args: if generated { vec!["W", "x", "y"] } else { vec![] } });
+    }
+}
 
 const SILU_MUL: &str = r#"
 namespace silu_ns { constexpr int INTER = @INTER@; static_assert(INTER % 8 == 0, ""); }
@@ -3262,8 +3897,9 @@ static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0, "HyperConnection up s
 // HyperConnection up (fused scaled SiLU + up GEMV + sigmoid + gated mean). b = bf16((d/S) sigmoid(d/S))
 // for the first L down outputs d; output h (one per warp) is
 // bf16(sum_s sigmoid(bf16(W[s*H + h] . b)) * normed[s*H + h] / S). The gate logits stay in registers.
+// down and normed are not __restrict__: the step's down kernel writes them, as in HC_DOWN_PRE.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ down, const bf16* __restrict__ normed, bf16* __restrict__ out) {
+@ENTRY@(const bf16* __restrict__ W, const bf16* down, const bf16* normed, bf16* __restrict__ out) {
   using namespace @NS@;
   __shared__ __align__(16) bf16 xs[L];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -3467,9 +4103,9 @@ constexpr int H = @H@, S = @S@, L = @L@, WARPS = @WARPS@, M = @M@, YS = @YS@;
 static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0 && L <= YS, "HyperConnection up shape");
 }
 // Width-M HyperConnection up: HC_UP's scaled SiLU, up GEMV, sigmoid and gated mean for each of M
-// tokens, the weights read once for all M.
+// tokens, the weights read once for all M. down and normed are not __restrict__, as in HC_UP.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ down, const bf16* __restrict__ normed, bf16* __restrict__ out) {
+@ENTRY@(const bf16* __restrict__ W, const bf16* down, const bf16* normed, bf16* __restrict__ out) {
   using namespace @NS@;
   __shared__ __align__(16) bf16 xs[M][L];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -4347,9 +4983,9 @@ fn whole_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crat
 /// `hc_down_pre_m<M>` comes before the first HyperConnection down of each width.
 /// A variant of a linear with no standalone M = 1 GEMV (the router, the shared expert inside the
 /// MoE layer) is skipped here: its kernel class has its own width variants.
-fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
-    let mut rows_helpers = false;
-    for g in &p.gemv_widths {
+fn width_kernels(p: &Plan, widths: &[crate::plan::GemvPlan], src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let mut rows_helpers = src.contains(MX8_ROWS_HELPERS);
+    for g in widths {
         let base = format!("gemv_{}", g.linear);
         let Some(m1k) = kernels.iter().find(|k| k.entry == base) else { continue };
         if m1k.status != "generated" {
@@ -4502,7 +5138,7 @@ pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generat
     src += MX8_HELPERS;
     src += MX8_ROWS_HELPERS;
     let mut kernels = vec![];
-    for w in p.gemv_widths.iter().filter(|w| !w.bf12 && w.hc.is_none() && w.fp4.is_none()) {
+    for w in p.decode_gemv_widths().filter(|w| !w.bf12 && w.hc.is_none() && w.fp4.is_none()) {
         let entry = format!("gemv_{}_m{}", w.linear, w.rows);
         let Some(k) = g.kernels.iter().find(|k| k.entry == entry && k.status == "generated") else { continue };
         let conv = p.gdn.as_ref().filter(|_| w.mxfp8 && k.args == GDN_IN_PROJ_ARGS);
@@ -4692,12 +5328,12 @@ fn moe_router_width_source(r: &crate::plan::MoeRouterPlan, w: &crate::plan::MoeR
         ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())])
 }
 
-/// The width routers of `p` (`Plan::moe_router_widths`), appended when the M = 1 router was
-/// generated.
+/// The width routers of `p` (`Plan::router_widths`: the target's and the MTP layer's), appended
+/// when the M = 1 router was generated.
 fn router_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     let Some(r) = &p.moe_router else { return };
     if !kernels.iter().any(|k| k.entry == "moe_router" && k.status == "generated") { return; }
-    for w in &p.moe_router_widths {
+    for w in &p.router_widths() {
         *src += &moe_router_width_source(r, w);
         kernels.push(KernelEntry { entry: format!("moe_router_m{}", w.rows), file: "model.cu".into(), grid: [w.ctas, 1, 1], block: r.warps * 32,
             dyn_smem: w.smem_bytes, status: "generated", args: MOE_ROUTER_ROWS_ARGS.to_vec() });
@@ -4742,12 +5378,14 @@ fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, experts: u32, src: &mut Stri
         }
         crate::plan::MoePath::MixedFused => {
             let f = l.mixed.as_ref().expect("a MixedFused layer carries its F9 geometry");
-            *src += &fill(MOE_MIXED, &moe_mixed_fills(l, experts));
+            if l.shared_bf16 && !src.contains("void bf16_dot_rows(") { *src += BF16_DOT_HELPERS; }
+            *src += &fill(&f9_shared_format(MOE_MIXED, &F9_SHARED_BF16_M1, l.shared_bf16), &moe_mixed_fills(l, experts));
             let block = crate::plan::FP4_WARPS * 32;
+            let (gu_args, dn_args, _, _) = f9_args(l);
             kernels.push(KernelEntry { entry: "moe_mixed_gate_up".into(), file: "model.cu".into(), grid: [f.gu_routed_ctas + f.gu_shared_ctas, 1, 1], block,
-                dyn_smem: h * 2, status: "generated", args: MOE_MIXED_GATE_UP_ARGS.to_vec() });
+                dyn_smem: h * 2, status: "generated", args: gu_args });
             kernels.push(KernelEntry { entry: "moe_mixed_down".into(), file: "model.cu".into(), grid: [f.dn_routed_ctas + f.dn_shared_ctas, 1, 1], block,
-                dyn_smem: i * 2, status: "generated", args: MOE_MIXED_DOWN_ARGS.to_vec() });
+                dyn_smem: i * 2, status: "generated", args: dn_args });
         }
     }
 }
@@ -5112,15 +5750,22 @@ fn moe_mixed_fills(l: &crate::plan::MoeLayerPlan, experts: u32) -> Vec<(&'static
 /// and UMAX added, then `MOE_MIXED_ROWS_KERNELS`. The source must already hold the FP4, MXFP8 and
 /// MXFP8-rows helpers.
 fn moe_mixed_width_source(l: &crate::plan::MoeLayerPlan, experts: u32, w: &crate::plan::MoeMixedWidth) -> String {
+    moe_mixed_width_source_named(l, experts, w, "")
+}
+
+/// [`moe_mixed_width_source`] with `prefix` before the namespace and entry names, and the layer's
+/// shared format ([`f9_shared_format`]).
+fn moe_mixed_width_source_named(l: &crate::plan::MoeLayerPlan, experts: u32, w: &crate::plan::MoeMixedWidth, prefix: &str) -> String {
     let split = MOE_MIXED.find("// F9 gate/up, one decode row").expect("MOE_MIXED has its gate/up comment");
     let consts = "WARPS = 8, THREADS = WARPS * 32;";
     assert_eq!(MOE_MIXED[..split].matches(consts).count(), 1, "MOE_MIXED declares THREADS once");
-    let ns = MOE_MIXED[..split].replacen("namespace moe_mixed_ns {", "namespace @NS@ {", 1)
+    let head = f9_shared_format(&MOE_MIXED[..split], &F9_SHARED_BF16_M1[..1], l.shared_bf16);
+    let ns = head.replacen("namespace moe_mixed_ns {", "namespace @NS@ {", 1)
         .replacen(consts, "WARPS = 8, THREADS = WARPS * 32, M = @M@, UMAX = @UMAX@;", 1);
     let mut kv = moe_mixed_fills(l, experts);
-    kv.extend([("NS", format!("moe_mixed_m{}_ns", w.rows)), ("GU", format!("moe_mixed_gate_up_m{}", w.rows)), ("DN", format!("moe_mixed_down_m{}", w.rows)),
-        ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())]);
-    fill(&(ns + MOE_MIXED_ROWS_KERNELS), &kv)
+    kv.extend([("NS", format!("{prefix}moe_mixed_m{}_ns", w.rows)), ("GU", format!("{prefix}moe_mixed_gate_up_m{}", w.rows)),
+        ("DN", format!("{prefix}moe_mixed_down_m{}", w.rows)), ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())]);
+    fill(&(ns + &f9_shared_format(MOE_MIXED_ROWS_KERNELS, &F9_SHARED_BF16_ROWS, l.shared_bf16)), &kv)
 }
 
 /// The width F9 kernels of `p` (`Plan::moe_mixed_widths`), appended when the M = 1 F9 kernels were
@@ -5128,15 +5773,229 @@ fn moe_mixed_width_source(l: &crate::plan::MoeLayerPlan, experts: u32, w: &crate
 fn moe_mixed_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::MixedFused) else { return };
     if p.moe_mixed_widths.is_empty() || !kernels.iter().any(|k| k.entry == "moe_mixed_gate_up" && k.status == "generated") { return; }
-    if !src.contains("__device__ __forceinline__ void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
+    if !l.shared_bf16 && !src.contains("__device__ __forceinline__ void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
     let experts = p.moe_router.as_ref().map_or(0, |r| r.experts);
     let block = crate::plan::FP4_WARPS * 32;
+    let (_, _, gu_args, dn_args) = f9_args(l);
     for w in &p.moe_mixed_widths {
         *src += &moe_mixed_width_source(l, experts, w);
         kernels.push(KernelEntry { entry: format!("moe_mixed_gate_up_m{}", w.rows), file: "model.cu".into(), grid: [w.gu_routed_ctas + w.gu_shared_ctas, 1, 1],
-            block, dyn_smem: w.gu_smem_bytes, status: "generated", args: MOE_MIXED_ROWS_GATE_UP_ARGS.to_vec() });
+            block, dyn_smem: w.gu_smem_bytes, status: "generated", args: gu_args.clone() });
         kernels.push(KernelEntry { entry: format!("moe_mixed_down_m{}", w.rows), file: "model.cu".into(), grid: [w.dn_routed_ctas + w.dn_shared_ctas, 1, 1],
-            block, dyn_smem: w.dn_smem_bytes, status: "generated", args: MOE_MIXED_ROWS_DOWN_ARGS.to_vec() });
+            block, dyn_smem: w.dn_smem_bytes, status: "generated", args: dn_args.clone() });
+    }
+}
+
+/// The BF16 shared expert's warp dots for F9 (design D10), appended after `MX8_HELPERS` (whose
+/// subnormal-keeping f32 ops they use) when an F9 layer has a BF16 shared expert: `mx8_dot`'s
+/// contract for rows of K BF16 values (2K bytes, no scales).
+const BF16_DOT_HELPERS: &str = r#"
+// BF16 dot products of R rows with M staged activation rows (xs holds M x K/8 vectors of 8 bf16,
+// row m from m * K/8), by one warp: row i is K BF16 values at W[i] (16-byte aligned). Each lane
+// takes 16-element chunks; a chunk's weights are loaded once for every activation row. Each
+// (row, activation row) pair sums its chunk in f32 (each BF16 product is exact in f32) and adds
+// it to an f32 sum while the chunk stays below 2^100; any other chunk (overflow, NaN) is redone
+// in f64 from the same operands. out[i][m] is the row's sum on every lane: the f32 sum (exact in
+// f64) when every chunk took the f32 path and the sum stayed far inside range, else the f64 sum.
+// Every pair's chain is independent of M, so out[i][m] has the bits bf16_dot gives row i against
+// activation row m alone.
+template <int R, int M, int K>
+__device__ __forceinline__ void bf16_dot_rows(const unsigned char* const (&W)[R], const uint4* xs, int lane, double (&out)[R][M]) {
+  static_assert(K % 16 == 0, "BF16 rows are whole 16-element chunks");
+  float accf[R][M];
+  double accd[R][M];
+#pragma unroll
+  for (int i = 0; i < R; ++i) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) { accf[i][m] = 0.f; accd[i][m] = 0.0; }
+  }
+  for (int c = lane; c < K / 16; c += 32) {
+    uint4 wq[R][2];
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+      wq[i][0] = __ldcs(reinterpret_cast<const uint4*>(W[i]) + 2 * c);
+      wq[i][1] = __ldcs(reinterpret_cast<const uint4*>(W[i]) + 2 * c + 1);
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint4 xa = xs[m * (K / 8) + 2 * c], xb = xs[m * (K / 8) + 2 * c + 1];
+      const unsigned xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+      for (int i = 0; i < R; ++i) {
+        const unsigned wv[8] = {wq[i][0].x, wq[i][0].y, wq[i][0].z, wq[i][0].w, wq[i][1].x, wq[i][1].y, wq[i][1].z, wq[i][1].w};
+        float part = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          part = fma_sub(__uint_as_float(wv[j] << 16), __uint_as_float(xv[j] << 16), part);
+          part = fma_sub(__uint_as_float(wv[j] & 0xffff0000u), __uint_as_float(xv[j] & 0xffff0000u), part);
+        }
+        if (fabsf(part) < 0x1p100f) {
+          accf[i][m] = add_sub(accf[i][m], part);
+        } else {
+          double pd = 0.0;
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            pd = fma(f64_sub(__uint_as_float(wv[j] << 16)), f64_sub(__uint_as_float(xv[j] << 16)), pd);
+            pd = fma(f64_sub(__uint_as_float(wv[j] & 0xffff0000u)), f64_sub(__uint_as_float(xv[j] & 0xffff0000u)), pd);
+          }
+          accd[i][m] += pd;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < R; ++i) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      if (__all_sync(0xffffffffu, accd[i][m] == 0.0 && fabsf(accf[i][m]) < 0x1p100f)) {
+        float r = accf[i][m];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) r = add_sub(r, __shfl_xor_sync(0xffffffffu, r, o));
+        out[i][m] = (double)r;
+      } else {
+        double acc = accd[i][m] + f64_sub(accf[i][m]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        out[i][m] = acc;
+      }
+    }
+  }
+}
+template <int R, int K>
+__device__ __forceinline__ void bf16_dot(const unsigned char* const (&W)[R], const uint4* xs, int lane, double (&out)[R]) {
+  double o[R][1];
+  bf16_dot_rows<R, 1, K>(W, xs, lane, o);
+#pragma unroll
+  for (int i = 0; i < R; ++i) out[i] = o[i][0];
+}
+"#;
+
+/// The shared expert's sites in F9's M = 1 template (`MOE_MIXED`), as its MXFP8 text and its BF16
+/// form (design D10): the parameter list without `Ss`, the L2 prefetch of `2·H`- and `2·I`-byte
+/// rows with no scales, and the dots through `bf16_dot`. The MXFP8 form is the template unchanged.
+const F9_SHARED_BF16_M1: [(&str, &str); 7] = [
+    ("an MoE layer of NVFP4 routed experts and an MXFP8 shared expert of the same width",
+     "an MoE layer of NVFP4 routed experts and a BF16 shared expert of the same width"),
+    ("const unsigned char* __restrict__ Ws,\n                  const unsigned char* __restrict__ Ss, const bf16* __restrict__ g,",
+     "const unsigned char* __restrict__ Ws,\n                  const bf16* __restrict__ g,"),
+    (F9_MX8_GU_PREFETCH, F9_BF16_GU_PREFETCH),
+    ("      const unsigned char* const w[2] = {Ws + (size_t)v * H, Ws + (size_t)(I + v) * H};
+      const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
+      double d[2];
+      mx8_dot<2, H>(w, sr, xs, lane, d);",
+     "      const unsigned char* const w[2] = {Ws + (size_t)v * 2 * H, Ws + (size_t)(I + v) * 2 * H};
+      double d[2];
+      bf16_dot<2, H>(w, xs, lane, d);"),
+    ("               const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,",
+     "               const unsigned char* __restrict__ Ws, const float* __restrict__ sg,"),
+    (F9_MX8_DN_PREFETCH, F9_BF16_DN_PREFETCH),
+    ("    const unsigned char* const w[1] = {Ws + (size_t)v * I};
+    const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};
+    double d[1];
+    mx8_dot<1, I>(w, sr, as, lane, d);",
+     "    const unsigned char* const w[1] = {Ws + (size_t)v * 2 * I};
+    double d[1];
+    bf16_dot<1, I>(w, as, lane, d);"),
+];
+
+/// The same sites in the width-M kernels (`MOE_MIXED_ROWS_KERNELS`).
+const F9_SHARED_BF16_ROWS: [(&str, &str); 6] = [
+    ("const unsigned char* __restrict__ Ws,\n     const unsigned char* __restrict__ Ss, const bf16* __restrict__ g,",
+     "const unsigned char* __restrict__ Ws,\n     const bf16* __restrict__ g,"),
+    (F9_MX8_GU_PREFETCH, F9_BF16_GU_PREFETCH),
+    ("      const unsigned char* const w[2] = {Ws + (size_t)v * H, Ws + (size_t)(I + v) * H};
+      const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
+      double d[2][M];
+      mx8_dot_rows<2, M, H>(w, sr, xs, lane, d);",
+     "      const unsigned char* const w[2] = {Ws + (size_t)v * 2 * H, Ws + (size_t)(I + v) * 2 * H};
+      double d[2][M];
+      bf16_dot_rows<2, M, H>(w, xs, lane, d);"),
+    ("     const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,",
+     "     const unsigned char* __restrict__ Ws, const float* __restrict__ sg,"),
+    (F9_MX8_DN_PREFETCH, F9_BF16_DN_PREFETCH),
+    ("    const unsigned char* const w[1] = {Ws + (size_t)v * I};
+    const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};
+    double d[1][M];
+    mx8_dot_rows<1, M, I>(w, sr, as, lane, d);",
+     "    const unsigned char* const w[1] = {Ws + (size_t)v * 2 * I};
+    double d[1][M];
+    bf16_dot_rows<1, M, I>(w, as, lane, d);"),
+];
+
+const F9_MX8_GU_PREFETCH: &str = "      prefetch_l2(Ws + (size_t)v0 * H, (unsigned)(rows * H));
+      prefetch_l2(Ws + (size_t)(I + v0) * H, (unsigned)(rows * H));
+      prefetch_l2_if_aligned(Ss + (size_t)v0 * (H / 32), (unsigned)(rows * (H / 32)));
+      prefetch_l2_if_aligned(Ss + (size_t)(I + v0) * (H / 32), (unsigned)(rows * (H / 32)));
+";
+const F9_BF16_GU_PREFETCH: &str = "      prefetch_l2(Ws + (size_t)v0 * 2 * H, (unsigned)(rows * 2 * H));
+      prefetch_l2(Ws + (size_t)(I + v0) * 2 * H, (unsigned)(rows * 2 * H));
+";
+const F9_MX8_DN_PREFETCH: &str = "        prefetch_l2(Ws + (size_t)v0 * I, (unsigned)(WARPS * I));
+        prefetch_l2_if_aligned(Ss + (size_t)v0 * (I / 32), (unsigned)(WARPS * (I / 32)));
+";
+const F9_BF16_DN_PREFETCH: &str = "        prefetch_l2(Ws + (size_t)v0 * 2 * I, (unsigned)(WARPS * 2 * I));
+";
+
+/// `template` with the shared expert in `bf16` format: each of `sites`' MXFP8 texts occurs exactly
+/// once and becomes its BF16 form, and the comments name `bf16_dot` and `bf16_dot_rows`. MXFP8
+/// returns the template unchanged.
+fn f9_shared_format(template: &str, sites: &[(&str, &str)], bf16: bool) -> String {
+    if !bf16 {
+        return template.to_string();
+    }
+    let mut s = template.to_string();
+    for (mx8, bf) in sites {
+        assert_eq!(s.matches(mx8).count(), 1, "F9 shared-expert site occurs once: {mx8}");
+        s = s.replacen(mx8, bf, 1);
+    }
+    s = s.replace("`mx8_dot_rows`", "`bf16_dot_rows`").replace("`mx8_dot`", "`bf16_dot`").replace("(MXFP8, ", "(BF16, ");
+    assert!(!s.contains("mx8_dot") && !s.contains(" Ss") && !s.contains("(Ss"), "every MXFP8 shared-expert site has its BF16 form");
+    s
+}
+
+/// Arguments of the F9 kernels with a BF16 shared expert: the MXFP8 lists without `Ss`.
+pub const MOE_MIXED_BF16_GATE_UP_ARGS: [&str; 11] = ["W", "SF", "gscale", "ids", "x", "Ws", "g", "act", "sg", "partial", "count"];
+pub const MOE_MIXED_BF16_DOWN_ARGS: [&str; 11] = ["W", "SF", "gscale", "ids", "weights", "act", "Ws", "sg", "out", "partial", "count"];
+pub const MOE_MIXED_BF16_ROWS_GATE_UP_ARGS: [&str; 11] = ["W", "SF", "gscale", "groups", "x", "Ws", "g", "act", "sg", "partial", "count"];
+pub const MOE_MIXED_BF16_ROWS_DOWN_ARGS: [&str; 11] = ["W", "SF", "gscale", "groups", "weights", "act", "Ws", "sg", "out", "partial", "count"];
+
+/// The F9 argument lists of `l`'s shared format: M = 1 gate/up and down, then the widths'.
+type F9Args = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
+fn f9_args(l: &crate::plan::MoeLayerPlan) -> F9Args {
+    if l.shared_bf16 {
+        (MOE_MIXED_BF16_GATE_UP_ARGS.to_vec(), MOE_MIXED_BF16_DOWN_ARGS.to_vec(), MOE_MIXED_BF16_ROWS_GATE_UP_ARGS.to_vec(), MOE_MIXED_BF16_ROWS_DOWN_ARGS.to_vec())
+    } else {
+        (MOE_MIXED_GATE_UP_ARGS.to_vec(), MOE_MIXED_DOWN_ARGS.to_vec(), MOE_MIXED_ROWS_GATE_UP_ARGS.to_vec(), MOE_MIXED_ROWS_DOWN_ARGS.to_vec())
+    }
+}
+
+/// The MTP layer's F9 kernels (design D10): `mtp_moe_mixed_gate_up` and `mtp_moe_mixed_down` at
+/// M = 1 and their widths (`MtpPlan::moe_mixed_widths`), with the layer's shared format, named and
+/// namespaced apart from the main layers' F9. `planned` unless the source already holds the FP4
+/// and MXFP8 helpers the template uses.
+fn mtp_moe_mixed_kernels(mt: &crate::plan::MtpPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let Some(l) = mt.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::MixedFused) else { return };
+    let f = l.mixed.as_ref().expect("a MixedFused layer carries its F9 geometry");
+    let experts = mt.moe_router.as_ref().map_or(0, |r| r.experts);
+    let block = crate::plan::FP4_WARPS * 32;
+    let helpers = src.contains("void fp4_tile_fma(") && src.contains("void mx8_dot(");
+    let status = if helpers { "generated" } else { "planned" };
+    let (gu_args, dn_args, rgu_args, rdn_args) = f9_args(l);
+    if helpers {
+        if l.shared_bf16 && !src.contains("void bf16_dot_rows(") { *src += BF16_DOT_HELPERS; }
+        if !l.shared_bf16 && !mt.moe_mixed_widths.is_empty() && !src.contains("void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
+        *src += &fill(&f9_shared_format(MOE_MIXED, &F9_SHARED_BF16_M1, l.shared_bf16).replace("moe_mixed_", "mtp_moe_mixed_"), &moe_mixed_fills(l, experts));
+    }
+    kernels.push(KernelEntry { entry: "mtp_moe_mixed_gate_up".into(), file: "model.cu".into(), grid: [f.gu_routed_ctas + f.gu_shared_ctas, 1, 1], block,
+        dyn_smem: l.hidden * 2, status, args: gu_args });
+    kernels.push(KernelEntry { entry: "mtp_moe_mixed_down".into(), file: "model.cu".into(), grid: [f.dn_routed_ctas + f.dn_shared_ctas, 1, 1], block,
+        dyn_smem: l.inter * 2, status, args: dn_args });
+    for w in &mt.moe_mixed_widths {
+        if helpers { *src += &moe_mixed_width_source_named(l, experts, w, "mtp_"); }
+        kernels.push(KernelEntry { entry: format!("mtp_moe_mixed_gate_up_m{}", w.rows), file: "model.cu".into(), grid: [w.gu_routed_ctas + w.gu_shared_ctas, 1, 1],
+            block, dyn_smem: w.gu_smem_bytes, status, args: rgu_args.clone() });
+        kernels.push(KernelEntry { entry: format!("mtp_moe_mixed_down_m{}", w.rows), file: "model.cu".into(), grid: [w.dn_routed_ctas + w.dn_shared_ctas, 1, 1],
+            block, dyn_smem: w.dn_smem_bytes, status, args: rdn_args.clone() });
     }
 }
 
@@ -5144,10 +6003,29 @@ fn moe_mixed_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelE
 /// the NVFP4 GEMV's 4 independent 16-byte weight loads in flight per lane.
 pub const MOE_MIXED_GU_UNROLL: u32 = 2;
 
+/// Slots of a QSA layer's raw indexer-key ring: the compress ratio, plus one per row past the first
+/// of the widest planned verify pass (the target's GEMV widths), whose rejected rows must not
+/// overwrite the raw keys of the open group's committed positions (design D3). Plain decode (no
+/// width planned) keeps R slots.
+pub fn qsa_ring_slots(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> u32 {
+    let rows = p.gemv_widths.iter().map(|g| g.rows).max().unwrap_or(1);
+    qi.compress_ratio + rows.saturating_sub(1)
+}
+
+/// Slots of the raw key ring that QSA prefill shares with decode: decode's [`qsa_ring_slots`], or
+/// the compress ratio for a plan with no decode indexer.
+pub fn qsa_prefill_ring(p: &Plan) -> u32 {
+    match (&p.qsa_indexer, &p.qsa_prefill) {
+        (Some(qi), _) => qsa_ring_slots(p, qi),
+        (None, Some(x)) => x.compress_ratio,
+        (None, None) => 0,
+    }
+}
+
 /// The QSA indexer kernels for `qi`, with the model's RMSNorm epsilon and RoPE frequencies.
 fn qsa_indexer_source(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> String {
     let inv = crate::qsa::inv_freq(p.model.rope_theta, qi.rotary_dim);
-    fill(QSA_INDEXER, &[("D", qi.head_dim.to_string()), ("H", qi.heads.to_string()), ("R", qi.compress_ratio.to_string()), ("ROT", qi.rotary_dim.to_string()),
+    fill(QSA_INDEXER, &[("D", qi.head_dim.to_string()), ("H", qi.heads.to_string()), ("R", qi.compress_ratio.to_string()), ("RING", qsa_ring_slots(p, qi).to_string()), ("ROT", qi.rotary_dim.to_string()),
         ("GB", qi.group_budget.to_string()), ("WIDTH", qi.width.to_string()), ("MAXG", qi.max_groups.to_string()), ("CTAS", qi.score_ctas.to_string()),
         ("THREADS", qi.threads.to_string()), ("EPS", format!("{:e}", p.model.rms_eps as f32)), ("SCALE", format!("{:e}", 1.0f32 / (qi.head_dim as f32).sqrt())),
         ("INV_FREQ", inv.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", "))])
@@ -5291,12 +6169,28 @@ pub fn generate(p: &Plan) -> Generated {
                 ("EPS", format!("{:e}", m.rms_eps as f32)), ("SCALE", format!("{:e}", 1.0f32 / (m.head_dim as f32).sqrt())),
                 ("INV", frequencies.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", ")),
             ]);
+            src += &fill(QSA_SPARSE_ATTENTION, &[("NAME", "qsa_sparse_attention".into()), ("LIST", "WIDTH".into())]);
             for (entry, heads, args) in [
                 ("qsa_qk_norm_rope_kv_append", m.heads + m.kv_heads, vec!["projection", "qw", "kw", "position", "q", "keys", "values"]),
                 ("qsa_sparse_attention", m.heads, vec!["q", "projection", "selected", "position", "keys", "values", "out"]),
             ] {
                 kernels.push(KernelEntry { entry: entry.into(), file: "model.cu".into(), grid: [heads, 1, 1],
                     block: m.head_dim, dyn_smem: 0, status: "generated", args });
+            }
+            // The MTP layer's drafts after the first with index sharing (design D6): the reused
+            // selection with its causal tail, and attention over a list that long.
+            if let (Some(mt), Some(qi)) = (&p.mtp, &p.qsa_indexer) {
+                let width = hybrid.qsa.selected_positions();
+                src += &format!("namespace qsa_attn_ns {{ constexpr int SHARED_WIDTH = {}; }}\n", width + mt.drafts);
+                src += &fill(QSA_SPARSE_ATTENTION, &[("NAME", "qsa_sparse_attention_shared".into()), ("LIST", "SHARED_WIDTH".into())]);
+                kernels.push(KernelEntry { entry: "qsa_sparse_attention_shared".into(), file: "model.cu".into(), grid: [m.heads, 1, 1],
+                    block: m.head_dim, dyn_smem: 0, status: "generated", args: vec!["q", "projection", "selected", "position", "keys", "values", "out"] });
+                src += &fill(QSA_DRAFT_SELECTION, &[
+                    ("WIDTH", qi.width.to_string()), ("ROW", (qi.width.next_multiple_of(4)).to_string()),
+                    ("SOURCES", (mt.drafts + 1).to_string()), ("TAIL", mt.drafts.to_string()),
+                ]);
+                kernels.push(KernelEntry { entry: "qsa_draft_selection".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 256,
+                    dyn_smem: 0, status: "generated", args: QSA_DRAFT_SELECTION_ARGS.to_vec() });
             }
         }
         let ple = &hybrid.ple;
@@ -5418,7 +6312,11 @@ pub fn generate(p: &Plan) -> Generated {
             src += &fp4_source(&entry, g, f);
             kernels.push(fp4_entry(entry, f));
         }
-        width_kernels(p, &mut src, &mut kernels);
+        width_kernels(p, &p.gemv_widths, &mut src, &mut kernels);
+        if let Some(mt) = &p.mtp {
+            mtp_kernels(p, mt, &mut src, &mut kernels);
+            width_kernels(p, &mt.gemv_widths, &mut src, &mut kernels);
+        }
         router_width_kernels(p, &mut src, &mut kernels);
         moe_mixed_width_kernels(p, &mut src, &mut kernels);
         if let Some(g) = &p.moe_prefill {
@@ -5439,7 +6337,7 @@ pub fn generate(p: &Plan) -> Generated {
             kernels.extend(hc_prefill_entries(x));
         }
         if let Some(x) = &p.qsa_prefill {
-            src += &qsa_prefill_source(x, m.rms_eps, m.rope_theta);
+            src += &qsa_prefill_source(x, qsa_prefill_ring(p), m.rms_eps, m.rope_theta);
             kernels.extend(qsa_prefill_entries(x));
         }
         if let Some(d) = &p.gdn_prefill {
@@ -5553,7 +6451,7 @@ pub fn generate(p: &Plan) -> Generated {
         });
     }
     mx8_gemm_kernels(p, &mut src, &mut kernels);
-    width_kernels(p, &mut src, &mut kernels);
+    width_kernels(p, &p.gemv_widths, &mut src, &mut kernels);
     router_width_kernels(p, &mut src, &mut kernels);
 
     if let Some(g) = &p.moe_prefill {
@@ -6897,6 +7795,8 @@ const QSA_PREFILL: &str = r#"
 namespace qsa_prefill_ns {
 constexpr int D = @D@, Q = @Q@, KV = @KV@, G = Q / KV, ROT = @ROT@, ROW = @ROW@;  // ROW: elements of a token's projection
 constexpr int ID = 128, IH = 4, R = 4, K = @K@, MAXG = @MAXG@;  // the index: heads, tokens a group, groups a token selects
+constexpr int RING = @RING@;  // slots of decode's raw key ring (`qsa_ring_slots`): R, plus a verify pass's extra rows
+static_assert(RING >= R, "the ring holds at least a group");
 constexpr int KR = 4, CAP = @CAP@;                              // tokens that share a block, and the most groups they select
 constexpr int CB = @CB@, WARPS = @SWARPS@, T = 32 * WARPS;           // select: candidates a token's buffer holds
 constexpr int TK = 32, TG = TK / 4, NB = @NB@, W = KR * G / 8, AT = 32 * W;  // attention: tokens a tile, tiles in the ring
@@ -6979,7 +7879,8 @@ __device__ __forceinline__ void angles(int pos, float2* sc) {
   __syncthreads();
 }
 // NeoX half-split RoPE of a vector held one element a thread, this thread's being dimension d.
-// ROUND: sin, cos and both products are rounded to bf16, as decode's attention does; its index does not.
+// ROUND: sin, cos and both products are rounded to bf16, as decode's attention does; its index does not,
+// and rounds as decode's `rope_neox` does, spelled out so nvcc cannot fuse the other product.
 template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, const float2* sc, float* xs) {
   __syncthreads();
   xs[threadIdx.x] = x;
@@ -6989,7 +7890,7 @@ template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, co
   const float y = low ? xs[threadIdx.x + ROT / 2] : xs[threadIdx.x - ROT / 2];
   const float2 a = sc[d % (ROT / 2)];
   if (ROUND) return as_bf16(x * as_bf16(a.y)) + as_bf16((low ? -y : y) * as_bf16(a.x));
-  return low ? x * a.y - y * a.x : x * a.y + y * a.x;
+  return low ? __fsub_rn(__fmul_rn(x, a.y), __fmul_rn(y, a.x)) : __fmaf_rn(x, a.y, __fmul_rn(y, a.x));
 }
 }
 
@@ -6997,8 +7898,9 @@ template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, co
 // the K and V rows in FP8 at the token's position, the index queries, the rotary table (bf16 cos and
 // sin), and, for a token that completes a group of R, the group's compressed key. Every rounding is
 // that of decode's `qsa_index_prep` and `qsa_qk_norm_rope_kv_append`. A group's raw keys come from the
-// chunk or, for positions before it, from the ring; one block reads the ring and then writes the
-// chunk's last raw keys to it, so no other block can see it half written.
+// chunk or, for positions before it, from the ring, at decode's slots (position % RING); one block reads
+// the ring and then writes the chunk's last RING raw keys to it (every slot, as decode leaves the ring after
+// the same positions), so no other block can see it half written.
 extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::D)
 qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q_norm, const bf16* index_k_norm, int start, bf16* raw_ring,
     bf16* compressed, unsigned char* keys, unsigned char* values, bf16* index_queries, unsigned* rope, int tokens) {
@@ -7033,7 +7935,7 @@ qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q
       // Decode's mean: an f32 sum in position order that keeps subnormals, then an IEEE divide.
       float sum = 0.f, mean;
       for (int p = pos - (R - 1); p <= pos; ++p) {
-        const float v = __bfloat162float(p < start ? raw_ring[p % R * ID + d] : raw[(size_t)(p - start) * ROW]);
+        const float v = __bfloat162float(p < start ? raw_ring[p % RING * ID + d] : raw[(size_t)(p - start) * ROW]);
         asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(v));
       }
       asm("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"((float)R));
@@ -7043,7 +7945,7 @@ qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q
       if (half == 0) compressed[(size_t)(pos / R) * ID + d] = __float2bfloat16(y);
     }
     if (t == ring_token && half == 0)
-      for (int u = max(tokens - R, 0); u < tokens; ++u) raw_ring[(start + u) % R * ID + d] = raw[(size_t)u * ROW];
+      for (int u = max(tokens - RING, 0); u < tokens; ++u) raw_ring[(start + u) % RING * ID + d] = raw[(size_t)u * ROW];
   }
 }
 
@@ -7461,11 +8363,11 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
 }
 "#;
 
-/// The QSA prefill kernels' source for `x`.
-pub fn qsa_prefill_source(x: &crate::plan::QsaPrefillPlan, eps: f64, theta: f64) -> String {
+/// The QSA prefill kernels' source for `x`, over a raw key ring of `ring` slots ([`qsa_prefill_ring`]).
+pub fn qsa_prefill_source(x: &crate::plan::QsaPrefillPlan, ring: u32, eps: f64, theta: f64) -> String {
     let inv = crate::qsa::inv_freq(theta, x.rotary_dim);
     fill(QSA_PREFILL, &[
-        ("D", x.head_dim.to_string()), ("Q", x.heads.to_string()), ("KV", x.kv_heads.to_string()), ("ROT", x.rotary_dim.to_string()), ("ROW", x.projection_width.to_string()),
+        ("RING", ring.to_string()), ("D", x.head_dim.to_string()), ("Q", x.heads.to_string()), ("KV", x.kv_heads.to_string()), ("ROT", x.rotary_dim.to_string()), ("ROW", x.projection_width.to_string()),
         ("K", x.group_budget.to_string()), ("MAXG", x.max_groups.to_string()), ("CAP", x.list_width().to_string()), ("CB", crate::plan::QSA_PREFILL_CANDIDATES.to_string()),
         ("SWARPS", (x.select_threads / 32).to_string()), ("NB", crate::plan::QSA_PREFILL_RING_TILES.to_string()), ("ABLOCKS", x.attention_blocks_per_sm.to_string()),
         ("EPS", format!("{:e}", eps as f32)), ("ISCALE", format!("{:e}", 1.0f32 / (x.index_head_dim as f32).sqrt())),

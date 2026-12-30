@@ -63,7 +63,7 @@ fn grouped_prefill_kernels_load_through_the_engine_without_spilling() {
         ("configs/inkling-2-mini.json", false, 16_384, 128),
     ] {
         let spec = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
-        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![] });
+        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![], mtp: None });
         let plan = p.moe_prefill.as_ref().unwrap();
         assert_eq!((plan.bm, plan.down_stationary), (bm, stationary), "{config}");
         let g = codegen::generate(&p);

@@ -21,7 +21,7 @@ fn spec_of(v: &Value) -> anyhow::Result<ModelSpec> {
 }
 
 fn plan_of(s: &ModelSpec) -> plan::Plan {
-    plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] })
+    plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![], mtp: None })
 }
 
 /// The quantized_layers entries a plan reports as unused.
@@ -313,7 +313,7 @@ fn a_mixed_moe_layer_that_is_not_whole_tiles_composes_from_its_gemvs() {
     // is planned. The GEMVs that fit stay generated as standalone kernels.
     let small = sparkforge::target::Target { smem_per_block_optin: 4096, ..GB10 };
     let s = spec_of(&raw()).unwrap();
-    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
+    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![], mtp: None });
     assert!(p.moe_router.is_none() && p.moe_layer.is_none());
     assert_eq!(moe_sequence(&p, &codegen::generate(&p)), ["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_down"]);
     assert!(p.notes.iter().any(|n| n.starts_with("moe_router needs 9440 B of shared memory per block (5120 B for x, 4320 B static), above the 4096 B")), "{:?}", p.notes);
@@ -350,7 +350,7 @@ fn a_composed_layer_runs_only_when_every_one_of_its_kernels_fits() {
     assert_eq!((dynamic, stat), (5120, 4320));
     let on = |limit: u32| {
         let t = sparkforge::target::Target { smem_per_block_optin: limit, ..GB10 };
-        let p = plan::build(&s, &t, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
+        let p = plan::build(&s, &t, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![], mtp: None });
         let seq = moe_sequence(&p, &codegen::generate(&p));
         (p, seq)
     };
@@ -614,7 +614,7 @@ fn dense_plan_json_is_unchanged_from_the_base_revision() {
 }
 
 fn plan_at(s: &ModelSpec, ctx: u32) -> plan::Plan {
-    plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx, verify_rows: vec![] })
+    plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx, verify_rows: vec![], mtp: None })
 }
 
 fn ql(v: &mut Value) -> &mut serde_json::Map<String, Value> {
@@ -1344,7 +1344,7 @@ fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory()
     // A target with 16 KiB per block keeps the indexer planned, says why, and emits neither kernel.
     let mut small = GB10.clone();
     small.smem_per_block_optin = 16 * 1024;
-    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
+    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![], mtp: None });
     assert!(p.qsa_indexer.is_none());
     assert!(p.notes.iter().any(|n| n.contains("qsa_index_select needs 39956 B of static shared memory, above the 16384 B")), "{:#?}", p.notes);
     let g = codegen::generate(&p);
@@ -1506,7 +1506,7 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
     use std::collections::BTreeMap;
 
-    let plan = plan::build(&spec_of(&raw()).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 32768, verify_rows: vec![] });
+    let plan = plan::build(&spec_of(&raw()).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 32768, verify_rows: vec![], mtp: None });
     let generated = codegen::generate(&plan);
     let program = DecodeProgram::build(&plan, 1).unwrap();
     let bound = program.bind(&generated).unwrap();
@@ -1972,4 +1972,23 @@ fn kernel_body_spans_the_braces_of_the_named_kernel_only() {
     // The device function k2 is not a kernel; the kernel after it is.
     assert_eq!(codegen::kernel_body(src, "k2"), Some("{\n  pdl_wait();\n}"));
     assert_eq!(codegen::kernel_body(src, "missing"), None);
+}
+
+/// A BF16 shared expert (design D10, the MTP layer's format) binds F9 without `Ss`: the manifest
+/// drops it, and the binding drops it to match, at every MoE layer.
+#[test]
+fn f9_with_a_bf16_shared_expert_binds_without_shared_scales() {
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+    let mut plan = plan_of(&spec_of(&raw()).unwrap());
+    plan.moe_layer.as_mut().unwrap().shared_bf16 = true;
+    let generated = codegen::generate(&plan);
+    let gu = generated.kernels.iter().find(|k| k.entry == "moe_mixed_gate_up").unwrap();
+    assert_eq!(gu.args, codegen::MOE_MIXED_BF16_GATE_UP_ARGS);
+    let bound = DecodeProgram::build(&plan, 1).unwrap().bind(&generated).unwrap();
+    bound.require_complete().unwrap();
+    let moe: Vec<_> = bound.launches.iter().filter(|l| l.stage == Stage::Moe { layer: 0 }).collect();
+    assert_eq!((moe[1].kernel.entry.as_str(), moe[1].args.len(), moe[2].kernel.entry.as_str(), moe[2].args.len()),
+        ("moe_mixed_gate_up", 11, "moe_mixed_down", 11));
+    assert!(moe[1..].iter().flat_map(|l| &l.args).all(|a| !a.checkpoint_name().is_some_and(|n| n.contains("weight_scale") && n.contains("shared"))),
+        "no shared-expert scale is bound");
 }

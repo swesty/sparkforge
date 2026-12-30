@@ -14,7 +14,7 @@ fn raw() -> Value {
 }
 
 fn plan_on(v: &Value, target: &Target) -> Plan {
-    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), target, &PlanOpts { prefill_tokens: 16_384, ctx: 32_768, verify_rows: vec![] })
+    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), target, &PlanOpts { prefill_tokens: 16_384, ctx: 32_768, verify_rows: vec![], mtp: None })
 }
 
 fn input() -> InputPrefillPlan {
@@ -76,7 +76,7 @@ fn a_model_whose_input_stages_do_not_fit_gets_a_note_and_no_kernels() {
     assert!(p.notes.iter().any(|n| n.starts_with("no input prefill plan") && n.contains("ple_key_proj is not BF16")), "{:?}", p.notes);
 
     let dense = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
-    let p = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
+    let p = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
     assert!(p.input_prefill.is_none() && !p.notes.iter().any(|n| n.contains("input prefill")));
 }
 

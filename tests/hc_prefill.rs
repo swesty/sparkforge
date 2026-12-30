@@ -17,7 +17,7 @@ fn raw() -> Value {
 }
 
 fn plan_on(v: &Value, target: &Target, storage: Bf16Storage) -> Plan {
-    plan::build_stored(&ModelSpec::from_json(&v.to_string(), None).unwrap(), target, &PlanOpts { prefill_tokens: 16_384, ctx: 32_768, verify_rows: vec![] }, storage).unwrap()
+    plan::build_stored(&ModelSpec::from_json(&v.to_string(), None).unwrap(), target, &PlanOpts { prefill_tokens: 16_384, ctx: 32_768, verify_rows: vec![], mtp: None }, storage).unwrap()
 }
 
 fn mixer(storage: Bf16Storage) -> HcPrefillPlan {
@@ -99,7 +99,7 @@ fn the_exact_option_needs_a_mixer_plan() {
     two["text_config"]["hc_count"] = json!(2);
     assert!(refused(plan_on(&two, &GB10, Bf16Storage::Checkpoint)).contains("this model has 2"));
     let dense = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
-    let dense = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
+    let dense = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
     assert_eq!(refused(dense), "the exact mixer needs a mixer prefill plan: this model has no HyperConnection mixers");
 }
 
@@ -138,7 +138,7 @@ fn a_model_whose_mixers_do_not_fit_gets_a_note_and_no_kernels() {
     refused(&raw(), &narrow, "the hidden width 2560 is not a multiple of 256 up to 2048");
 
     let dense = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
-    let p = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
+    let p = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
     assert!(p.hc_prefill.is_none() && !p.notes.iter().any(|n| n.contains("mixer prefill")));
 }
 
