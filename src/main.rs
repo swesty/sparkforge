@@ -324,7 +324,9 @@ enum Cmd {
         mtp_index_share: Option<Switch>,
         /// With --mtp: whether drafts are scored with a 4-bit copy of lm_head, made while the model
         /// loads (about 0.36 GB more memory), instead of the full head. The full head still checks
-        /// every draft, so greedy output is the same [default: on where the model can have the copy]
+        /// every draft, so from the same prompt state greedy output is the same. Prompt chunks can differ
+        /// between runs at a near tie: compare with --token-by-token [default: on where the model can
+        /// have the copy]
         #[arg(long, value_enum, value_name = "on|off")]
         mtp_draft_head: Option<Switch>,
         /// Flash Next: where the PLE n-gram table lives [default: resident with --mtp, else disk]
