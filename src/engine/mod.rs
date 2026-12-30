@@ -13,5 +13,6 @@ pub mod mtp_prefill;
 pub mod round;
 #[cfg(feature = "cuda")]
 pub mod speculate;
+pub mod steps;
 pub mod verify_pass;
 pub mod weights;

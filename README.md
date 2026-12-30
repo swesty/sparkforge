@@ -136,6 +136,9 @@ cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp
   ./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --answers "$t/answers" --json gate.json )   # correctness gate, below
 ```
 
+`--serve-steps` also takes a Flash Next checkpoint: it replays the decode graph that `generate` runs, one forced token at a
+time (prefills too), and reads the layer boundaries out of its arena afterwards, so no kernel is added to the step.
+
 `gate` judges any engine that speaks the step pipe (`generate --serve-steps`, protocol in `src/serve.rs`)
 teacher-forced over an onboarding oracle bundle's prompts. `--requests` prints the request lines: for each prompt,
 a prefill of its first token, then one decode per token with activations, each naming the next token so the engine reports

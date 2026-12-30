@@ -190,6 +190,10 @@ pooled over the prompt set, at positions the noise floor covers.
 - **WHEN** the engine processes a teacher-forced reference sequence
 - **THEN** it reports per-layer relative RMS, top-1 agreement, logprob differences and mean log-likelihood, each with a PASS or FAIL against its limit
 
+#### Scenario: Reference in the engine's own formats
+- **WHEN** a reference is chosen for Flash Next decode
+- **THEN** it keeps the activation formats that decode keeps (BF16 or wider), and an engine that rounds activations to the serving formats is not used
+
 #### Scenario: Rounding flip at the largest value
 - **WHEN** an engine's activations differ from the floor run only by two more bf16 steps at a layer's largest value
 - **THEN** the per-layer check passes

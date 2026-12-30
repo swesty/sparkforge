@@ -258,6 +258,11 @@ impl<'a> DecodeGraph<'a> {
         &self.device
     }
 
+    /// The memory plan the arena was allocated from.
+    pub fn memory(&self) -> &'a DecodeMemory {
+        self.memory
+    }
+
     /// Launches captured behind a programmatic edge.
     pub fn programmatic_edges(&self) -> usize {
         self.programmatic
