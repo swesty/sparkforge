@@ -193,6 +193,14 @@ pooled over the prompt set, at positions the noise floor covers.
 - **WHEN** a reference is chosen for Flash Next decode
 - **THEN** it keeps the activation formats that decode keeps (BF16 or wider), and an engine that rounds activations to the serving formats is not used
 
+#### Scenario: Flash Next decode over the step pipe
+- **WHEN** a decode request to `generate --serve-steps` on a Flash Next checkpoint asks for activations
+- **THEN** the answer holds the residual stream at every layer boundary of the captured decode graph that `generate` replays, with no kernel added to the step
+
+#### Scenario: Error along a long sequence
+- **WHEN** the engine processes the fixed set's teacher-forced prompt of at least 2,560 tokens
+- **THEN** its relative RMS over the last 256 positions is reported at every layer boundary beside the noise floor's over the same positions, and is at most 1.5 times it
+
 #### Scenario: Rounding flip at the largest value
 - **WHEN** an engine's activations differ from the floor run only by two more bf16 steps at a layer's largest value
 - **THEN** the per-layer check passes
