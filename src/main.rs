@@ -306,7 +306,7 @@ enum Cmd {
         /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
         /// on request, the residual stream at every layer boundary. Protocol: `sparkforge::serve`.
         /// Diagnostics go to stderr.
-        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_exact", "json", "no_pdl", "mtp", "mtp_index_share", "ple"])]
+        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_exact", "json", "no_pdl", "mtp", "mtp_index_share", "mtp_draft_head", "ple"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
         /// steps [default: 8192, or max_position_embeddings if smaller]
@@ -322,6 +322,13 @@ enum Cmd {
         /// set, as vLLM serves Flash Next]
         #[arg(long, value_enum, value_name = "on|off")]
         mtp_index_share: Option<Switch>,
+        /// With --mtp: whether drafts are scored with a 4-bit copy of lm_head, made while the model
+        /// loads (about 0.36 GB more memory), instead of the full head. The full head still checks
+        /// every draft, so from the same prompt state greedy output is the same. Prompt chunks can differ
+        /// between runs at a near tie: compare with --token-by-token [default: on where the model can
+        /// have the copy]
+        #[arg(long, value_enum, value_name = "on|off")]
+        mtp_draft_head: Option<Switch>,
         /// Flash Next: where the PLE n-gram table lives [default: resident with --mtp, else disk]
         #[arg(long, value_enum)]
         ple: Option<PleArg>,
@@ -368,7 +375,7 @@ struct Sampling {
 fn speculate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
     tokenizer: Option<&std::path::Path>, token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
-    drafts: u32, index_share: bool, json: Option<(&std::path::Path, &[&std::path::Path])>,
+    drafts: u32, index_share: bool, draft_head: bool, json: Option<(&std::path::Path, &[&std::path::Path])>,
 ) -> Result<()> {
     use anyhow::Context;
     use sparkforge::engine::{memory::DecodeMemory, prefill::{ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram, speculate};
@@ -380,6 +387,11 @@ fn speculate_flash_next(
         "{capacity} positions and {} provisional ones exceed max_position_embeddings {}", drafts + 1, spec.max_pos))?;
     let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: room, verify_rows: vec![], mtp: Some(drafts) }, storage)?;
     let plan = if hc_exact { plan.with_hc_exact()? } else { plan };
+    let (plan, full_head) = if draft_head { sparkforge::speculation::with_draft_head(plan) } else { (plan, None) };
+    if let Some(reason) = full_head {
+        println!("{reason}");
+    }
+    let draft_head = plan.draft_head().is_some();
     for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
     }
@@ -412,8 +424,8 @@ fn speculate_flash_next(
     };
     let decoder = tokenizer.map(sparkforge::tokenizer::Decoder::from_file).transpose()?;
     let admission = memory.admit()?;
-    println!("--mtp {drafts} (index sharing {}): admitted {:.2} GiB of weights (PLE table resident) and {:.2} GiB of arena ({} positions, {} state slots)",
-        if index_share { "on" } else { "off" }, gib(memory.weights().bytes), gib(memory.arena().bytes()), room, drafts + 2);
+    println!("--mtp {drafts} (index sharing {}, {} draft head): admitted {:.2} GiB of weights (PLE table resident) and {:.2} GiB of arena ({} positions, {} state slots)",
+        if index_share { "on" } else { "off" }, if draft_head { "4-bit" } else { "full" }, gib(memory.weights().bytes), gib(memory.arena().bytes()), room, drafts + 2);
     let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
     // SAFETY: everything below runs on the engine's one new stream. cudarc's events would be recorded
     // inside the prompt chunks' graphs.
@@ -437,7 +449,7 @@ fn speculate_flash_next(
     // The capacity holds the prompt and every output token, and the plan's room the round's
     // provisional positions past them.
     let run = unsafe { speculate::run(&mut graph, programs, &program, &memory, checkpoint, prompt, steps, sampled, &[], Some(&mut chunked))? };
-    let mut report = sparkforge::speculation::SpecReport::new(drafts, index_share, sampling.temperature, seed, prompt.len(),
+    let mut report = sparkforge::speculation::SpecReport::new(drafts, index_share, draft_head, sampling.temperature, seed, prompt.len(),
         run.ttft_secs * 1e3, run.mtp_secs.map(|s| s * 1e3), run.first, &run.outcome, run.decode_secs);
     for line in report.lines() {
         println!("{line}");
@@ -723,6 +735,7 @@ fn serve_flash_next_steps(
 struct Speculate {
     mtp: Option<u32>,
     index_share: Option<bool>,
+    draft_head: Option<bool>,
     ple: sparkforge::load_plan::PleMode,
 }
 
@@ -742,12 +755,12 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     let opened = std::time::Instant::now();
     let (spec, ck) = open_checkpoint(dir)?;
     // Before any weight is read, so a refusal costs nothing (spec speculative-decoding).
-    match sparkforge::speculation::choose(&spec, speculate.mtp, speculate.index_share, speculate.ple)? {
+    match sparkforge::speculation::choose(&spec, speculate.mtp, speculate.index_share, speculate.draft_head, speculate.ple)? {
         sparkforge::speculation::Decode::Plain { reason: Some(reason) } => eprintln!("{reason}"),
         sparkforge::speculation::Decode::Plain { reason: None } => {}
-        sparkforge::speculation::Decode::Mtp { drafts, index_share } => {
+        sparkforge::speculation::Decode::Mtp { drafts, index_share, draft_head } => {
             return speculate_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, hc_exact, cuda_include, sampling, pdl, storage,
-                drafts, index_share, json.map(|p| (p, inputs.as_slice())));
+                drafts, index_share, draft_head, json.map(|p| (p, inputs.as_slice())));
         }
     }
     if spec.hybrid.is_some() {
@@ -1428,14 +1441,15 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, bf16_storage, .. } => serve_steps(&dir, capacity, &cuda_include, bf16_storage)?,
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_exact, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, ple, .. } => {
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_exact, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, mtp_draft_head, ple, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
             let ple = sparkforge::speculation::ple_mode(mtp, ple.map(|p| match p {
                 PleArg::Disk => sparkforge::load_plan::PleMode::Disk,
                 PleArg::Resident => sparkforge::load_plan::PleMode::Resident,
             }))?;
-            let spec = Speculate { mtp, index_share: mtp_index_share.map(|s| matches!(s, Switch::On)), ple };
+            let on = |s: Option<Switch>| s.map(|s| matches!(s, Switch::On));
+            let spec = Speculate { mtp, index_share: on(mtp_index_share), draft_head: on(mtp_draft_head), ple };
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_exact, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]

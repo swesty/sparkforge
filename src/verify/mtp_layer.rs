@@ -21,7 +21,8 @@
 //! - the MoE layer: router logits and top-k (a different expert set passes only at a near-tie of
 //!   the cutoff), the routed NVFP4 and shared BF16 gate/up activations, the shared gate, and the
 //!   combined down from the GPU's activations, weights and gate;
-//! - the head: `lm_head` on the final mixer's output and the argmax of the GPU's logits.
+//! - the head: `lm_head` on the final mixer's output and the argmax of the GPU's logits. When the
+//!   plan's drafts score with the 4-bit copy, the reference is the copy the host quantizes.
 //!
 //! The draft's agreement with the target's own token, over every replay, is reported beside the
 //! head row: it is what speculative decoding accepts, and the one number here a mis-wired input
@@ -447,9 +448,16 @@ pub fn mtp_layer(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &
     let head = if m.tie_embeddings { "embed_tokens.weight" } else { "lm_head.weight" };
     let vocab = m.vocab as usize;
     let mut logits_ref = Vec::with_capacity(vocab);
-    for first in (0..vocab).step_by(HEAD_CHUNK) {
-        let rows_n = HEAD_CHUNK.min(vocab - first);
-        logits_ref.extend(matvec(&t.bf16_rows(head, hidden, first, rows_n)?, &final_mixed, rows_n, hidden));
+    let copy = p.draft_head().and_then(|g| g.fp4.as_ref());
+    if let Some(fp4) = copy {
+        let c = crate::load_plan::quantize_nvfp4(ck, &t.names.by_name[head].name, vocab, hidden)?;
+        let ops = crate::fp4::Operands { n: vocab, k: hidden, experts: 1, codes: c.codes, scales: c.scales, gscale: vec![c.gscale] };
+        logits_ref = ops.reference(fp4, &[], &f64s(&final_mixed))?;
+    } else {
+        for first in (0..vocab).step_by(HEAD_CHUNK) {
+            let rows_n = HEAD_CHUNK.min(vocab - first);
+            logits_ref.extend(matvec(&t.bf16_rows(head, hidden, first, rows_n)?, &final_mixed, rows_n, hidden));
+        }
     }
     let logit_err = max_err_scaled(&gpu(&logits[..vocab]), &logits_ref);
     let draft = *drafts.last().context("no draft")? as usize;
@@ -461,8 +469,9 @@ pub fn mtp_layer(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &
     let agree = drafts.iter().zip(&targets).filter(|(d, t)| d == t).count();
     // Replay r's draft guesses the token at r + 1: the prompt's, then the target's first token.
     let text_agree = (1..n).filter(|&r| drafts[r - 1] == prompt.get(r + 1).copied().unwrap_or(y)).count();
-    push(format!("head: logits {logit_err:.1e}; draft {draft} {} reference argmax {ref_arg}, {} of the GPU's logits; \
+    push(format!("head{}: logits {logit_err:.1e}; draft {draft} {} reference argmax {ref_arg}, {} of the GPU's logits; \
         the draft is the target's token at {agree} of {} replays and the prompt's next token at {text_agree} of {}",
+        if copy.is_some() { " (4-bit copy)" } else { "" },
         if draft == ref_arg { "=" } else if draft_ok { "near-ties" } else { "DIFFERS FROM" }, if argmax_ok { "the max" } else { "NOT THE MAX" }, drafts.len(), n - 1),
         if argmax_ok && draft_ok { logit_err } else { f64::INFINITY }, covers_of(MtpPart::Head));
     Ok(rows)
