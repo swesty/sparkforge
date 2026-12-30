@@ -6,7 +6,8 @@ Author: swesty
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
 MTP round rows added 2026-12-29 from SHA-775's runs (sparkforge `410a89b` and `510ed78`; no new search of published work).
-Last checked: 2026-12-29 (a 4-bit `lm_head` for drafts, SHA-781, on its branch over sparkforge `b68af51`; pull requests from
+Last checked: 2026-12-29 (the width kernels at M = 2..8 made faster, SHA-1432, at sparkforge `48e8646`; no new search of published work; the
+same day: a 4-bit `lm_head` for drafts, SHA-781, on its branch over sparkforge `b68af51`; pull requests from
 2026-12-27 looked up, no newer few-row NVFP4 GEMV found for sm_121); before that 2026-12-28 (the HC down width kernels split in two, SHA-1336, on its branch over sparkforge `ddcbba7`; no new search
 of published work; before that 2026-12-27: SHA-775's planning check at sparkforge `8f9d730` added "Which k?" below; a BF16 tensor-core MXFP8 GEMV measured against sparkforge `04ed560` in SHA-1313, published
 work looked up for 2026-12-18 to 2026-12-27; the 12-bit HC down width kernel re-timed after its merge, sparkforge
@@ -31,7 +32,7 @@ gather also need M > 1 work, owned by SHA-775, not here.
 
 **Width variants for M = 2..8 of every Flash Next decode GEMV class, behind `--verify-rows`** (code: SHA-979 branch,
 `plan_gemv_width`, `plan_moe_router_width` and `plan_moe_mixed_width` in `src/plan.rs`, `width_kernels` in
-`src/codegen.rs`). Nothing in the engine launches them yet: SHA-775 (MTP) and SHA-884 (DFlash2) wire them in. With no
+`src/codegen.rs`). `generate --mtp`'s verify pass runs them (SHA-775), except `gdn_recurrence_m<M>`; SHA-884 (DFlash2) is to use them too. With no
 `--verify-rows` the plan, source and cache key are byte-identical to a build without the option (code: tests
 `no_widths_plans_and_generates_what_main_did`, `widths_leave_every_m1_kernel_unchanged`).
 
@@ -40,7 +41,10 @@ gather also need M > 1 work, owned by SHA-775, not here.
   through L1/L2 instead where staging would fit fewer than 3 CTAs per SM (K = 6,144 at M ≥ 3, K = 2,560 at M ≥ 7;
   design D4 of `add-small-batch-decode-gemv`). Rows per warp: the first of 4, 2, 1 that
   meets the M = 1 grid rule with RPW × M ≤ 16 (MXFP8 keeps 1). The 12-bit `lm_head` then drops to 2 rows per warp
-  where 4 would cost a CTA per SM by its nvcc register count (design D8 fallback).
+  where 4 would cost a CTA per SM by its nvcc register count (design D8 fallback). **Since SHA-1432** an MXFP8 variant sums
+  in f32 and redoes a warp's rows with the f64-capable helper only if some chunk needed it, so the bits are unchanged. Where K is
+  4,096 or more and whole staging fits fewer than 3 CTAs per SM (`gdn_out_proj` and `qsa_o_proj` from M = 3), a CTA takes 64
+  output rows, 16 warps of 4, with x staged 512 columns at a time.
 - **`gemv_gdn_in_proj_m<M>`** runs the conv1d epilogue token by token and writes M per-token state blocks (layout
   posted on SHA-775).
 - **Dense NVFP4** keeps its M = 1 launch and K splits; **HyperConnection** keeps one CTA per down row or one warp per
@@ -49,6 +53,8 @@ gather also need M > 1 work, owned by SHA-775, not here.
   template decodes each weight once per launch, before the PDL wait, then runs the BF16 width kernel's per-token
   body. `--bf16-storage checkpoint` generates the BF16 fill. Since SHA-1336 both run behind `hc_down_pre_m<M>`, which
   combines and normalizes each token once for all rows; an engine must launch it before either width down.
+- **GDN recurrence**: `gdn_recurrence_m<M>` runs the pass's M tokens in one launch and logs their updates, SHA-1432
+  ([gdn-recurrence.md](gdn-recurrence.md#what-mtp-needs-sha-775)).
 - **MoE**: `moe_router_m<M>` writes ids, weights and the ascending distinct-expert list; `moe_mixed_gate_up_m<M>` and
   `moe_mixed_down_m<M>` run on a fixed grid sized for U_max = min(M × 10, 512) groups, idle groups exiting.
 - **Every row of every width is bitwise the M = 1 kernel's row** on spark-5, for distinct rows and for all rows equal
@@ -265,6 +271,42 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
     from 48.89 to 47.08 and 72.44 to 67.61 ms (BF16). It sums every widened kernel, so it also carries the other kernels'
     run-to-run change: at width 4 in BF16 it rose by 0.32 ms although both HC downs got faster. The HC down rows alone give
     2.0 ms at width 5 and 3.9 ms at width 8 (12-bit). No verify step has been measured with the split.
+- **The width kernels with less work per token (2026-12-29, spark-5, CUDA 13.0.88, driver 580.178.04, SHA-1432 at `48e8646`
+  against main `f029732` with its router timing fixed, `verify --bench`, no lane stop).** Every row keeps the M = 1 kernel's bits. Medians in µs: M = 8 of
+  three pairs of runs, M = 3 and 5 of seven later pairs, M = 2 and 4 of eight later still, when every kernel, one-token ones included, read 1 to
+  5% slower on both sides (probes:runs/2026-12-29-SHA-1432-r{1,2,5}-*, probes:runs/2026-12-30-SHA-1432-r*-* without r10, whose CPU was
+  shared; tables in probes:SHA-1432-verify-width/results/spark-5-2026-12-29/, `pairs-*.txt`):
+
+  | kernel, main → change | M = 2 | M = 3 | M = 4 | M = 5 | M = 8 | GB/s at M = 8, share of M = 1 |
+  |---|---|---|---|---|---|---|
+  | `gemv_gdn_out_proj` | 71.8 → 70.5 | 68.7 → 71.3 | 74.0 → 73.8 | 74.3 → 74.1 | 101.3 → 76.8 | 211, 89% |
+  | `gemv_qsa_o_proj` | 71.7 → 70.7 | 68.4 → 71.5 | 74.0 → 73.8 | 74.2 → 74.2 | 104.5 → 76.6 | 212, 89% |
+  | `gemv_gdn_in_proj` | 176.7 → 175.9 | 168.0 → 166.6 | 176.3 → 175.9 | 171.5 → 168.5 | 227.5 → 188.4 | 231, 89% |
+  | `gemv_qsa_in_proj` | 148.8 → 148.4 | 142.6 → 142.3 | 149.7 → 147.9 | 145.3 → 142.8 | 176.9 → 149.1 | 247, 98% |
+  | MoE gate/up and down, recorded routes | 222.8 → 218.6 | 291.1 → 282.5 | 373.9 → 360.1 | 424.2 → 396.0 | 739.8 → 708.8 | 214 (no M = 1 row) |
+
+  - **Two kernels are slower alone at M = 3**, `gdn_out_proj` and `qsa_o_proj`, by 2.1 to 3.5 µs in all seven pairs. The shape stays because
+    the pass is faster with it: chained, main's `gdn_out_proj` put back costs 9.6 ± 0.7 µs a layer (next item). `qsa_o_proj` is the
+    same kernel at the same shape, but attention is not in that chain, so its gain in a pass is an inference. Over all 11 pairs three more are slower:
+    `moe_router` at M = 2 (+0.4 µs in 10, but no change in the chain, 0.6 ± 1.1 µs a layer saved), and `gemv_shared_down` at M = 2 (+0.7 in 11)
+    and `gemv_shared_gate_up` at M = 4 (+0.3 in 10), which the fused MoE layer does not launch.
+  - **Three pairs are not enough.** `gemv_qsa_in_proj` read 2.0 and 3.8 µs slower at M = 2 and 4 in the first three, and 0.2 and 1.7 faster in the eight
+    after. At M = 5 `qsa_o_proj` read 12.7 and 7.5 µs slower in two of the first three pairs, and tied in the seven
+    after. Main's kernels show the same slow state (87.8 against 74 µs once).
+- **The same kernels chained as a pass overlaps them** (48 layers in one captured graph, attention left out, 40 paired repeats a width, spark-5,
+  2026-12-29; measured: probes:SHA-1432-verify-width/results/spark-5-2026-12-29/steps/):
+
+  | M | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+  |---|---|---|---|---|---|---|---|
+  | main, ms | 31.20 | 36.62 | 41.94 | 48.53 | 54.11 | 60.86 | 65.92 |
+  | change, ms | 29.54 | 33.59 | 37.92 | 42.47 | 46.01 | 51.00 | 54.01 |
+  | saved, paired mean, ms | 1.62 | 3.08 | 4.04 | 6.01 | 8.11 | 9.96 | 11.96 |
+
+  At M = 5 the recurrence saves 2.87 ms of the 6.01, `gdn_out_proj` 1.06, gate/up 0.83, `gdn_in_proj` 0.39, down 0.28, the up mixer 0.13
+  and the router 0.10. No kernel slows the pass beyond 1.4 standard errors at any width. Main's one-token recurrence copies no state here, so the engine's
+  extra copy of a state per layer is not counted.
+- **Judge a shape in the chain, not alone** (measured, the two items above and probes:SHA-884-pass-pairs). A block of 64 output rows won alone at
+  M = 2 to 8 on a prototype, yet slowed the chained pass at M = 2, so M = 2 keeps 8 rows.
 - **The width MoE layer against an f64 reference** (added in review): every row of every routing, the new
   `identical` routing included, sits within 3.7e-3 at widths 2–8 (tolerance 1/64).
 
@@ -473,7 +515,9 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   built. Falsifying test: a plan with `u_max = 53` timed against the U_max = 80 grid at M = 8 on the same routes.
 - **Stage activations in shared memory or read them from L2? Answered (D4, 2026-12-22, four runs to 2026-12-24):**
   an MXFP8 variant reads x through L1/L2 where staging fits fewer than 3 CTAs per SM; BF16 keeps whole staging. See
-  "Measured on the merged tree" above. Still open: K-chunked staging at K = 2,560, M = 7–8 (SHA-1317).
+  "Measured on the merged tree" above. K-chunked staging at K = 2,560 and M = 8 (SHA-1317) no longer leads once the sums run in f32: without
+  its convolution `gdn_in_proj` takes 177.7 µs with x staged whole, 181.8 read directly and 181.5 in tiles of 1,024, each ± about 3
+  (measured: probes:SHA-1432-verify-width/results/spark-5-2026-12-29/steps/proj-m8.txt).
 - **Does a verify step cost close to its byte floor?** Its floor at U = 33 is about 39.6 ms at 262.6 GB/s against
   27.9 ms for a plain step (unverified arithmetic). Answered only once the variants exist; measure the M = 5 step in a
   node-level trace and rank by overlap windows as at M = 1.
@@ -510,6 +554,14 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   5.96 ms (8.1%), the rest of the drafts and the catch-up 4.06 ms (5.5%), `state_select` 1.02 ms (1.4%). Against the
   model above: a draft costs about 5.1 ms (16.28 + 4.06 over 4; modelled 4.9), the per-row rest about 1.2 ms a row
   (modelled 2.0), and the in-graph width-5 verify about 46 ms with `lm_head_m5` (modelled 48.76 as an isolated sum).
+
+  **The same round with SHA-1432's kernels (2026-12-30).** Two traces a side on one prompt, 64 greedy steps, `main` `dcf30e1` against `9e443b9`,
+  same output ids (measured: probes:runs/2026-12-30-SHA-1432-round-before-1, -before-2, -after-1 and -after-2, table in
+  probes:SHA-1432-verify-width/results/round-table-2026-12-30.md; `cpu_shared: yes` from nsys itself, so planning only). The median pass
+  went from 50.0 to 45.9 ms and the round from 73.2 to 68.7 ms. In mean exclusive ms a round: MoE gate/up 13.90 to 12.95, MoE down 6.75 to 6.11,
+  `gdn_in_proj` 7.69 to 7.21, `gdn_out_proj` 3.04 to 2.67, `hc_up` 3.17 to 2.92, `qsa_o_proj` 1.02 to 0.85, the router 1.43 to 1.27. The
+  one-token `gdn_recurrence`, unchanged and still launched five times a layer, went from 4.22 to 3.70: exclusive time gives an overlap to the
+  kernel that started first, so part of a neighbour's saving shows up there (inference).
   AL(4) on our drafts is 3.00, within 1% of vLLM's 3.03 (sampler.md). The draft `lm_head` is the largest single cut
   (SHA-781); the model's k = 2 question stays open until widths 3 and 4 are traced in the graph.
 

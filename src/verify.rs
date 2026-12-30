@@ -24,6 +24,7 @@ use crate::reference::Rng;
 
 pub mod drafter;
 mod gdn_prefill;
+pub mod gdn_widths;
 mod hc_prefill;
 mod input_prefill;
 mod moe_layer_prefill;
@@ -187,6 +188,17 @@ fn time_us_from(s: &Arc<CudaStream>, first: u32, iters: u32, mut f: impl FnMut(u
 /// rotation would leave the next replay's first copies in L2 from the one before.
 fn pdl_iters(copies: usize) -> u32 {
     (30usize.max(copies).div_ceil(copies.max(1)) * copies.max(1)) as u32
+}
+
+/// `copies` copies of `w` in one buffer, for a row whose time depends on its values: zero router
+/// weights tie every score, which leaves the top-k far more candidates than real scores do.
+fn copies_of(s: &Arc<CudaStream>, w: &[u16], copies: usize) -> Result<CudaSlice<u16>> {
+    let one = s.memcpy_stod(w)?;
+    let mut big = s.alloc_zeros::<u16>(copies * w.len())?;
+    for c in 0..copies {
+        s.memcpy_dtod(&one, &mut big.slice_mut(c * w.len()..(c + 1) * w.len()))?;
+    }
+    Ok(big)
 }
 
 /// The launches of one [`time_us_pdl`] graph, issued in order on its capture stream.
@@ -1454,51 +1466,16 @@ impl Ctx<'_> {
             let e = max_err(&to_f32(&s.memcpy_dtov(&y)?), &want.y);
             yerr = if e.is_nan() || yerr.is_nan() { f64::NAN } else { yerr.max(e) };
         }
-        // Single steps from crafted states, each against the reference (every key head gets the same
-        // q and k; every row of every value head the same state):
-        // - "2^126 state": h = 2^126, q = k = 1, v = b = z = 0, A_log = dt_bias = 0, a = 64. exp(g) =
-        //   e^-64; the undecayed h k (about 2^129.5) is past FP32, e h k (about 1.5e11) is not.
-        // - "cancellation": h[0] = 2^24, h[4] = 2^-4, q[0] = q[4] = k[0] = 2^10, b = 64 (beta = 1), a =
-        //   -64 (exp(g) = 1). h' keeps h[4] while d k cancels h[0], so o = h'[4] q[4]; summing (e h) q
-        //   first loses h[4] q[4] next to h[0] q[0]. (k = 2^10 makes the L2 eps negligible in f64.)
-        // - "2^80 state": h[0] = 2^80, q[0] = 1, k = v = a = z = A_log = dt_bias = 0. o is about 5e22,
-        //   whose square is past FP32; y is about 1/2.
-        // - "2^64 q": h[0] = 1, q[0] = 2^64, k = v = a = 0. q q = 2^128 is past FP32, so an unscaled
-        //   norm zeroes q and the output; y is about 1/2.
-        // - "2^64 k": h[0] = 1, q[0] = 1, k[0] = 2^64, v = 1, b = 64 (beta = 1), a = 0 (exp(g) = 1/2).
-        //   The update takes h[0] from 1/2 to 1; an unscaled norm zeroes k and leaves it at 1/2.
-        // - "huge gate": h[0] = 1, q[0] = 1, A_log = 128, a = -128 (dt_bias = 0). exp(A_log) is past
-        //   FP32 and softplus(a) underflows; the product of the two is inf x 0 = NaN, while the true
-        //   g = -e^128 e^-128 = -1 (to 1e-56).
-        // - "huge gate input": h[0] = 1, q[0] = 1, a = dt_bias = 2^127, A_log = -89. a + dt_bias = 2^128
-        //   is past FP32; u = -89 + 128 ln 2 = -0.28, so exp(g) = 0.469, not the 0 an infinite x gives.
-        // - "cancelled gate": h[0] = 1, q[0] = 1, a = -2^100, dt_bias = -1, A_log = 2^100. The FP32 sum
-        //   a + dt_bias is -2^100, which A_log cancels to u = 0 (exp(g) = 0.368); with the -1 kept,
-        //   u = -1 and exp(g) = 0.692.
-        // - "-inf gate input": h[0] = 1, q[0] = k[0] = 1, a = -inf: softplus = 0, so exp(g) = 1 (no
-        //   decay, as in the fork) while the delta update still runs: beta = 1/2 and v = 0 take h[0] to
-        //   1 - k.k / 2, about 0.5000005. A two-sum without the infinity guard gives NaN.
-        let (dk, vh) = (sh.key_head_dim, sh.value_heads);
-        let bf = crate::hc::f2bf;
-        struct Edge<'a> { state: &'a dyn Fn(usize) -> f32, q: &'a [(usize, f64)], k: &'a [(usize, f64)], v: f64, a: f64, b: f64, a_log: f64, dt: f64 }
-        let base = Edge { state: &|_| 0.0, q: &[], k: &[], v: 0.0, a: 0.0, b: 0.0, a_log: 0.0, dt: 0.0 };
-        // (output error, state drift, source slot untouched, second-slot elements left unwritten): into
+        // Single steps from the crafted states (`gdn::crafted`), each against the reference:
+        // (output error, state drift, source slot untouched, second-slot elements left unwritten), into
         // a second slot that starts as the sentinel, then in place; y starts as BF16 NaN each time.
-        let edge = |c: Edge| -> Result<(f64, f64, bool, usize)> {
-            let mut x = vec![0u16; stride];
-            for kh in 0..sh.key_heads {
-                c.q.iter().for_each(|&(j, v)| x[kh * dk + j] = bf(v));
-                c.k.iter().for_each(|&(j, v)| x[sh.qk() + kh * dk + j] = bf(v));
-            }
-            x[2 * sh.qk()..2 * sh.qk() + vd].fill(bf(c.v));
-            x[sh.qkv() + vd..sh.qkv() + vd + vh].fill(bf(c.a));
-            x[sh.qkv() + vd + vh..sh.qkv() + vd + 2 * vh].fill(bf(c.b));
-            let pz = crate::gdn::Params { a_log: vec![bf(c.a_log); vh], dt_bias: vec![bf(c.dt); vh], norm: vec![bf(1.0); sh.value_head_dim] };
-            let h0: Vec<f32> = (0..sl).map(|i| (c.state)(i % dk)).collect();
+        let edge = |c: &crate::gdn::Crafted| -> Result<(f64, f64, bool, usize)> {
+            let (mut x, pz, h0) = (c.input.clone(), &c.params, &c.state);
+            x.resize(stride, 0);
             let mut hr: Vec<f64> = h0.iter().map(|&v| v as f64).collect();
-            let want = crate::gdn::step(&sh, &pz, &mut hr, &x[..rows], eps)?;
+            let want = crate::gdn::step(&sh, pz, &mut hr, &x[..rows], eps)?;
             let (dx, dal0, ddt0, dnw1) = (s.memcpy_stod(&x)?, s.memcpy_stod(&pz.a_log)?, s.memcpy_stod(&pz.dt_bias)?, s.memcpy_stod(&pz.norm)?);
-            let (st, st2) = (s.memcpy_stod(&h0)?, s.memcpy_stod(&sentinel(sl))?);
+            let (st, st2) = (s.memcpy_stod(h0)?, s.memcpy_stod(&sentinel(sl))?);
             let (p, p2) = (st.device_ptr(&s).0, st2.device_ptr(&s).0);
             let (mut yerr, mut drift, mut stale) = (0f64, 0f64, 0usize);
             for dst in [p2, p] {
@@ -1512,27 +1489,14 @@ impl Ctx<'_> {
                 drift = if d.is_nan() || drift.is_nan() { f64::NAN } else { drift.max(d) };
                 if dst == p2 {
                     stale = unwritten(&h);
-                    if !crate::gdn::same_bits(&s.memcpy_dtov(&st)?, &h0) {
+                    if !crate::gdn::same_bits(&s.memcpy_dtov(&st)?, h0) {
                         return Ok((yerr, drift, false, stale));
                     }
                 }
             }
             Ok((yerr, drift, true, stale))
         };
-        let ones: Vec<(usize, f64)> = (0..dk).map(|j| (j, 1.0)).collect();
-        let h1 = |j: usize| if j == 0 { 1f32 } else { 0.0 };
-        let edges = [
-            ("2^126 state", edge(Edge { state: &|_| 2f32.powi(126), q: &ones, k: &ones, a: 64.0, ..base })?),
-            ("cancellation", edge(Edge { state: &|j| match j { 0 => 2f32.powi(24), 4 => 2f32.powi(-4), _ => 0.0 }, q: &[(0, 1024.0), (4, 1024.0)],
-                k: &[(0, 1024.0)], a: -64.0, b: 64.0, ..base })?),
-            ("2^80 state", edge(Edge { state: &|j| if j == 0 { 2f32.powi(80) } else { 0.0 }, q: &[(0, 1.0)], ..base })?),
-            ("2^64 q", edge(Edge { state: &h1, q: &[(0, 2f64.powi(64))], ..base })?),
-            ("2^64 k", edge(Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 2f64.powi(64))], v: 1.0, b: 64.0, ..base })?),
-            ("huge gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -128.0, a_log: 128.0, ..base })?),
-            ("huge gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: 2f64.powi(127), dt: 2f64.powi(127), a_log: -89.0, ..base })?),
-            ("cancelled gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -(2f64.powi(100)), dt: -1.0, a_log: 2f64.powi(100), ..base })?),
-            ("-inf gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 1.0)], a: f64::NEG_INFINITY, a_log: 128.0, ..base })?),
-        ];
+        let edges = crate::gdn::crafted(&sh).iter().map(|c| Ok((c.name, edge(c)?))).collect::<Result<Vec<_>>>()?;
         let untouched = slot_ok && edges.iter().all(|(_, (_, _, ok, _))| *ok);
         stale += edges.iter().map(|(_, (_, _, _, n))| n).sum::<usize>();
         let outputs: Vec<f64> = std::iter::once(yerr).chain(edges.iter().map(|(_, (e, _, _, _))| *e)).collect();
@@ -2801,7 +2765,7 @@ impl Ctx<'_> {
     /// the reference ranking of the logits the GPU computed, and the weights must match the
     /// reference softmax of those logits; a second launch must agree (the last CTA resets the
     /// counter). The other normalization (renormalized or not) is compiled in a second engine and
-    /// checked the same way. With `--bench`, microseconds with the weights rotated out of L2.
+    /// checked the same way. With `--bench`, microseconds with copies of the checked weights rotated out of L2.
     fn moe_router(&mut self) -> Result<()> {
         use crate::moe;
         let Some(r) = self.p.moe_router.clone() else { return Ok(()) };
@@ -2869,7 +2833,7 @@ impl Ctx<'_> {
         let us = if self.o.bench {
             let bytes = e * h * 2;
             let copies = crate::mx8::bench_copies(bytes, self.p.target.l2_bytes as usize);
-            let big = s.alloc_zeros::<u16>(copies * e * h)?;
+            let big = copies_of(&s, &w, copies)?;
             let dx = s.memcpy_stod(&x)?;
             let mut logits = s.alloc_zeros::<f32>(e)?;
             let mut counter = s.alloc_zeros::<u32>(1)?;
@@ -2986,7 +2950,7 @@ impl Ctx<'_> {
             let bytes = e * h * 2;
             let us = if self.o.bench {
                 let copies = crate::mx8::bench_copies(bytes, self.p.target.l2_bytes as usize);
-                let big = s.alloc_zeros::<u16>(copies * e * h)?;
+                let big = copies_of(&s, &w, copies)?;
                 let dx = s.memcpy_stod(&x)?;
                 let mut logits = s.alloc_zeros::<f32>(m * e)?;
                 let mut counter = s.alloc_zeros::<u32>(1)?;
@@ -4986,7 +4950,7 @@ impl Ctx<'_> {
                 let planned = wp.bf12.then(|| crate::plan::ctas_per_sm(threads, crate::plan::bf12_width_regs(wp.rows_per_warp, wp.rows), wp.smem_bytes, &crate::target::GB10));
                 let occupancy = crate::estimate::width_occupancy(f.num_regs()?, f.occupancy_max_active_blocks_per_multiprocessor(threads, k.dyn_smem as usize, None)?, planned);
                 let mut case = format!("M {m}, N {n} K {kk}, rpw {} ({occupancy}){}, ", wp.rows_per_warp,
-                    if wp.staging == crate::plan::Staging::Direct { ", x through L1/L2" } else { "" });
+                    if wp.staging.is_whole() { String::new() } else { format!(", {}", wp.staging.label()) });
                 case += &match (distinct.is_empty(), equal.is_empty()) {
                     (true, true) if conv.is_some() => "every row's output and conv state have the bits of M = 1 launches chained through the conv state (distinct rows and all rows equal)".to_string(),
                     (true, true) => "every row has the M = 1 bits (distinct rows and all rows equal)".to_string(),
@@ -5517,6 +5481,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.router_widths().context("MoE router width variants")?;
     c.moe_mixed_widths().context("F9 MoE width variants")?;
     c.gdn_recurrence().context("gdn recurrence")?;
+    c.gdn_widths().context("gdn recurrence width variants")?;
     c.qsa_indexer().context("qsa indexer")?;
     c.qsa_attention().context("qsa sparse attention")?;
     c.qsa_draft_selection().context("MTP draft selection reuse")?;
@@ -5541,6 +5506,15 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     // A check whose kernel lookup fails returns without a row, so a generated kernel that is not
     // loaded, or whose check no longer runs, fails here instead of dropping out of the table.
     Ok(rows.finish(g, |name| e.func(name).is_some()))
+}
+
+/// The width F9 layer's rows alone, for a test that checks a model of another shape.
+pub fn moe_width_rows(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
+    let rows = crate::estimate::Rows::default();
+    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: &rows, ev: None };
+    c.moe_mixed_widths()?;
+    drop(c);
+    Ok(rows.take())
 }
 
 /// One `verify-weights` result row.
