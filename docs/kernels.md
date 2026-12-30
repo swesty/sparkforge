@@ -35,8 +35,8 @@ otherwise, and "run-to-run variation" is about 2%.
 |---|---|---|---|---|
 | BF16 GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`) | 65.6–75.1 TFLOP/s at M = 2048 | cuBLAS 81.3–100.8 | PR #27 (SHA-751) | SHA-830: any K % 8 == 0 |
 | `attn_prefill` (FlashAttention-2 style) | 68.4–68.9 TFLOP/s at 2,048 tokens, 79.6–80.3 at 8,192 | a 192 × 64 tile reaches 85.3 at 8,192 | PR #28 (SHA-828) | none open |
-| Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 16.55 ms a layer for 16,384 tokens (`gate_up` 135 TFLOP/s, 27% of peak; `down` 66, 13%), from 17.18 in the same session | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759, SHA-1323 (two blocks per SM), SHA-1455 (`down` keeps its activations) | the gap to the floor, 3.6× here (every layer takes 16.2–17.3 ms at 16K): `gate_up`'s loads (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
-| MoE layer at prefill (router GEMM, top-k, device route table, MXFP8 shared expert, grouped routed experts), Flash Next | 945 ms per 16K prefill over 48 layers' real routes: routed 806, shared 84, router and top-k 51, route table 5 (SHA-1455, median of 3; its base read 972 in the same session, routed 831) | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323, SHA-1455; shared expert SHA-1349, folded into three kernels in SHA-1429 | the 16K prompt timed again; the routed experts, 85% of the layer (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
+| Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 16.81 ms a layer for 16,384 tokens (`gate_up` 133 TFLOP/s, 27% of peak; `down` 66, 13%), from 17.46 in the same session | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759, SHA-1323 (two blocks per SM), SHA-1455 (`down` keeps its activations) | the gap to the floor, 3.7× here (every layer takes 16.8–17.8 ms at 16K): `gate_up`'s loads (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
+| MoE layer at prefill (router GEMM, top-k, device route table, MXFP8 shared expert, grouped routed experts), Flash Next | 970 ms per 16K prefill over 48 layers' real routes: routed 833, shared 84, router and top-k 48, route table 5 (SHA-1455, median of 3; its base read 1,000 in the same session, routed 863) | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323, SHA-1455; shared expert SHA-1349, folded into three kernels in SHA-1429 | the 16K prompt timed again; the routed experts, 86% of the layer (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
 | MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | `generate` on the chunk runner (SHA-1361), which calls it for GDN, QSA and the shared expert; cuDNN is 4–13% faster on three shapes at 4,096 |
 | HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 7.0–7.3 ms a mixer, 0.67–0.70 s over 96 | memory floor 4.52 ms a mixer, 0.43 s; vLLM 0.73–1.0 s | SHA-1360, SHA-1380, SHA-1430 | One pass over the streams, the default since it passed a full accuracy benchmark (SHA-1430). The exact kernels (`--hc-exact`) take 8.4–8.9 ms |
 | QSA at prefill (K/V and index prep, top-512 selection, gated attention), Flash Next | 16,384 tokens: 15.6 ms a layer, 0.187 s over 12 (prep 0.496, selection 2.15, attention 13.1) | attention's matrix work 5.5 ms a layer; vLLM's attention alone about 62 ms, 29.4 with the lab's fixes | SHA-757 | dependent instructions in the attention (`knowledge/playbooks/qsa-attention.md`, "Open questions") |
@@ -162,8 +162,8 @@ Grouped NVFP4 routed experts (SHA-759, layer 47's replayed routes, 16,384 tokens
 order 34.06; in N-group order 24.36; the same with one `float2` atomic per column pair 23.07; BF16 `bf16x2` atomics in
 N-group order with twice the columns a group 21.08 (chosen). BM = 128 against 64 at 16K: 24.42 against 25.63.
 SHA-1323, in one session: 21.29 before; `down` reading its token indices once and adding with `red` 18.50; and two
-blocks per SM 17.29 (chosen, BM = 128), or 17.67 at BM = 64. SHA-1455, in one session: 17.18 before; `down` keeping 64 rows'
-activations in shared memory over its N group 16.55 (chosen). Part 4 has the per-kernel rows.
+blocks per SM 17.29 (chosen, BM = 128), or 17.67 at BM = 64. SHA-1455, in one session: 17.46 before; `down` keeping 64 rows'
+activations in shared memory over its N group 16.81 (chosen). Part 4 has the per-kernel rows.
 
 ### Decode step, whole model
 
@@ -385,11 +385,14 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   logits, or those after 7 more tokens (decoded with rounded inputs, and as decode runs), are farther from the rounded reference than about twice what was measured at the prompts'
   ends, or if the reference finds the chunk's token much less likely than its own. On the checkpoint, prompts of 1 and 100 tokens
   pass it (`prompts-main.log`): with the experts on, the logits are 0.030 and 0.195 of their rms from the W4A4 reference, and at most 0.283 after
-  up to 7 more tokens. The 7 more tokens after a longer prompt have only run on the small random model.
+  up to 7 more tokens. With the one-pass mixer as the default (`777fcc3`, SHA-1430) both checkpoint tests pass again: the same prompts are 0.026
+  and 0.249 away, and at most 0.314 after up to 7 more tokens, where one of 28 steps picks another token, 1.25 less likely in log probability (limit
+  2.0); each MoE layer is at least 2.42 times closer to the W4A4 reference than W4A16 is
+  (sparkforge-probes `SHA-1430-one-pass-accuracy/checkpoint-prompts.log`, `checkpoint-layers.log`). The 7 more tokens after a longer prompt have only run on the small random model.
 
   **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
   the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The likely cause is `gemm_moe_down_fp4`,
-  which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`; not confirmed with `Combine::Ordered`).
+  which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`; not confirmed with `Combine::Ordered`; SHA-1477).
 
 - `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
   (SHA-757), between the MXFP8 GEMMs of its projections. `prep` appends K and V in FP8 and writes the index queries and the
@@ -522,8 +525,8 @@ kernel times without launch gaps) to 40.64 ms (24.6 tok/s, the measured layer); 
 
 **Grouped NVFP4 prefill, Flash Next routed experts** (`verify --bench --moe-routes`, spark-5, GB10, driver 580.178.04,
 CUDA 13.0.88, 2026-12-29, with a vLLM engine resident and serving nothing; medians of 3 runs of SHA-1455's kernels,
-probes:runs/2026-12-*-SHA-1455-pair*-change; the 2,048-token row is the median of 2 runs of its prototype at the same shape,
-probes:runs/2026-12-29-SHA-1455-r6-zs5 and -r7-zs5). Layer 47's routes replayed from a real 14,568-token prompt (the
+probes:runs/2026-12-30-SHA-1455-tail-pair*-change; the 2,048-token row is the median of 2 runs of its prototype at the same shape,
+in an earlier session that read 2–4% faster, probes:runs/2026-12-29-SHA-1455-r6-zs5 and -r7-zs5). Layer 47's routes replayed from a real 14,568-token prompt (the
 16K chunk repeats its first 1,816 tokens), random experts with the checkpoint's scale spread, launches rotated over
 copies of the touched experts so the weights come from DRAM. The floor is the touched experts' bytes at the measured
 262.6 GB/s; TFLOP/s counts routed rows only, against the measured 498 peak.
@@ -531,11 +534,11 @@ copies of the touched experts so the weights come from DRAM. The floor is the to
 | tokens | BM | `quant_fp4_rows` µs | `gate_up` µs (TFLOP/s) | `down` µs (TFLOP/s) | layer ms | floor ms (experts) | worst error |
 |---|---|---|---|---|---|---|---|
 | 2,048 | 64 | 163 | 3,725 (36) | 2,038 (33) | 5.83 | 3.99 (379) | 4.46e-3 |
-| 4,096 | 64 | 127 | 4,439 (60) | 2,665 (50) | 7.21 | 4.29 (407) | 2.83e-3 |
-| 16,384 | 128 | 483 | 7,942 (135) | 8,178 (66) | 16.55 | 4.59 (436) | 5.19e-3 |
+| 4,096 | 64 | 123 | 4,585 (59) | 2,750 (49) | 7.41 | 4.29 (407) | 2.83e-3 |
+| 16,384 | 128 | 494 | 8,051 (133) | 8,177 (66) | 16.81 | 4.59 (436) | 5.19e-3 |
 
 vLLM's b12x kernel takes 36.8 ms a layer for the 14,568 tokens on this GB10 (lab REPORT §13.11); at 16,384 tokens the
-grouped kernels take 16.55 ms. Before SHA-1455 they took 7.77 ms at 4,096 tokens and 17.18 at 16,384 in the same session (`main` at `353645b`). The worst error is the BF16 accumulator's: `verify` holds the atomic
+grouped kernels take 16.81 ms. Before SHA-1455 they took 8.05 ms at 4,096 tokens and 17.46 at 16,384 in the same session (`main` at `777fcc3`). The worst error is the BF16 accumulator's: `verify` holds the atomic
 `down` to its own adds' rounding bound around the ordered output, and the ordered output to 1/64 of the f64 reference. The quantizer is bitwise
 equal to the host's, `gate_up`'s intermediate is exact up to its half code step, and the ordered combine repeats
 bitwise. Every kernel has 0 bytes of spill and local memory at BM 64 and 128.

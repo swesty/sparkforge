@@ -106,8 +106,9 @@ The quantizer is not in the GEMM's time, as it is not in FlashInfer's below.
 ### sparkforge grouped NVFP4 W4A4 routed experts (SHA-759, SHA-1323, SHA-1455)
 
 Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-29, vLLM lane
-resident and serving nothing), medians of 3 runs, probes:runs/2026-12-*-SHA-1455-pair*-change (2K: 2 runs of the
-prototype at the same shape, probes:runs/2026-12-29-SHA-1455-r6-zs5 and -r7-zs5). Layer 47's routes
+resident and serving nothing), medians of 3 runs, probes:runs/2026-12-30-SHA-1455-tail-pair*-change (2K: 2 runs of
+the prototype at the same shape, in an earlier session that read 2–4% faster, probes:runs/2026-12-29-SHA-1455-r6-zs5 and
+-r7-zs5). Layer 47's routes
 replayed from the 14,568-token prompt (16K repeats its first 1,816 tokens), random experts with the checkpoint's scale
 spread, launches rotated over expert-table copies so the weights come from DRAM. Floor: the touched experts' bytes at
 262.6 GB/s. TFLOPS counts routed rows only.
@@ -115,16 +116,19 @@ spread, launches rotated over expert-table copies so the weights come from DRAM.
 | tokens | BM | `quant_fp4_rows` | `gate_up` | `down` (BF16 atomics) | layer | floor (experts) |
 |---|---|---|---|---|---|---|
 | 2,048 | 64 | 163 µs | 3.72 ms, 36 TFLOPS (7%) | 2.04 ms, 33 TFLOPS (7%) | 5.83 ms | 3.99 ms (379) |
-| 4,096 | 64 | 127 µs | 4.44 ms, 60 TFLOPS (12%) | 2.67 ms, 50 TFLOPS (10%) | 7.21 ms | 4.29 ms (407) |
-| 16,384 | 128 | 483 µs | 7.94 ms, 135 TFLOPS (27%) | 8.18 ms, 66 TFLOPS (13%) | 16.55 ms | 4.59 ms (436) |
+| 4,096 | 64 | 123 µs | 4.59 ms, 59 TFLOPS (12%) | 2.75 ms, 49 TFLOPS (10%) | 7.41 ms | 4.29 ms (407) |
+| 16,384 | 128 | 494 µs | 8.05 ms, 133 TFLOPS (27%) | 8.18 ms, 66 TFLOPS (13%) | 16.81 ms | 4.59 ms (436) |
 
 - **Against vLLM:** b12x takes 36.8 ms a layer for the 14,568 tokens (4 chunks of 4,096); the grouped kernels take
-  16.55 ms for 16,384 in one chunk, 2.50× less per token.
-- **Over the 48 layers at 16K:** 806.4 ms [804.6–806.5], from 830.6 [829.8–834.9] on `main` (`353645b`) in the same
-  session, three alternating pairs. One layer went from 17.18 ms [17.14–17.26] to 16.55 [16.52–16.86], and at 4K from
-  7.77 [7.72–7.85] to 7.21 [7.14–7.24]. Older sessions read `main`'s kernels up to 4% slower (861.3 on 2026-12-26), so
-  compare within a session.
-- **Against the floor:** 3.6× at 16K, 1.7× at 4K. Neither GEMM is near its compute or DRAM limit: `gate_up` at 27% of
+  16.81 ms for 16,384 in one chunk, 2.46× less per token.
+- **Over the 48 layers at 16K:** 833.4 ms [829.1–833.8], from 863.3 [858.7–864.2] on `main` (`777fcc3`) in the same
+  session, three alternating pairs. One layer went from 17.46 ms [17.42–17.52] to 16.81 [16.78–16.85], and at 4K from
+  8.05 [7.98–8.19] to 7.41 [7.34–7.46]. A session a few hours earlier read both sides 3–4% faster over the 48 layers (830.6 to 806.4,
+  probes:runs/2026-12-*-SHA-1455-pair*), so compare within a session.
+- **A short block copies only the rows it has.** In that earlier session it copied its last row into every unused slot: 42%
+  more row copies at 4K and 11% at 16K on layer 47's routes. Leaving them out gained nothing measurable: `down` was 0.66 ms
+  under its own session's `main` at 4K before, and 0.64 after. That L2 already held the repeated row is an inference.
+- **Against the floor:** 3.7× at 16K, 1.7× at 4K. Neither GEMM is near its compute or DRAM limit: `gate_up` at 27% of
   peak and `down` at 13%. `down` (K = 640, ten 64-wide K steps a tile) takes longer than `gate_up` with half the FLOPs.
 - **`down`'s error is its BF16 adds' rounding.** At `a1235d4`, `--seed 6` read 1.5748e-2 at 4,096 tokens, over
   `verify`'s 1/64 = 1.5625e-2. That value is one of the nine the token's ten adds can leave, depending on their order, and
@@ -136,7 +140,7 @@ spread, launches rotated over expert-table copies so the weights come from DRAM.
   its N group, at most 5 tiles. At most 128 registers a thread. cp.async, the decode GEMV's packed experts read directly, each token
   quantized once per layer. In `gate_up`'s epilogue the gate warps write their values to shared memory and the up warps
   replace them with SiLU(gate) × up (BM × 68 f32). `down` reads its rows' token indices once and adds with `red`. Every
-  kernel has 0 bytes of spill at BM 64 and 128 (the driver's compile: 128 registers for `gate_up` and 112 for `down` at
+  kernel has 0 bytes of spill at BM 64 and 128 (the driver's compile: 128 registers for `gate_up` and 108 for `down` at
   BM = 128, 111 and 108 at BM = 64).
 
 ### External bars: FlashInfer 0.7.7 on this GB10
