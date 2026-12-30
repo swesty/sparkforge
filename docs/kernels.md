@@ -24,10 +24,10 @@ otherwise, and "run-to-run variation" is about 2%.
 | Gated DeltaNet recurrence (+ conv1d epilogue) | 30.6–31.0 µs, 204 GB/s (27.6–28.4 before SHA-1341's bench change) | 35 µs | PR #38, #43, #49, #55 (SHA-770) | none: its 303 GB/s in the trace is L2-resident state |
 | QSA indexer (`qsa_index_prep`, `qsa_index_select`) | select 152 µs at 262K context (keys from DRAM); 12.7 µs at 2,051 | – | PR #32 and follow-ups (SHA-771) | none open |
 | QSA sparse attention | 32.8 µs per launch (verify); 42 µs in the graph, 0.50 ms per step | at most 1 ms per step | PR #82 (SHA-915) | no ticket: splitting positions across CTAs and sharing K/V across query heads are untried (`knowledge/playbooks/qsa-attention.md`) |
+| DFlash2 drafter (`dflash_*`, not yet called by the engine) | with the 4-bit draft head, whole pass 5.94 ms at 5 block rows (236 GB/s), 5.83 at 2 and 6.34 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | the engine side of SHA-884: taps, `generate --drafter`, draft count (`knowledge/playbooks/dflash2-drafter.md`) |
 | MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
-| DFlash2 drafter (`dflash_*`, not yet called by the engine) | with the 4-bit draft head, whole pass 5.94 ms at 5 block rows (236 GB/s), 5.83 at 2 and 6.34 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | the engine side of SHA-884: taps, `generate --drafter`, draft count (`knowledge/playbooks/dflash2-drafter.md`) |
 | PDL on the decode graph | −0.56 ms per token at 4K | est. 0.24–0.76 ms | branch for SHA-948, not merged | two follow-up tests in the SHA-948 comment |
 
 ### Prefill kernels
