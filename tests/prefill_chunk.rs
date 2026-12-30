@@ -1483,6 +1483,30 @@ mod device {
         });
     }
 
+    /// A step engine made from a graph that has already run starts a sequence of its own, and a token past the
+    /// vocabulary is refused before it takes a position.
+    #[test]
+    fn a_step_engine_starts_clean_and_refuses_a_token_past_the_vocabulary() {
+        use sparkforge::{engine::steps::FlashNextSteps, load_plan::PleReader, serve::StepEngine};
+        with_setup("serve_steps_clean", Bf16Storage::Auto, &[0, 1, 2, 3], |setup, prompt| {
+            let stream = setup.engine.stream().clone();
+            let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            // SAFETY: the engine compiled this program, whose memory `device` is.
+            let mut graph = unsafe { DecodeGraph::capture(setup.engine, stream, setup.bound, setup.memory, device, true) }.unwrap();
+            for _ in 0..3 {
+                graph.write_header("token", &prompt[1].to_le_bytes()).unwrap();
+                // SAFETY: three positions of the memory's capacity.
+                unsafe { graph.replay() }.unwrap();
+            }
+            let mut steps = FlashNextSteps::new(graph, setup.bound, setup.spec, setup.ck, PleReader::with_threads(PleReader::MAX_DEPTH, 1).unwrap()).unwrap();
+            let past = steps.vocab() as u32;
+            assert!(steps.decode(0, past, false).unwrap_err().to_string().contains("past the vocabulary"));
+            let got = (steps.decode(0, prompt[0], false).unwrap().0, steps.logits().unwrap());
+            assert!(steps.prefill(&[prompt[0], past]).unwrap_err().to_string().contains("past the vocabulary"));
+            assert!(got == (steps.prefill(&prompt[..1]).unwrap(), steps.logits().unwrap()), "the used graph's sequence leaked into the engine's");
+        });
+    }
+
     /// A table read that fails before the step runs leaves the sequence where it was: the same position is
     /// still the next one. (The checkpoint refuses a file that changed, so this read can't succeed again.)
     /// The engine's capacity is its memory's.
