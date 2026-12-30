@@ -146,7 +146,8 @@ mod device {
                 add: kernel("mtp_input_add")?,
                 fc: Gemm::new(plan, generated, engine, "mtp_fc")?,
                 qsa_in_proj: Gemm::find(plan, generated, engine, "mtp_qsa_in_proj")?,
-                mixers: HcPrefill::new(plan, generated, engine)?,
+                // Not the target's one pass: the caches are held to one position at a time's.
+                mixers: HcPrefill::exact(plan, generated, engine)?,
                 qsa: QsaPrefill::new(plan, generated, engine)?,
                 table: weight(Buffer::ModelWeight("embed_tokens.weight"))?,
                 embedding_norm: of(Input, "pre_fc_norm_embedding.weight")?,

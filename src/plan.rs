@@ -1060,6 +1060,10 @@ pub struct HcPrefillPlan {
     /// [`Plan::with_hc_exact`] plans the other one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub one_pass: bool,
+    /// Beside the one pass, the plan has the combine and the down kernel too: the MTP layer's blocks run
+    /// them, because its caches are held to those of one position at a time.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exact_too: bool,
 }
 
 /// One block of a mixer prefill product: `tokens` rows, `k` elements of K per step.
@@ -1074,6 +1078,11 @@ pub struct HcPrefillTile {
 }
 
 impl HcPrefillPlan {
+    /// Shared memory of `hc_prefill_down`, which `down` holds only without the one pass.
+    pub fn exact_down_smem(&self) -> u32 {
+        self.down.smem_bytes - if self.one_pass { hc_one_pass_smem(self.down.tokens, self.down.k) as u32 } else { 0 }
+    }
+
     /// Down output rows with the injection rows, rounded up to the 8 of an `mma.sync` tile: the
     /// width of a row of partial sums.
     pub fn partial_width(&self) -> u32 {
@@ -1144,7 +1153,7 @@ fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: 
     let tile = |threads: u32, smem: u64, blocks_per_sm: u32| HcPrefillTile { tokens: tile, k, stages, threads, smem_bytes: smem as u32, blocks_per_sm };
     Some(HcPrefillPlan {
         tokens, hidden, streams, lowrank, combine_blocks: HC_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
-        down: tile(down_threads, if one_pass { one_pass_smem } else { down_smem }, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass,
+        down: tile(down_threads, if one_pass { one_pass_smem } else { down_smem }, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass, exact_too: false,
     })
 }
 
@@ -2590,8 +2599,8 @@ impl Plan {
             anyhow::bail!("the exact mixer needs a mixer prefill plan: {}", why.map_or("this model has no HyperConnection mixers", |n| n));
         };
         if x.one_pass {
-            x.down.smem_bytes -= hc_one_pass_smem(x.down.tokens, x.down.k) as u32;
-            x.one_pass = false;
+            x.down.smem_bytes = x.exact_down_smem();
+            (x.one_pass, x.exact_too) = (false, false);
         }
         Ok(self)
     }
@@ -2814,7 +2823,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let mx8_gemm: Vec<Mx8GemmPlan> = ls.iter().filter_map(|l| plan_gemm_mx8(l, o.prefill_tokens, t)).collect();
     let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), &mx8_gemm, t, &mut notes);
     let input_prefill = plan_input_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
-    let hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)), t, &mut notes);
+    let mut hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     if gdn.is_some() {
         // The conv1d runs in the epilogue of the fused input projection, and the gated RMSNorm at
@@ -2894,6 +2903,9 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         (Some(k), Some(h)) => {
             let mut mtp = plan_mtp(m, h, &formats, k, t, &mut notes)?;
             mtp.prefill = plan_mtp_prefill(&mtp.linears, h.hc.streams, hc_prefill.as_ref(), qsa_prefill.as_ref(), t, &mut notes);
+            if let Some(x) = hc_prefill.as_mut().filter(|_| mtp.prefill.is_some()) {
+                x.exact_too = x.one_pass;
+            }
             Some(mtp)
         }
         _ => None,

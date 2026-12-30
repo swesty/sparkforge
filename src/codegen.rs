@@ -7630,7 +7630,7 @@ hc_prefill_unpack(const unsigned char* __restrict__ P_down, const unsigned* __re
 }
 "#;
 
-/// The kernels one mixer of `x` launches, in order, after any unpack.
+/// The kernels one mixer of the target launches, in order, after any unpack.
 pub fn hc_prefill_launches(x: &crate::plan::HcPrefillPlan) -> Vec<&'static str> {
     if x.one_pass { vec![HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_KERNELS[2]] } else { HC_PREFILL_KERNELS.to_vec() }
 }
@@ -7639,7 +7639,9 @@ pub fn hc_prefill_launches(x: &crate::plan::HcPrefillPlan) -> Vec<&'static str> 
 pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     let shape = [("H", x.hidden.to_string()), ("S", x.streams.to_string()), ("L", x.lowrank.to_string())];
     let (d, u) = (&x.down, &x.up);
-    let mut src = fill(&[HC_PREFILL_SHARED, if x.one_pass { HC_PREFILL_ONE_PASS } else { HC_PREFILL_EXACT }, HC_PREFILL_UP].concat(), &[shape.as_slice(), &[
+    let exact = if !x.one_pass || x.exact_too { HC_PREFILL_EXACT } else { "" };
+    let one_pass = if x.one_pass { HC_PREFILL_ONE_PASS } else { "" };
+    let mut src = fill(&[HC_PREFILL_SHARED, exact, one_pass, HC_PREFILL_UP].concat(), &[shape.as_slice(), &[
         ("NP", x.partial_width().to_string()), ("K", d.k.to_string()), ("EPS", format!("{:e}", eps as f32)),
         ("DM", d.tokens.to_string()), ("D_STAGES", d.stages.to_string()), ("D_THREADS", d.threads.to_string()), ("D_BLOCKS", d.blocks_per_sm.to_string()),
         ("UM", u.tokens.to_string()), ("U_STAGES", u.stages.to_string()), ("U_THREADS", u.threads.to_string()), ("U_BLOCKS", u.blocks_per_sm.to_string()),
@@ -7651,18 +7653,22 @@ pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     src
 }
 
-/// The mixer prefill kernels' manifest entries: [`hc_prefill_launches`], then the unpack kernel when
+/// The mixer prefill kernels' manifest entries: [`hc_prefill_launches`], with the exact two before them if
+/// the MTP layer needs those beside the one pass (`HcPrefillPlan::exact_too`), then the unpack kernel when
 /// the plan has one. The products' grids are for the planned tokens; a shorter chunk launches fewer.
 pub fn hc_prefill_entries(x: &crate::plan::HcPrefillPlan) -> Vec<KernelEntry> {
     let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
     };
-    let down = |entry, args| e(entry, [x.tokens.div_ceil(x.down.tokens) * x.streams, 1, 1], x.down.threads, x.down.smem_bytes, args);
-    let mut entries = if x.one_pass {
-        vec![down(HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_ARGS)]
-    } else {
-        vec![e(HC_PREFILL_KERNELS[0], [x.combine_blocks, 1, 1], x.hidden / 8, 0, HC_PREFILL_COMBINE_ARGS), down(HC_PREFILL_KERNELS[1], HC_PREFILL_DOWN_ARGS)]
-    };
+    let down = |entry, smem, args| e(entry, [x.tokens.div_ceil(x.down.tokens) * x.streams, 1, 1], x.down.threads, smem, args);
+    let mut entries = vec![];
+    if !x.one_pass || x.exact_too {
+        entries.extend([e(HC_PREFILL_KERNELS[0], [x.combine_blocks, 1, 1], x.hidden / 8, 0, HC_PREFILL_COMBINE_ARGS),
+            down(HC_PREFILL_KERNELS[1], x.exact_down_smem(), HC_PREFILL_DOWN_ARGS)]);
+    }
+    if x.one_pass {
+        entries.push(down(HC_PREFILL_ONE_PASS_KERNEL, x.down.smem_bytes, HC_PREFILL_ONE_PASS_ARGS));
+    }
     entries.push(e(HC_PREFILL_KERNELS[2], [x.hidden / crate::plan::HC_PREFILL_UP_COLUMNS, x.tokens.div_ceil(x.up.tokens), 1], x.up.threads, x.up.smem_bytes, HC_PREFILL_UP_ARGS));
     if x.unpack {
         entries.push(e(HC_PREFILL_UNPACK_KERNEL, [x.lowrank + x.streams, 1, 1], x.hidden / 8, 0, HC_PREFILL_UNPACK_ARGS));

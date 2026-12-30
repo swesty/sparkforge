@@ -21,9 +21,9 @@ fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
 /// The kernels besides the MTP layer's that only speculation runs.
 /// `moe_router_m8` is the target's router kernel at the MTP prefill's 8 rows (design D7), which the
 /// target's own widths lack, and `hc_down_pre_m8` the pre-pass its mixers' 8-row downs run behind (SHA-1336).
-const SPECULATION_ONLY: [&str; 12] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
+const SPECULATION_ONLY: [&str; 14] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
     "accept_sampled", "state_select", "ple_history_save", "qsa_sparse_attention_shared", "qsa_draft_selection", "moe_router_m8",
-    "hc_down_pre_m8"];
+    "hc_down_pre_m8", "hc_prefill_combine", "hc_prefill_down"];
 
 fn source(g: &Generated) -> &str {
     &g.files[0].1
@@ -89,7 +89,7 @@ fn mtp_changes_no_other_kernel_entry() {
     let on = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
     let off = codegen::generate(&build(&[5], None, Bf16Storage::Auto));
     let json = |k: Vec<&KernelEntry>| serde_json::to_string(&k).unwrap();
-    // The kernels only speculation runs: the MTP layer's and the device PLE hash.
+    // The kernels only speculation runs: the MTP layer's, the device PLE hash and the exact mixer of its blocks.
     let mtp_only = |k: &&KernelEntry| k.entry.contains("mtp") || SPECULATION_ONLY.contains(&k.entry.as_str());
     assert_eq!(json(on.kernels.iter().filter(|k| !mtp_only(k)).collect()), json(off.kernels.iter().collect()));
 }
@@ -194,6 +194,29 @@ fn flash_next_generates_the_mtp_prefill_s_gemms() {
     let spec = ModelSpec::from_json(&std::fs::read_to_string(FLASH_NEXT).unwrap(), None).unwrap();
     let small = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 512, ctx: 4096, verify_rows: vec![], mtp: Some(4) });
     assert_eq!(small.mtp.unwrap().prefill.unwrap().tokens, 512);
+}
+
+/// The blocks' caches are held to one position at a time's, so they run the mixer that rounds where
+/// decode does. The target keeps the one pass, and a plan without the blocks has no exact kernels.
+#[test]
+fn the_mtp_blocks_have_the_exact_mixer_beside_the_target_s_one_pass() {
+    let mixers = |p: &plan::Plan| -> Vec<(String, u32)> {
+        codegen::generate(p).kernels.iter().filter(|k| ["hc_prefill_combine", "hc_prefill_down", "hc_prefill_combine_down"].contains(&k.entry.as_str()))
+            .map(|k| (k.entry.clone(), k.dyn_smem)).collect()
+    };
+    let with = build(&[], Some(4), Bf16Storage::Auto);
+    let x = with.hc_prefill.as_ref().unwrap();
+    assert!(x.one_pass && x.exact_too);
+    assert_eq!(codegen::hc_prefill_launches(x), ["hc_prefill_combine_down", "hc_prefill_up"]);
+    let made = mixers(&with);
+    let one_pass = ("hc_prefill_combine_down".to_string(), x.down.smem_bytes);
+    let plain = build(&[], None, Bf16Storage::Auto);
+    assert!(!plain.hc_prefill.as_ref().unwrap().exact_too);
+    assert_eq!(mixers(&plain), std::slice::from_ref(&one_pass));
+    // The exact two are the ones of the exact plan, which has no use for a second set.
+    let exact = with.with_hc_exact().unwrap();
+    assert!(!exact.hc_prefill.as_ref().unwrap().exact_too);
+    assert_eq!(made, [mixers(&exact), vec![one_pass]].concat());
 }
 
 /// A block's scratch: parts in order, each aligned, none overlapping, within the bytes admission counts.

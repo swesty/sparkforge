@@ -4,7 +4,7 @@
 use super::moe_prefill::par_map;
 use super::{cfg, gemm_row, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
 use crate::bf12::{self, Layout};
-use crate::codegen::{hc_prefill_launches, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL};
+use crate::codegen::{hc_prefill_entries, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL};
 use crate::hc::{bf16_round, bf2f, f2bf};
 use crate::hc_prefill::{DownWeights, HcPrefill, MixerChunk, MixerWeights, PackedRows, Pending};
 use crate::input_prefill::Span;
@@ -210,17 +210,12 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// The kernels a mixer launches.
-fn covers(plan: &HcPrefillPlan) -> Vec<&'static str> {
-    hc_prefill_launches(plan).into_iter().chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).collect()
-}
-
 impl Ctx<'_> {
     pub(super) fn hc_prefill(&mut self) -> Result<()> {
         let (p, g, e) = (self.p, self.g, self.e);
         let Some(plan) = p.hc_prefill.as_ref() else { return Ok(()) };
         // A kernel missing from the manifest or the module gets no row, which `verify` fails.
-        if covers(plan).iter().any(|k| kernel(g, e, k).is_none()) {
+        if hc_prefill_entries(plan).iter().any(|k| kernel(g, e, &k.entry).is_none()) {
             return Ok(());
         }
         let run = HcPrefill::new(p, g, e)?;
@@ -242,12 +237,23 @@ impl Ctx<'_> {
         let rows = longest + plan.down.tokens.max(plan.up.tokens) as usize;
         let mut dev = Device::new(&s, &host, &shape, plan, rows, plan.tokens, shape.np)?;
 
+        // The target's mixer, and the exact one if only the MTP layer's blocks run it.
+        self.hc_mixer(&run, &host, &mut dev, &shape)?;
+        if plan.exact_too {
+            self.hc_mixer(&HcPrefill::exact(p, g, e)?, &host, &mut dev, &shape)?;
+        }
+        Ok(())
+    }
+
+    /// Every check of one of the plan's mixers.
+    fn hc_mixer(&mut self, run: &HcPrefill, host: &Host, dev: &mut Device, shape: &Shape) -> Result<()> {
+        let (plan, longest) = (run.plan, run.plan.tokens as usize);
         let mut all = 0f64;
-        let (combine, down) = if plan.one_pass { (HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_KERNEL) } else { ("hc_prefill_combine", "hc_prefill_down") };
+        let (combine, down) = if run.one_pass { (HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_KERNEL) } else { ("hc_prefill_combine", "hc_prefill_down") };
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
             let mut errs = [0f64; 4];
             for kind in [Kind::First, Kind::Combining, Kind::Final] {
-                for (a, b) in errs.iter_mut().zip(self.mixer_against_f64(&run, &host, &mut dev, &shape, tokens, kind)?) {
+                for (a, b) in errs.iter_mut().zip(self.mixer_against_f64(run, host, dev, shape, tokens, kind)?) {
                     *a = a.max(b);
                 }
             }
@@ -260,10 +266,10 @@ impl Ctx<'_> {
             self.push("hc_prefill_up", case("sampled rows and columns"), errs[3], None, 0.0);
             all = errs.iter().fold(all, |a, &b| a.max(b));
         }
-        all = all.max(self.mixer_exact_buffers(&run, &host, &shape)?);
-        all = all.max(self.mixer_split(&run, &host, &mut dev, &shape)?);
+        all = all.max(self.mixer_exact_buffers(run, host, shape)?);
+        all = all.max(self.mixer_split(run, host, dev, shape)?);
         if self.o.bench {
-            self.mixer_bench(&run, &dev, &shape, all)?;
+            self.mixer_bench(run, dev, shape, all)?;
         }
         Ok(())
     }
@@ -345,7 +351,7 @@ impl Ctx<'_> {
         };
         // Token t's products with rows of `w`. The one pass rounds bf16(c + c norm) and applies each stream's factor to its
         // sum; otherwise the factor is inside the rounding, as in decode.
-        let one_pass = run.plan.one_pass;
+        let one_pass = run.one_pass;
         let products = |t: usize, w: &[u16], rows: &[usize]| -> Vec<f64> {
             let (n, f): (Vec<f64>, Vec<f64>) = if one_pass {
                 ((0..wide).map(|i| { let c = bf2f(o.state[t * wide + i]); bf16_round(c + c * f64::from(x.norm[i])) }).collect(), (0..sn).map(|q| f64::from(o.factors[t * sn + q])).collect())
@@ -405,7 +411,7 @@ impl Ctx<'_> {
     /// at elements 0, 8, 16 and 24, and 1/256 elsewhere.
     fn mixer_exact_buffers(&mut self, run: &HcPrefill, x: &Host, shape: &Shape) -> Result<f64> {
         let s = self.e.stream().clone();
-        let covers = covers(run.plan);
+        let covers = run.names();
         let mut all = 0f64;
         for tokens in [1, run.plan.down.tokens as usize + 1].into_iter().filter(|&t| t <= run.plan.tokens as usize) {
             let host = Host {
@@ -429,7 +435,7 @@ impl Ctx<'_> {
     /// decode kernels run token by token.
     fn mixer_split(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape) -> Result<f64> {
         let s = self.e.stream().clone();
-        let covers = covers(run.plan);
+        let covers = run.names();
         let longest = run.plan.tokens as usize;
         let short = longest.min(DECODED);
         let mut lengths = vec![(short, vec![1, 37, 99])];
@@ -540,7 +546,7 @@ impl Ctx<'_> {
         // DRAM traffic: the streams, the block output and the weights. The low-rank rows and the factors
         // are under 11 MB, and the partial sums are read back from L2.
         let (combined, up_bytes) = (matrix(t) * 2 + t * h * 2, matrix(t) + matrix(shape.l) + t * h * 2);
-        if run.plan.one_pass {
+        if run.one_pass {
             let both = time_us_cold(&s, ev, || unsafe { run.combine_down(&w, &c, tokens) })?;
             let read = combined + matrix(n);
             self.push(HC_PREFILL_ONE_PASS_KERNEL, format!("{t} tok: bench, {:.1} TFLOP/s, {both}", tflops(n, wide, both.median)), err, Some(both.median), read as f64);
@@ -556,7 +562,7 @@ impl Ctx<'_> {
         self.push("hc_prefill_up", format!("{t} tok: bench, {:.1} TFLOP/s, {up}", tflops(shape.l, wide, up.median)), err, Some(up.median), up_bytes as f64);
         bytes += up_bytes;
         let mixers = self.p.model.hybrid.as_ref().expect("a mixer prefill plan has a hybrid model").hc_mixers() - 1;
-        let covers = covers(run.plan);
+        let covers = run.names();
         self.push_covering(ROW, &covers, format!("{t} tok: bench, one mixer {:.2} ms, {mixers} mixers {:.3} s, {mixer}", mixer.median / 1e3, mixer.median * f64::from(mixers) / 1e6),
             err, Some(mixer.median), bytes as f64);
         Ok(())
