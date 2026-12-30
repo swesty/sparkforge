@@ -1,0 +1,143 @@
+//! No kernel that waits for its predecessor (PDL) reads step data as constant memory.
+//!
+//! Such a kernel can be resident while an earlier kernel of the step still writes its input. A load through a
+//! `const T* __restrict__` parameter, or an explicit `__ldg`, is `ld.global.nc`: it promises that the data does not
+//! change while the kernel runs. `gemv_mtp_hc_up_m8` read wrong values that way with every load after its wait
+//! (knowledge/playbooks/hyperconnection.md, "Tried"), so the order of loads and waits is not enough.
+use sparkforge::codegen::{self, Generated};
+use sparkforge::config::ModelSpec;
+use sparkforge::engine::binding::{BoundDecode, Buffer};
+use sparkforge::engine::program::DecodeProgram;
+use sparkforge::plan::{self, Bf16Storage, PlanOpts};
+use sparkforge::target::GB10;
+use std::collections::BTreeSet;
+
+const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
+const OTHERS: [&str; 3] = ["configs/llama-3.1-8b.json", "configs/qwen3-30b-a3b.json", "configs/inkling-2-mini.json"];
+
+/// Pointers the generated kernels may load with `__ldg`: weights, their scales and the 12-bit tables, by the name
+/// each load site uses.
+const CONSTANT_POINTERS: [&str; 10] = ["gscale", "gs", "sfg", "sfu", "sf", "S", "table", "range", "escapes", "experts"];
+
+fn spec(config: &str) -> ModelSpec { ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap() }
+
+/// Flash Next with every verify width, or with the MTP round's kernels (which are generated for one width).
+fn flash_next(storage: Bf16Storage, mtp: bool) -> (plan::Plan, Generated) {
+    let opts = PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: if mtp { vec![] } else { (2..=8).collect() }, mtp: mtp.then_some(4) };
+    let p = plan::build_stored(&spec(FLASH_NEXT), &GB10, &opts, storage).unwrap();
+    let g = codegen::generate(&p);
+    (p, g)
+}
+
+fn other(config: &str) -> Generated {
+    codegen::generate(&plan::build(&spec(config), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None }))
+}
+
+fn params(src: &str, entry: &str) -> Vec<String> {
+    let at = src.find(&format!("\n{entry}(")).or_else(|| src.find(&format!(" void {entry}(")).map(|i| i + 5))
+        .unwrap_or_else(|| panic!("{entry} has source")) + entry.len() + 2;
+    let end = at + src[at..].find(") {").expect("a parameter list");
+    src[at..end].split(',').map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
+}
+
+fn declared_constant(param: &str) -> bool { param.starts_with("const ") && param.contains("__restrict__") }
+
+/// Whether nothing in a step or round writes `buffer`: checkpoint weights, and the tables the engine fills once
+/// before it launches a graph.
+fn constant(buffer: &Buffer) -> bool {
+    match buffer {
+        Buffer::Weight(..) | Buffer::ModelWeight(..) | Buffer::Packed(..) | Buffer::Null => true,
+        Buffer::Layer(_, name) => matches!(*name, "attn_hc_norm" | "mlp_hc_norm" | "final_hc_norm"),
+        Buffer::Scratch(name) => matches!(*name, "select_copies" | "select_copy_count" | "row_copies" | "row_copy_count" | "ple_multipliers" | "ple_sizes"
+            | "ple_offsets" | "ple_shard_weights" | "ple_shard_scales"),
+        _ => false,
+    }
+}
+
+/// Every step input of a waiting launch that its kernel declares constant.
+fn constant_step_inputs(src: &str, lists: &[BoundDecode]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for l in lists.iter().flat_map(|b| &b.launches).filter(|l| l.pdl && l.kernel.status == "generated") {
+        let ps = params(src, &l.kernel.entry);
+        assert_eq!(ps.len(), l.args.len(), "{}: {ps:?}", l.kernel.entry);
+        for (p, buffer) in ps.iter().zip(&l.args).filter(|(p, b)| declared_constant(p) && !constant(b)) {
+            found.insert(format!("{} `{p}` <- {buffer:?}", l.kernel.entry));
+        }
+    }
+    found
+}
+
+fn launch_lists<'a>(p: &'a plan::Plan, g: &'a Generated, mtp: bool) -> Vec<BoundDecode<'a>> {
+    let program = DecodeProgram::build(p, 1).unwrap();
+    let mut lists = vec![program.bind(g).unwrap(), program.bind_with_sampling(g, true).unwrap()];
+    if !mtp {
+        lists.extend((2..=8).map(|m| program.bind_verify(g, m).unwrap()));
+        return lists;
+    }
+    lists.extend([program.bind_verify(g, 5).unwrap(), program.bind_state_select(g).unwrap()]);
+    for (sampled, share) in [(false, false), (false, true), (true, false), (true, true)] {
+        lists.push(program.bind_speculation(g, sampled, share).unwrap());
+    }
+    lists.extend(program.bind_mtp_prefill(g).unwrap());
+    lists
+}
+
+#[test]
+fn no_waiting_launch_declares_a_step_input_constant() {
+    for (storage, mtp) in [(Bf16Storage::Auto, false), (Bf16Storage::Auto, true), (Bf16Storage::Checkpoint, false), (Bf16Storage::Checkpoint, true)] {
+        let (p, g) = flash_next(storage, mtp);
+        let src = &g.files[0].1;
+        let lists = launch_lists(&p, &g, mtp);
+        assert!(lists.iter().flat_map(|b| &b.launches).filter(|l| l.pdl).count() > 1000, "the lists hold the step's launches");
+        assert_eq!(constant_step_inputs(src, &lists), BTreeSet::new(), "{storage:?}, MTP {mtp}");
+        // The check sees a declaration put back.
+        let edited = src.replacen("gdn_recurrence(const bf16* in,", "gdn_recurrence(const bf16* __restrict__ in,", 1);
+        let found = constant_step_inputs(&edited, &lists);
+        assert!(!found.is_empty() && found.iter().all(|f| f.starts_with("gdn_recurrence `const bf16* __restrict__ in`")), "{found:?}");
+    }
+}
+
+/// The names `__ldg` loads through, in `src` without the bodies of the kernels that do not wait.
+fn ldg_pointers(src: &str, g: &Generated) -> BTreeSet<String> {
+    let mut code = codegen::strip_comments(src);
+    for k in g.kernels.iter().filter(|k| k.status == "generated" && !g.pdl.contains(&k.entry)) {
+        let Some(body) = codegen::kernel_body(src, &k.entry) else { continue };
+        let at = body.as_ptr() as usize - src.as_ptr() as usize;
+        code.replace_range(at..at + body.len(), &" ".repeat(body.len()));
+    }
+    code.match_indices("__ldg(").map(|(i, call)| {
+        let arg = code[i + call.len()..].trim_start_matches(|c: char| !(c.is_alphabetic() || c == '_'));
+        arg.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap().to_string()
+    }).collect()
+}
+
+/// `__ldg` makes the same promise whatever the declaration says. Helpers outside a kernel count too: the sparse
+/// attention kernels read the K/V rows an earlier kernel of the step appended through one.
+#[test]
+fn waiting_kernels_use_ldg_only_on_weights() {
+    let [flash, flash16, mtp] = [(Bf16Storage::Auto, false), (Bf16Storage::Checkpoint, false), (Bf16Storage::Auto, true)].map(|(s, m)| flash_next(s, m).1);
+    let others = OTHERS.map(other);
+    for g in [&flash, &flash16, &mtp].into_iter().chain(&others) {
+        let src = &g.files[0].1;
+        let other: Vec<String> = ldg_pointers(src, g).into_iter().filter(|p| !CONSTANT_POINTERS.contains(&p.as_str())).collect();
+        assert!(other.is_empty(), "{}: {other:?}", g.arch);
+    }
+    let src = &flash.files[0].1;
+    let edited = src.replacen("a = p[0]; b = p[1];", "a = __ldg(p); b = __ldg(p + 1);", 1);
+    assert!(ldg_pointers(&edited, &flash).contains("p"), "the check sees a helper's load put back");
+}
+
+/// The dense models' launches are not bound by `DecodeProgram`, so their waiting kernels are checked by parameter name.
+#[test]
+fn the_other_models_waiting_kernels_declare_only_weights_constant() {
+    for config in OTHERS {
+        let g = other(config);
+        assert!(!g.pdl.is_empty(), "{config}");
+        for entry in &g.pdl {
+            for p in params(&g.files[0].1, entry).iter().filter(|p| declared_constant(p)) {
+                let name = p.rsplit(' ').next().unwrap();
+                assert!(["W", "S", "SF", "gscale", "Ws", "Ss", "g"].contains(&name), "{config}, {entry}: {p}");
+            }
+        }
+    }
+}

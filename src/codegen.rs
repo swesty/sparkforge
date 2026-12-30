@@ -132,7 +132,9 @@ __device__ __forceinline__ void unpack8(const uint4& p, float* f) {
 // writes are visible, and returns at once without such an edge. A kernel that calls it reads and
 // writes no global data the step produces before the call: only weights and constants. Every
 // thread calls it, before any return, so each grid completes after the one it waits on and the
-// order stays transitive along the step. pdl_launch_dependents() lets the next kernel's CTAs be
+// order stays transitive along the step. Such a kernel declares no buffer the step writes
+// `const T* __restrict__` and never reads one with __ldg: both promise data that is constant while the
+// kernel runs, and a predecessor may still be writing it. pdl_launch_dependents() lets the next kernel's CTAs be
 // scheduled once every CTA of this grid has called it (or exited); they still wait before reading.
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 __device__ __forceinline__ void pdl_launch_dependents() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
@@ -663,8 +665,8 @@ __device__ __forceinline__ int pow2_at_least(int n) {
 // plain decode; a speculative verify pass of M rows needs R + M - 1, so that the raw keys of rows a
 // round rejects never land on the slots of the open group's committed positions (design D3).
 extern "C" __global__ void __launch_bounds__(qsa_idx_ns::D)
-qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, const bf16* __restrict__ k_w,
-               bf16* __restrict__ raw_ring, bf16* __restrict__ comp, const int* __restrict__ pos_p, bf16* __restrict__ q_out) {
+qsa_index_prep(const bf16* idx_qk, const bf16* __restrict__ q_w, const bf16* __restrict__ k_w,
+               bf16* __restrict__ raw_ring, bf16* __restrict__ comp, const int* pos_p, bf16* __restrict__ q_out) {
   pdl_entry();
   using namespace qsa_idx_ns;
   __shared__ float red[D / 32];
@@ -707,7 +709,7 @@ qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, co
 // best K, which are sorted and written in descending order to selected[WIDTH] as R positions each,
 // then the trailing tokens of the incomplete group, then -1.
 extern "C" __global__ void __launch_bounds__(qsa_idx_ns::THREADS)
-qsa_index_select(const bf16* __restrict__ q, const bf16* __restrict__ comp, const int* __restrict__ pos_p,
+qsa_index_select(const bf16* q, const bf16* comp, const int* pos_p,
                  float* __restrict__ scores, unsigned* __restrict__ counter, int* __restrict__ selected) {
   pdl_entry();
   using namespace qsa_idx_ns;
@@ -952,7 +954,7 @@ __device__ __forceinline__ unsigned long long rank_key(float l, int e) {
 // takes the TOPK best experts by `rank_key` and writes their ids to ids[] in rank order, and their
 // weights exp(l - max) over the sum for the selected (RENORM) or for all E to weights[] (f32).
 extern "C" __global__ void __launch_bounds__(moe_router_ns::THREADS)
-moe_router(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __restrict__ logits,
+moe_router(const bf16* __restrict__ W, const bf16* x, float* __restrict__ logits,
            unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ weights) {
   pdl_entry();
   using namespace moe_router_ns;
@@ -1220,7 +1222,7 @@ __device__ __forceinline__ bf16 silu_mul_bf16(float g, float u) {
 // writes sg = sigmoid(x . g) for the down launch. x is staged in shared memory (shared CTAs only).
 extern "C" __global__ void __launch_bounds__(moe_mixed_ns::THREADS)
 moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
-                  const int* __restrict__ ids, const bf16* __restrict__ x, const unsigned char* __restrict__ Ws,
+                  const int* ids, const bf16* x, const unsigned char* __restrict__ Ws,
                   const unsigned char* __restrict__ Ss, const bf16* __restrict__ g, bf16* __restrict__ act,
                   float* __restrict__ sg, float* __restrict__ partial, unsigned* __restrict__ count) {
   using namespace moe_mixed_ns;
@@ -1276,7 +1278,7 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
   if (u >= GU_UNITS) return;  // routed CTAs have no block-wide sync, so a warp without a unit may leave
   const int pair = u % PAIRS, slot = u / PAIRS % TOPK, split = u / (PAIRS * TOPK);
   constexpr int NT = 2 * PAIRS, N = 2 * I;  // tiles and rows of the stacked gate/up matrix
-  const int e = __ldg(ids + slot);
+  const int e = ids[slot];
   const uint4* wg = W + (size_t)e * GU_W + (size_t)pair * 32 + lane;
   const uint4* wu = wg + (size_t)PAIRS * 32;
   const unsigned* sfg = reinterpret_cast<const unsigned*>(SF + (size_t)e * GU_SF + pair * 64) + (lane & 15);
@@ -1300,8 +1302,8 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
       if ((GU_KTPS % GU_U == 0 || i0 + i < GU_KTPS) && (!TAIL || kt < GU_KT)) {
         vg[i] = __ldcs(wg + (size_t)kt * NT * 32);
         vu[i] = __ldcs(wu + (size_t)kt * NT * 32);
-        xa[i][0] = __ldg(xr + kt * 4);
-        xa[i][1] = __ldg(xr + kt * 4 + 2);
+        xa[i][0] = xr[kt * 4];
+        xa[i][1] = xr[kt * 4 + 2];
         cg[i] = __ldg(sfg + (size_t)kt * (N / 4));
         cu[i] = __ldg(sfu + (size_t)kt * (N / 4));
       } else {  // past this split's tiles: zero codes, activations and scales add exactly 0
@@ -1378,8 +1380,8 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
 // for another, so the grid needs no co-residency.
 extern "C" __global__ void __launch_bounds__(moe_mixed_ns::THREADS)
 moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
-               const int* __restrict__ ids, const float* __restrict__ weights, const bf16* __restrict__ act,
-               const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,
+               const int* ids, const float* weights, const bf16* act,
+               const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* sg,
                bf16* __restrict__ out, float* __restrict__ partial, unsigned* __restrict__ count) {
   using namespace moe_mixed_ns;
   // Before the wait, warp 0 asks L2 for this CTA's weights: a shared CTA's 8 down rows (contiguous),
@@ -1434,7 +1436,7 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
     if (u >= DN_UNITS) return;  // routed CTAs have no block-wide sync
     nt = u % H_TILES;
     const int slot = u / H_TILES % TOPK, split = u / (H_TILES * TOPK);
-    const int e = __ldg(ids + slot);
+    const int e = ids[slot];
     const uint4* w = W + (size_t)e * DN_W + (size_t)nt * 32 + lane;
     const unsigned* sf = reinterpret_cast<const unsigned*>(SF + (size_t)e * DN_SF + nt * 64) + (lane & 15);
     const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
@@ -1453,8 +1455,8 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
         const int kt = kt0 + i0 + i;
         if ((DN_KTPS % DN_U == 0 || i0 + i < DN_KTPS) && (!TAIL || kt < DN_KT)) {
           wv[i] = __ldcs(w + (size_t)kt * H_TILES * 32);
-          xa[i][0] = __ldg(xr + kt * 4);
-          xa[i][1] = __ldg(xr + kt * 4 + 2);
+          xa[i][0] = xr[kt * 4];
+          xa[i][1] = xr[kt * 4 + 2];
           sc[i] = __ldg(sf + (size_t)kt * (H / 4));
         } else {
           wv[i] = make_uint4(0u, 0u, 0u, 0u);
@@ -1486,7 +1488,7 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
   if (prev != DN_ARRIVALS - 1) return;
   __syncwarp();
   __threadfence();
-  const float gate = __ldg(sg);
+  const float gate = *sg;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     const int r = nt * 64 + lane + 32 * h;
@@ -1495,7 +1497,7 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
       float y = 0.f;
 #pragma unroll
       for (int q = 0; q < DN_SPLITS; ++q) y += __ldcg(partial + ((size_t)s * DN_SPLITS + q) * H + r);
-      total += __ldg(weights + s) * y;
+      total += weights[s] * y;
     }
     out[r] = gate == 0.f ? __float2bfloat16(total) : __double2bfloat16(fma((double)gate, __ldcg(shared_rows + r), (double)total));
   }
@@ -1542,7 +1544,7 @@ __device__ __forceinline__ bool token_better(float v, int i, float best, int idx
   return i != token_ns::VOCAB && (idx == token_ns::VOCAB || v > best || (v == best && i < idx));
 }
 extern "C" __global__ void __launch_bounds__(token_ns::THREADS)
-argmax_advance(const bf16* __restrict__ logits, int* __restrict__ token, int* __restrict__ out, int* __restrict__ pos) {
+argmax_advance(const bf16* logits, int* __restrict__ token, int* __restrict__ out, int* __restrict__ pos) {
   pdl_entry();
   using namespace token_ns;
   float best = NEG_INF; int idx = VOCAB;
@@ -1773,7 +1775,7 @@ __device__ float rescale(float m, float top) { return m == NEG_INF ? 0.f : expf(
 // This lane's 32 dimensions of a K or V row.
 __device__ void load_row(const unsigned char* base, size_t row, uint4& a, uint4& b) {
   const uint4* p = reinterpret_cast<const uint4*>(base + row);
-  a = __ldg(p); b = __ldg(p + 1);
+  a = p[0]; b = p[1];
 }
 // One online-softmax step of a group over one key: score from the K row, then the V row.
 __device__ void attend(const float* x, uint4 k0, uint4 k1, uint4 v0, uint4 v1, unsigned mask,
@@ -3226,7 +3228,7 @@ static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
 // views, as for the BF16 GEMV; x is staged with 16-byte loads), one output row per warp, 16 weight bytes per lane per load
 // (evict-first), each block's scale applied where it cannot overflow f32 early, f32 accumulation.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
+@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* x, bf16* __restrict__ y@PARAMS@) {
   using namespace @NS@;
   // This CTA's rows are contiguous: K bytes each, 16-byte aligned since K is whole 32-byte blocks.
   if (threadIdx.x == 0) {
@@ -3365,7 +3367,7 @@ static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
 // Width-M MXFP8 decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M (x and y row-major, M rows each):
 // E4M3 weights and UE8M0 scales as stored, read once for all M rows.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
+@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* x, bf16* __restrict__ y@PARAMS@) {
   using namespace @NS@;
   if (threadIdx.x == 0) {
     const int first = blockIdx.x * WARPS;
@@ -3401,7 +3403,7 @@ static_assert(KT % 512 == 0 || KT >= K, "a tile is whole 32-lane rounds of 16-co
 // Width-M MXFP8 decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M (x and y row-major, M rows each),
 // activations staged one K tile at a time.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
+@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* x, bf16* __restrict__ y@PARAMS@) {
   using namespace @NS@;
   if (threadIdx.x == 0) {
     const int first = blockIdx.x * WARPS;
@@ -3447,7 +3449,7 @@ static_assert(KT % 256 == 0 || KT >= K, "a tile is whole 32-lane rounds of 8-col
 // Width-M decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M, bf16 weights streamed once with
 // evict-first loads for all M rows, activations staged one K tile at a time.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ x, bf16* __restrict__ y) {
+@ENTRY@(const bf16* __restrict__ W, const bf16* x, bf16* __restrict__ y) {
   using namespace @NS@;
   if (threadIdx.x == 0) {
     const int first = blockIdx.x * WARPS * RPW;
@@ -3602,7 +3604,7 @@ __device__ __forceinline__ float half_ieee(bf16 v) {
 // and state_out may be the same buffer (in place) or two slots (a snapshot for rollback); each
 // thread reads its state elements before writing them. All pointers 16-byte aligned.
 extern "C" __global__ void __launch_bounds__(gdn_ns::WARPS * 32)
-gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w,
+gdn_recurrence(const bf16* in, const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w,
     const float* state_in, float* state_out, bf16* __restrict__ y) {
   pdl_entry();
   using namespace gdn_ns;
@@ -3717,8 +3719,8 @@ static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S, "HyperConnecti
 // before the dependency wait, so they stream during the previous kernel's last wave. All pointers
 // 16-byte aligned.
 extern "C" __global__ void __launch_bounds__(@NS@::HC)
-@ENTRY@(const bf16* __restrict__ Wd, const bf16* __restrict__ Wi, const bf16* __restrict__ state, const bf16* __restrict__ block,
-    const bf16* __restrict__ inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,
+@ENTRY@(const bf16* __restrict__ Wd, const bf16* __restrict__ Wi, const bf16* state, const bf16* block,
+    const bf16* inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,
     bf16* __restrict__ y) {
   using namespace @NS@;
   __shared__ float red[S][NW];
@@ -3812,7 +3814,7 @@ static_assert(S == 4 && R <= 65536, "12-bit rows by thread hold 4 streams and 16
 extern "C" __global__ void __launch_bounds__(@NS@::HC)
 @ENTRY@(const unsigned char* __restrict__ Pd, const unsigned* __restrict__ Td, const unsigned* __restrict__ Ed,
     const unsigned char* __restrict__ Pi, const unsigned* __restrict__ Ti, const unsigned* __restrict__ Ei,
-    const bf16* __restrict__ state, const bf16* __restrict__ block, const bf16* __restrict__ inj, const float* __restrict__ nw,
+    const bf16* state, const bf16* block, const bf16* inj, const float* __restrict__ nw,
     bf16* __restrict__ state_out, bf16* __restrict__ norm_out, bf16* __restrict__ y) {
   using namespace @NS@;
   __shared__ float red[S][NW];
@@ -4156,7 +4158,7 @@ static_assert(K % 8 == 0, "K must allow 16B vector loads");
 }
 // Decode GEMV y[N] = W[N,K] . x[K], bf16 weights streamed with evict-first loads.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ x, bf16* __restrict__ y) {
+@ENTRY@(const bf16* __restrict__ W, const bf16* x, bf16* __restrict__ y) {
   using namespace @NS@;
   // This CTA's rows are contiguous: 2K bytes each, a multiple of 16 since K % 8 == 0.
   if (threadIdx.x == 0) {
@@ -4206,7 +4208,7 @@ static_assert(K % 8 == 0, "K must allow 16B vector loads");
 // Width-M decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M, bf16 weights streamed once with
 // evict-first loads for all M rows (x and y row-major, M rows each).
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ x, bf16* __restrict__ y) {
+@ENTRY@(const bf16* __restrict__ W, const bf16* x, bf16* __restrict__ y) {
   using namespace @NS@;
   if (threadIdx.x == 0) {
     const int first = blockIdx.x * WARPS * RPW;
@@ -4302,7 +4304,7 @@ static_assert(K % 512 == 0 && K <= 65536, "12-bit rows hold whole step pairs and
 // order, so y has the BF16 GEMV's bits.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const unsigned char* __restrict__ P, const unsigned* __restrict__ table, const unsigned* __restrict__ escapes,
-        const bf16* __restrict__ x, bf16* __restrict__ y) {
+        const bf16* x, bf16* __restrict__ y) {
   using namespace @NS@;
   // This CTA's packed rows are contiguous: ROW bytes each, a multiple of 16.
   if (threadIdx.x == 0) {
@@ -4392,7 +4394,7 @@ const GEMV_BF12_ROWS_KERNEL: &str = r#"// Width-M decode GEMV y[m][N] = W[N,K] .
 // 12-bit form, read once for all M rows (x and y row-major, M rows each).
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const unsigned char* __restrict__ P, const unsigned* __restrict__ table, const unsigned* __restrict__ escapes,
-        const bf16* __restrict__ x, bf16* __restrict__ y) {
+        const bf16* x, bf16* __restrict__ y) {
   using namespace @NS@;
   if (threadIdx.x == 0) {
     const int first = blockIdx.x * WARPS * RPW;
@@ -5182,7 +5184,7 @@ fn gdn_rec_source(d: &crate::plan::GdnPlan, eps: f64) -> String {
 /// not pick it).
 const MOE_ROUTER_ROWS_KERNEL: &str = r#"// MoE router, M decode rows (x, logits, ids and weights row-major, M rows each).
 extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
-@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __restrict__ logits,
+@ENTRY@(const bf16* __restrict__ W, const bf16* x, float* __restrict__ logits,
            unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ weights, int* __restrict__ groups) {
   pdl_entry();
   using namespace @NS@;
@@ -5422,7 +5424,7 @@ const MOE_MIXED_ROWS_KERNELS: &str = r#"// F9 gate/up, M decode rows (x [M][H]; 
 // v = I writes sg[m] with M = 1's chain per row.
 extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 @GU@(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
-     const int* __restrict__ groups, const bf16* __restrict__ x, const unsigned char* __restrict__ Ws,
+     const int* groups, const bf16* x, const unsigned char* __restrict__ Ws,
      const unsigned char* __restrict__ Ss, const bf16* __restrict__ g, bf16* __restrict__ act,
      float* __restrict__ sg, float* __restrict__ partial, unsigned* __restrict__ count) {
   using namespace @NS@;
@@ -5476,13 +5478,13 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
   const int u = blockIdx.x * WARPS + warp;
   if (u >= GU_WUNITS) return;
   const int pair = u % PAIRS, grp = u / PAIRS % UMAX, split = u / (PAIRS * UMAX);
-  if (grp >= __ldg(groups)) return;  // past U: no weights read, no counter touched
+  if (grp >= *groups) return;  // past U: no weights read, no counter touched
   const int* const gr = groups + 1 + grp * (1 + M);
   int slot[M];
 #pragma unroll
-  for (int m = 0; m < M; ++m) slot[m] = __ldg(gr + 1 + m);
+  for (int m = 0; m < M; ++m) slot[m] = gr[1 + m];
   constexpr int NT = 2 * PAIRS, N = 2 * I;
-  const int e = __ldg(gr);
+  const int e = *gr;
   const uint4* wg = W + (size_t)e * GU_W + (size_t)pair * 32 + lane;
   const uint4* wu = wg + (size_t)PAIRS * 32;
   const unsigned* sfg = reinterpret_cast<const unsigned*>(SF + (size_t)e * GU_SF + pair * 64) + (lane & 15);
@@ -5522,8 +5524,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         if (slot[m] < 0) continue;  // uniform across the warp
-        const uint2 x0 = in[i] ? __ldg(xr + (size_t)m * (H / 4) + kt * 4) : make_uint2(0u, 0u);
-        const uint2 x1 = in[i] ? __ldg(xr + (size_t)m * (H / 4) + kt * 4 + 2) : make_uint2(0u, 0u);
+        const uint2 x0 = in[i] ? xr[(size_t)m * (H / 4) + kt * 4] : make_uint2(0u, 0u);
+        const uint2 x1 = in[i] ? xr[(size_t)m * (H / 4) + kt * 4 + 2] : make_uint2(0u, 0u);
         fp4_tile_fma(vg[i], x0, x1, cg[i], sbase, gpg, ag[m]);
         fp4_tile_fma(vu[i], x0, x1, cu[i], sbase, gpu, au[m]);
       }
@@ -5598,8 +5600,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 // arrivals and its 8 shared ones; the last reduces every row in M = 1's order and resets it.
 extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 @DN@(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
-     const int* __restrict__ groups, const float* __restrict__ weights, const bf16* __restrict__ act,
-     const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,
+     const int* groups, const float* weights, const bf16* act,
+     const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* sg,
      bf16* __restrict__ out, float* __restrict__ partial, unsigned* __restrict__ count) {
   using namespace @NS@;
   constexpr int DN_WUNITS = DN_SPLITS * UMAX * H_TILES, DN_WRCTAS = (DN_WUNITS + WARPS - 1) / WARPS;
@@ -5653,12 +5655,12 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     if (u >= DN_WUNITS) return;
     nt = u % H_TILES;
     const int grp = u / H_TILES % UMAX, split = u / (H_TILES * UMAX);
-    if (grp >= __ldg(groups)) return;  // past U: no weights read, no arrival
+    if (grp >= *groups) return;  // past U: no weights read, no arrival
     const int* const gr = groups + 1 + grp * (1 + M);
     int slot[M];
 #pragma unroll
-    for (int m = 0; m < M; ++m) slot[m] = __ldg(gr + 1 + m);
-    const int e = __ldg(gr);
+    for (int m = 0; m < M; ++m) slot[m] = gr[1 + m];
+    const int e = *gr;
     const uint4* w = W + (size_t)e * DN_W + (size_t)nt * 32 + lane;
     const unsigned* sf = reinterpret_cast<const unsigned*>(SF + (size_t)e * DN_SF + nt * 64) + (lane & 15);
     const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
@@ -5694,8 +5696,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
         for (int m = 0; m < M; ++m) {
           if (slot[m] < 0) continue;  // uniform across the warp
           const uint2* xr = reinterpret_cast<const uint2*>(act + ((size_t)m * (TOPK + 1) + slot[m]) * I) + (lane & 1);
-          const uint2 x0 = in[i] ? __ldg(xr + kt * 4) : make_uint2(0u, 0u);
-          const uint2 x1 = in[i] ? __ldg(xr + kt * 4 + 2) : make_uint2(0u, 0u);
+          const uint2 x0 = in[i] ? xr[kt * 4] : make_uint2(0u, 0u);
+          const uint2 x1 = in[i] ? xr[kt * 4 + 2] : make_uint2(0u, 0u);
           fp4_tile_fma(wv[i], x0, x1, sc[i], sbase, gp, acc[m]);
         }
       }
@@ -5724,12 +5726,12 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     __threadfence();
   }
   prev = __shfl_sync(0xffffffffu, prev, 0);
-  const unsigned arrivals = (unsigned)__ldg(groups) * DN_SPLITS + 64 / WARPS;
+  const unsigned arrivals = (unsigned)*groups * DN_SPLITS + 64 / WARPS;
   if (prev != arrivals - 1) return;
   __syncwarp();
   __threadfence();
   for (int m = 0; m < M; ++m) {
-    const float gate = __ldg(sg + m);
+    const float gate = sg[m];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const int r = nt * 64 + lane + 32 * h;
@@ -5738,7 +5740,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
         float y = 0.f;
 #pragma unroll
         for (int q = 0; q < DN_SPLITS; ++q) y += __ldcg(partial + (((size_t)m * TOPK + s) * DN_SPLITS + q) * H + r);
-        total += __ldg(weights + m * TOPK + s) * y;
+        total += weights[m * TOPK + s] * y;
       }
       out[(size_t)m * H + r] = gate == 0.f ? __float2bfloat16(total)
                                            : __double2bfloat16(fma((double)gate, __ldcg(shared_rows + (size_t)m * H + r), (double)total));
@@ -5902,8 +5904,8 @@ const F9_SHARED_BF16_M1: [(&str, &str); 7] = [
      "      const unsigned char* const w[2] = {Ws + (size_t)v * 2 * H, Ws + (size_t)(I + v) * 2 * H};
       double d[2];
       bf16_dot<2, H>(w, xs, lane, d);"),
-    ("               const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,",
-     "               const unsigned char* __restrict__ Ws, const float* __restrict__ sg,"),
+    ("               const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* sg,",
+     "               const unsigned char* __restrict__ Ws, const float* sg,"),
     (F9_MX8_DN_PREFETCH, F9_BF16_DN_PREFETCH),
     ("    const unsigned char* const w[1] = {Ws + (size_t)v * I};
     const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};
@@ -5926,8 +5928,8 @@ const F9_SHARED_BF16_ROWS: [(&str, &str); 6] = [
      "      const unsigned char* const w[2] = {Ws + (size_t)v * 2 * H, Ws + (size_t)(I + v) * 2 * H};
       double d[2][M];
       bf16_dot_rows<2, M, H>(w, xs, lane, d);"),
-    ("     const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,",
-     "     const unsigned char* __restrict__ Ws, const float* __restrict__ sg,"),
+    ("     const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* sg,",
+     "     const unsigned char* __restrict__ Ws, const float* sg,"),
     (F9_MX8_DN_PREFETCH, F9_BF16_DN_PREFETCH),
     ("    const unsigned char* const w[1] = {Ws + (size_t)v * I};
     const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};

@@ -60,15 +60,16 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// code into a function both forms share; the other two are unchanged. SHA-1430 plans
 /// and generates Flash Next's one-pass mixer. SHA-775 changes only Flash Next's source (its QSA indexer ring with a slot count
 /// of its own, which QSA prefill indexes too: R slots and the same sums without a width, its index RoPE with both products'
-/// rounding written out, as QSA prefill's, and the HyperConnection up's step inputs as plain pointers). The digests are the
+/// rounding written out, as QSA prefill's, and the HyperConnection up's step inputs as plain pointers). SHA-1466 makes the
+/// waiting kernels of every config read step data through plain pointers and loads; no plan changes. The digests are the
 /// first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
-        ("configs/inkling-2-mini.json", "4bb5b83381a32851", "07588dcc28804663"),
-        ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
-        ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "c7831f3bdf9c0e45", "07bfff07f6f0f23f"),
+        ("configs/inkling-2-mini.json", "24fd81d123aa810b", "07588dcc28804663"),
+        ("configs/llama-3.1-8b.json", "49adf2582b2c7199", "38dd66a92c46ab05"),
+        ("configs/qwen3-30b-a3b.json", "9a523785302552ea", "8952eb435e5c9855"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "f3c09f0c73528a62", "07bfff07f6f0f23f"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();

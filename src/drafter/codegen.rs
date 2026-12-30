@@ -5,9 +5,9 @@
 //! position t in slot t mod ring. Kernels read positions from device memory, so one captured graph
 //! serves every pass. BF16 rounding follows vLLM's served kernels (design D11).
 //!
-//! Only weights are `const T* __restrict__`: ptxas may move a load through such a parameter above
-//! `pdl_entry()`, where the kernel before may still be writing it (seen in the target's own kernels,
-//! `knowledge/playbooks/hyperconnection.md`).
+//! Only weights are `const T* __restrict__`: a load through such a parameter promises constant data, which the
+//! kernel before may still be writing (`knowledge/playbooks/hyperconnection.md`; `tests/pdl_inputs.rs` holds the
+//! target's kernels to the same rule).
 use super::plan::{DrafterPlan, ATTN_KEY_TILE, ATTN_THREADS, TOPK_PER_THREAD, TOPK_THREADS};
 use super::{MAX_BLOCK_ROWS, MAX_DRAFTS};
 use crate::codegen::{fill, gemm_source, pdl_kernels, source_digest, staged_width_source, Generated, GemmOut, KernelEntry, PRELUDE, SILU_MUL};
@@ -690,7 +690,7 @@ pub fn generate(p: &DrafterPlan, t: &Target) -> Generated {
     };
     for g in &p.gemvs {
         let entry = gemv_entry(&g.linear, g.rows);
-        src += &written_input(staged_width_source(&entry, g, None, g.staging), "x");
+        src += &staged_width_source(&entry, g, None, g.staging);
         add(entry, [g.grid, 1, 1], g.warps_per_block * 32, g.smem_bytes, GEMV_ARGS);
     }
     for g in &p.context_gemms {
