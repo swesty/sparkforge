@@ -1483,8 +1483,9 @@ mod device {
         });
     }
 
-    /// A table read that fails before the step runs leaves the sequence where it was: the same decode then
-    /// gives what an uninterrupted sequence gives. The engine's capacity is its memory's.
+    /// A table read that fails before the step runs leaves the sequence where it was: the same position is
+    /// still the next one. (The checkpoint refuses a file that changed, so this read can't succeed again.)
+    /// The engine's capacity is its memory's.
     #[test]
     fn a_failed_table_read_does_not_advance_the_step_engine() {
         use sparkforge::{engine::steps::FlashNextSteps, load_plan::PleReader, serve::StepEngine};
@@ -1499,16 +1500,16 @@ mod device {
 
             let (first, token) = (&prompt[..20], prompt[20]);
             steps.prefill(first).unwrap();
-            let want = (steps.decode(20, token, true).unwrap(), steps.logits().unwrap());
-            steps.prefill(first).unwrap();
-            // This test's own checkpoint, emptied and then written back.
-            let files: Vec<_> = std::fs::read_dir(setup.dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
-                .map(|p| (std::fs::read(&p).unwrap(), p)).collect();
-            files.iter().for_each(|(_, p)| std::fs::write(p, []).unwrap());
-            assert!(steps.decode(20, token, true).is_err(), "the table could not be read");
-            files.iter().for_each(|(bytes, p)| std::fs::write(p, bytes).unwrap());
-            let got = (steps.decode(20, token, true).unwrap(), steps.logits().unwrap());
-            assert!(got == want, "the retried step differs from an uninterrupted one");
+            // This test's own checkpoint, which holds the table.
+            for file in std::fs::read_dir(setup.dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "safetensors")) {
+                std::fs::write(file, []).unwrap();
+            }
+            for _ in 0..2 {
+                let read = steps.decode(20, token, true).unwrap_err().to_string();
+                assert!(!read.contains("a step at position"), "the failed step was counted: {read}");
+            }
+            let skipped = steps.decode(21, token, true).unwrap_err().to_string();
+            assert!(skipped.contains("a step at position 21 after 20 tokens"), "{skipped}");
         });
     }
 }
