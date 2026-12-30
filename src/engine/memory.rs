@@ -16,6 +16,17 @@ pub fn gather_bytes(table: &PleTable, chunk: Option<&ChunkPlan>) -> Result<u64> 
         .context("disk PLE workspace overflows")
 }
 
+/// Positions a speculative arena holds for `capacity` committed ones (`drafts + 1` provisional ones
+/// past them, parent design decision 8), and the drafts a round.
+fn round_room(program: &DecodeProgram<'_>, capacity: u32) -> Result<(u32, u32)> {
+    let drafts = program.plan.mtp.as_ref().context("speculative memory needs the MTP layer planned (--mtp)")?.drafts;
+    let room = capacity
+        .checked_add(drafts + 1)
+        .filter(|&room| room <= program.plan.model.max_pos)
+        .with_context(|| format!("{capacity} positions and {} provisional ones exceed max_position_embeddings {}", drafts + 1, program.plan.model.max_pos))?;
+    Ok((room, drafts))
+}
+
 pub struct DecodeMemory {
     arena: Arena,
     chunk: Option<ChunkPlan>,
@@ -89,6 +100,46 @@ impl DecodeMemory {
         })
     }
 
+    /// Memory for speculative decode with `drafts` drafts a round (task 2.2; spec weight-loading):
+    /// `bound` is [`DecodeProgram::bind_speculation`], so the arena holds the MTP layer's KV and indexer
+    /// caches and its widened norms (D11). The PLE table is resident (D5); the arena has
+    /// `drafts + 2` recurrent state slots (slot 0 and one per verify row, D3) and every cache and
+    /// ring `drafts + 1` provisional positions past `capacity` (parent design decision 8). The
+    /// weights are the plain decode load's, so the bytes copied are the same with and without
+    /// `--mtp`.
+    pub fn prepare_round(
+        program: &DecodeProgram<'_>,
+        bound: &BoundDecode<'_>,
+        checkpoint: &Checkpoint,
+        capacity: u32,
+    ) -> Result<Self> {
+        let (room, drafts) = round_room(program, capacity)?;
+        Self::prepare(program, bound, checkpoint, PleMode::Resident, room, drafts + 2, None)
+    }
+
+    /// [`Self::prepare_round`] with the prompt in chunks (task 5.5; design D7): the total also covers
+    /// the chunk's own buffers, its PLE gather on the host, and the buffers the MTP prefill reads a
+    /// prompt of `prompt` tokens' final streams from ([`super::chunk::StreamsOut::bytes`]).
+    pub fn prepare_round_chunked(
+        program: &DecodeProgram<'_>,
+        bound: &BoundDecode<'_>,
+        checkpoint: &Checkpoint,
+        capacity: u32,
+        chunk: ChunkPlan,
+        prompt: u32,
+    ) -> Result<Self> {
+        let streams = super::chunk::StreamsOut::bytes(program, &chunk, prompt)?;
+        let (room, drafts) = round_room(program, capacity)?;
+        let mut memory = Self::prepare(program, bound, checkpoint, PleMode::Resident, room, drafts + 2, Some(chunk))?;
+        let gather = gather_bytes(&memory.weights.ple_table, memory.chunk.as_ref())?;
+        memory.overhead = memory
+            .overhead
+            .checked_add(gather)
+            .and_then(|o| o.checked_add(streams))
+            .context("speculative memory plus prompt chunks overflows")?;
+        Ok(memory)
+    }
+
     pub fn arena(&self) -> &Arena {
         &self.arena
     }
@@ -108,16 +159,15 @@ impl DecodeMemory {
     /// The guard must run before opening the CUDA context. A chunk plan with missing kernels is
     /// refused, because their scratch is not in the total.
     pub fn admit(&self) -> Result<Admission> {
+        self.admit_in(&weights::admission_lock()?, weights::mem_available)
+    }
+
+    /// [`Self::admit`] with the lock file and the MemAvailable reading given (a test seam).
+    pub fn admit_in(&self, lock: &std::path::Path, mem: impl Fn() -> Option<u64>) -> Result<Admission> {
         if let Some(chunk) = &self.chunk {
             chunk.require_complete()?;
         }
-        weights::admit(
-            &weights::admission_lock()?,
-            self.weights.bytes,
-            self.overhead,
-            weights::mem_available,
-            weights::ADMISSION_WAIT,
-        )
+        weights::admit(lock, self.weights.bytes, self.overhead, mem, weights::ADMISSION_WAIT)
     }
 
     #[cfg(feature = "cuda")]

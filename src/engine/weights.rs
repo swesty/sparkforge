@@ -1,6 +1,6 @@
-//! Replace individual MXFP8 projections with the row stacks read by the decode kernels, and a BF16
-//! matrix bound in the 12-bit form with its packed rows and tables.
-use super::{binding::Buffer, program::Stage};
+//! Replace individual MXFP8 projections (BF16 in the MTP layer) with the row stacks read by the
+//! decode kernels, and a BF16 matrix bound in the 12-bit form with its packed rows and tables.
+use super::{binding::Buffer, program::{MtpPart, Stage}};
 use crate::bf12::Layout;
 use crate::load_plan::{self, LoadPlan, Piece};
 use crate::weights::Checkpoint;
@@ -51,6 +51,7 @@ pub fn assemble(
         }
     }
     let mut in_12_bits = BTreeSet::new();
+    let mut stacked = BTreeSet::new();
     for binding in &packed {
         let Buffer::Packed(stage, name) = binding else {
             unreachable!()
@@ -85,26 +86,34 @@ pub fn assemble(
         let (stack, leaf) = name
             .split_once('.')
             .context("packed projection needs a tensor suffix")?;
+        let dest = binding
+            .checkpoint_name()
+            .context("packed projection needs a module")?;
+        // The MTP layer binds the same stack at each of its widths.
+        if !stacked.insert(dest.clone()) {
+            continue;
+        }
         let members: &[&str] = match (stage, stack) {
             (Stage::Gdn { .. }, "in_proj") => {
                 &["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"]
             }
-            (Stage::Qsa { .. }, "in_proj") => {
+            (Stage::Qsa { .. } | Stage::Mtp { part: MtpPart::Qsa, .. }, "in_proj") => {
                 &["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"]
             }
-            (Stage::Moe { .. }, "shared_gate_up") => {
+            (Stage::Moe { .. } | Stage::Mtp { part: MtpPart::Moe, .. }, "shared_gate_up") => {
                 &["shared_expert.gate_proj", "shared_expert.up_proj"]
             }
             _ => anyhow::bail!("unknown packed projection {stage:?} {name}"),
         };
-        let dtype = match leaf {
-            "weight" => "F8_E4M3",
-            "weight_scale" => "U8",
+        // The target's stacks are MXFP8; the MTP layer's are BF16 (design D9), read by its BF16
+        // GEMV and by F9's BF16 shared expert (D10).
+        let dtype = match (stage, leaf) {
+            (Stage::Mtp { .. }, "weight") => "BF16",
+            (_, "weight") => "F8_E4M3",
+            (Stage::Mtp { .. }, _) => anyhow::bail!("the MTP layer's BF16 stack {name} has no scales"),
+            (_, "weight_scale") => "U8",
             _ => anyhow::bail!("unknown packed projection component {name}"),
         };
-        let dest = binding
-            .checkpoint_name()
-            .context("packed projection needs a module")?;
         ensure!(
             !by_name.contains_key(&dest),
             "packed projection conflicts with {dest}"
