@@ -234,6 +234,7 @@ spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
 | one mixer, the option as built at `07edfd9`, one run each | 8.90 ms | 7.12 ms | measured: probes:runs/2026-12-28-SHA-1380-option-off-16k and `-option-on-16k-rerun` |
 | memory floor of a mixer at 262.6 GB/s | 5.80 ms | 4.52 ms | arithmetic |
 | whole prefill, 10 alternating pairs | about 3.03 s | 136.2 ms less (median), faster in all 10 | measured: probes:SHA-1380-hc-one-pass/judge.txt |
+| cold 16K prompt to the first token, at `777fcc3` | 2,893 ms | 2,763 and 2,753 ms | measured: probes:runs/2026-12-30-SHA-1430-ttft-exact-1, `-one-2`, `-one-3` |
 | KL divergence from decode, median over 256 prompt positions | 2.33e-3 | 1.80e-3 | measured: `judge.txt` |
 | top-1 token equal to decode's | 235 of 256 | 240 of 256 | measured: `judge.txt` |
 
@@ -248,7 +249,7 @@ spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
 
 - **That rules out a drop as large as the limits, not every drop.** Answers also change from run to run in either version: asked
   again, 12 of 30 (exact) and 9 of 30 (one pass) were the same text, and copies of a question asked back to back differ too
-  (measured: the same directory). The cause is unverified; the prefill MoE `down` adds BF16 values with atomics, in no fixed order.
+  (measured: the same directory). The cause is unverified; the prefill MoE `down` adds BF16 values with atomics, in no fixed order (SHA-1477).
 - **An earlier test, on 256 positions, failed one of four rules fixed before the run.** The rule asked that the two prefills differ from each other by no more
   than the shipped one differs from decode, as median rms logit difference: 0.2470 against 0.2136. The other three rules passed:
   distance from decode, top-1 agreement and time.
