@@ -19,6 +19,9 @@ const OTHERS: [&str; 3] = ["configs/llama-3.1-8b.json", "configs/qwen3-30b-a3b.j
 /// each load site uses.
 const CONSTANT_POINTERS: [&str; 10] = ["gscale", "gs", "sfg", "sfu", "sf", "S", "table", "range", "escapes", "experts"];
 
+/// The weight parameters a local pointer with one of those names may be made from.
+const WEIGHT_BASES: [&str; 11] = ["SF", "gscale", "sfg", "Td", "Ti", "Ed", "Ei", "table_down", "table_inject", "escapes_down", "escapes_inject"];
+
 fn spec(config: &str) -> ModelSpec { ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap() }
 
 /// Flash Next with every verify width, or with the MTP round's kernels (which are generated for one width).
@@ -42,6 +45,10 @@ fn params(src: &str, entry: &str) -> Vec<String> {
 
 fn declared_constant(param: &str) -> bool { param.starts_with("const ") && param.contains("__restrict__") }
 
+fn constant_name(param: &str) -> bool {
+    param.starts_with("const ") && CONSTANT_POINTERS.contains(&param.rsplit([' ', '*']).next().unwrap())
+}
+
 /// Whether nothing in a step or round writes `buffer`: checkpoint weights, and the tables the engine fills once
 /// before it launches a graph.
 fn constant(buffer: &Buffer) -> bool {
@@ -54,13 +61,13 @@ fn constant(buffer: &Buffer) -> bool {
     }
 }
 
-/// Every step input of a waiting launch that its kernel declares constant.
+/// Every step input of a waiting launch that its kernel declares constant, or takes under a name `__ldg` may load through.
 fn constant_step_inputs(src: &str, lists: &[BoundDecode]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for l in lists.iter().flat_map(|b| &b.launches).filter(|l| l.pdl && l.kernel.status == "generated") {
         let ps = params(src, &l.kernel.entry);
         assert_eq!(ps.len(), l.args.len(), "{}: {ps:?}", l.kernel.entry);
-        for (p, buffer) in ps.iter().zip(&l.args).filter(|(p, b)| declared_constant(p) && !constant(b)) {
+        for (p, buffer) in ps.iter().zip(&l.args).filter(|(p, b)| (declared_constant(p) || constant_name(p)) && !constant(b)) {
             found.insert(format!("{} `{p}` <- {buffer:?}", l.kernel.entry));
         }
     }
@@ -97,17 +104,34 @@ fn no_waiting_launch_declares_a_step_input_constant() {
     }
 }
 
-/// The names `__ldg` loads through, in `src` without the bodies of the kernels that do not wait.
-fn ldg_pointers(src: &str, g: &Generated) -> BTreeSet<String> {
+/// `src` without comments and without the bodies of the kernels that do not wait.
+fn waiting_code(src: &str, g: &Generated) -> String {
     let mut code = codegen::strip_comments(src);
     for k in g.kernels.iter().filter(|k| k.status == "generated" && !g.pdl.contains(&k.entry)) {
         let Some(body) = codegen::kernel_body(src, &k.entry) else { continue };
         let at = body.as_ptr() as usize - src.as_ptr() as usize;
         code.replace_range(at..at + body.len(), &" ".repeat(body.len()));
     }
+    code
+}
+
+/// The names `__ldg` loads through.
+fn ldg_pointers(code: &str) -> BTreeSet<String> {
     code.match_indices("__ldg(").map(|(i, call)| {
         let arg = code[i + call.len()..].trim_start_matches(|c: char| !(c.is_alphabetic() || c == '_'));
         arg.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap().to_string()
+    }).collect()
+}
+
+/// Local pointers that carry a name from `CONSTANT_POINTERS` but are not made from a weight parameter.
+fn renamed_step_data(code: &str) -> Vec<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    code.split([';', '{', '}']).filter_map(|statement| {
+        let (left, value) = statement.split_once('=')?;
+        let (kind, name) = left.trim().rsplit_once(|c: char| !word(c))?;
+        let pointer = kind.trim_end().trim_end_matches("const").trim_end().ends_with('*');
+        let from_weights = value.split(|c: char| !word(c)).any(|w| WEIGHT_BASES.contains(&w));
+        (pointer && CONSTANT_POINTERS.contains(&name) && !from_weights).then(|| statement.trim().to_string())
     }).collect()
 }
 
@@ -115,16 +139,24 @@ fn ldg_pointers(src: &str, g: &Generated) -> BTreeSet<String> {
 /// attention kernels read the K/V rows an earlier kernel of the step appended through one.
 #[test]
 fn waiting_kernels_use_ldg_only_on_weights() {
-    let [flash, flash16, mtp] = [(Bf16Storage::Auto, false), (Bf16Storage::Checkpoint, false), (Bf16Storage::Auto, true)].map(|(s, m)| flash_next(s, m).1);
+    let [flash, flash16, mtp, mtp16] = [(Bf16Storage::Auto, false), (Bf16Storage::Checkpoint, false), (Bf16Storage::Auto, true), (Bf16Storage::Checkpoint, true)]
+        .map(|(s, m)| flash_next(s, m).1);
     let others = OTHERS.map(other);
-    for g in [&flash, &flash16, &mtp].into_iter().chain(&others) {
-        let src = &g.files[0].1;
-        let other: Vec<String> = ldg_pointers(src, g).into_iter().filter(|p| !CONSTANT_POINTERS.contains(&p.as_str())).collect();
+    for g in [&flash, &flash16, &mtp, &mtp16].into_iter().chain(&others) {
+        let code = waiting_code(&g.files[0].1, g);
+        let other: Vec<String> = ldg_pointers(&code).into_iter().filter(|p| !CONSTANT_POINTERS.contains(&p.as_str())).collect();
         assert!(other.is_empty(), "{}: {other:?}", g.arch);
+        assert_eq!(renamed_step_data(&code), Vec::<String>::new(), "{}", g.arch);
     }
-    let src = &flash.files[0].1;
-    let edited = src.replacen("a = p[0]; b = p[1];", "a = __ldg(p); b = __ldg(p + 1);", 1);
-    assert!(ldg_pointers(&edited, &flash).contains("p"), "the check sees a helper's load put back");
+    let edit = |g: &Generated, from: &str, to: &str| {
+        let src = &g.files[0].1;
+        assert!(src.contains(from), "{from}");
+        waiting_code(&src.replacen(from, to, 1), g)
+    };
+    assert!(ldg_pointers(&edit(&flash, "a = p[0]; b = p[1];", "a = __ldg(p); b = __ldg(p + 1);")).contains("p"), "the check sees a helper's load put back");
+    assert!(ldg_pointers(&edit(&mtp16, "const int e = ids[slot];", "const int e = __ldg(ids + slot);")).contains("ids"), "checkpoint storage with MTP is read");
+    let renamed = edit(&flash, "const int e = ids[slot];", "const int* experts = ids; const int e = __ldg(experts + slot);");
+    assert_eq!(renamed_step_data(&renamed), ["const int* experts = ids"], "the check sees step data under a weight's name");
 }
 
 /// The dense models' launches are not bound by `DecodeProgram`, so their waiting kernels are checked by parameter name.
