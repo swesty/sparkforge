@@ -583,7 +583,7 @@ pub fn layer_launches(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) 
         Launch { kernel: "moe_route_scatter", grid: [blocks, 1, 1], block: et },
         Launch { kernel: "gemm_moe_gate_up_fp4", grid: [g.inter / 64, tiles, 1], block: 256 },
         Launch { kernel: "gemm_moe_down_fp4", grid: g.down_grid(tiles), block: 256 },
-        Launch { kernel: "quant_mx8_rows_gate", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
+        Launch { kernel: "quant_mx8_fp4_rows_gate", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
         shared("gemm_shared_act", &l.shared_gate_up),
         shared("gemm_shared_down_gated", &l.shared_down),
     ]
@@ -743,7 +743,6 @@ pub const VLLM_ROUTED_BARS: &str = "vLLM b12x routed only: 1,766 ms real text (3
 pub struct LayerTimes {
     pub layer: u32,
     pub table_us: f64,
-    pub quant_us: f64,
     pub gate_up_us: f64,
     pub down_us: f64,
     pub routed_us: f64,
@@ -765,13 +764,13 @@ pub struct BenchSums {
     /// Layers summed, of the model's.
     pub layers: usize,
     pub of: u32,
-    /// The routed experts (quantizer, `gate_up`, `down`), per layer as timed.
+    /// The routed experts (`gate_up`, `down`), per layer as timed.
     pub routed_ms: f64,
     /// The router GEMM and the top-k, charged once per layer.
     pub router_ms: f64,
     /// The device route table, per layer as timed.
     pub routing_ms: f64,
-    /// The shared expert, charged once per layer.
+    /// The shared expert, whose first kernel also quantizes x for the routed experts, charged once per layer.
     pub shared_ms: f64,
     pub total_ms: f64,
 }
@@ -791,7 +790,7 @@ impl BenchSums {
     /// cover, and vLLM's bars beside the routed sum.
     pub fn line(&self, tokens: u32) -> String {
         let cover = if self.layers as u32 == self.of { format!("{} layers", self.layers) } else { format!("the sums cover {} of {} layers", self.layers, self.of) };
-        format!("MoE ms per {}K prefill ({cover}): routed {:.1} [{VLLM_ROUTED_BARS}], router {:.1} (GEMM + top-k), routing {:.1} (route table), shared {:.1}, total {:.1}",
+        format!("MoE ms per {}K prefill ({cover}): routed {:.1} [{VLLM_ROUTED_BARS}], router {:.1} (GEMM + top-k), routing {:.1} (route table), shared {:.1} (with x's quantizer for both experts), total {:.1}",
             tokens / 1024, self.routed_ms, self.router_ms, self.routing_ms, self.shared_ms, self.total_ms)
     }
 }
@@ -799,8 +798,8 @@ impl BenchSums {
 impl LayerTimes {
     /// One layer's bench row: the routed launch and its stages, and the route table.
     pub fn line(&self) -> String {
-        format!("layer {}: routed {:.2} ms (quant {:.2}, gate_up {:.2}, down {:.2}), route table {:.3} ms", self.layer, self.routed_us / 1e3,
-            self.quant_us / 1e3, self.gate_up_us / 1e3, self.down_us / 1e3, self.table_us / 1e3)
+        format!("layer {}: routed {:.2} ms (gate_up {:.2}, down {:.2}), route table {:.3} ms", self.layer, self.routed_us / 1e3,
+            self.gate_up_us / 1e3, self.down_us / 1e3, self.table_us / 1e3)
     }
 }
 
@@ -1328,7 +1327,7 @@ pub use device::{launch, layer, shared_seed, Activations, CheckedIds, DeviceRout
 /// The bench's single stages of [`layer`], unchecked: for `verify --bench`, after a layer call passed
 /// on the same buffers.
 #[cfg(feature = "cuda")]
-pub(crate) use device::{gemm_launch as bench_gemm, shared as bench_shared, shared_act, shared_down, shared_quant};
+pub(crate) use device::{gemm_launch as bench_gemm, shared as bench_shared, shared_act, shared_down, separate_quantizers, shared_quant};
 
 #[cfg(feature = "cuda")]
 mod device {
@@ -1699,6 +1698,11 @@ mod device {
         /// The whole layer: quant, gate_up, down, and in ordered mode the combine.
         pub fn run(&mut self) -> Result<()> {
             self.quant()?;
+            self.run_quantized()
+        }
+
+        /// [`Grouped::run`] on a `q` that already holds x's rows: [`layer`]'s first shared launch writes them.
+        pub fn run_quantized(&mut self) -> Result<()> {
             self.gate_up()?;
             self.down()?;
             if self.mode == Combine::Ordered {
@@ -1727,7 +1731,7 @@ mod device {
         pub shared_x_scales: CudaSlice<u8>,
         pub shared_act_values: CudaSlice<u8>,
         pub shared_act_scales: CudaSlice<u8>,
-        /// The grouped stage's quantized rows and sorted intermediate, and in ordered mode its f32
+        /// x's NVFP4 rows, the grouped stage's sorted intermediate, and in ordered mode its f32
         /// sorted `down` rows.
         pub q: CudaSlice<u8>,
         pub inter: CudaSlice<u8>,
@@ -1804,7 +1808,7 @@ mod device {
             Ok(Self {
                 act: Mx8Gemm::with_epilogue(p, g, e, "shared_gate_up", Mx8Epilogue::Activation)?,
                 gated: Mx8Gemm::with_epilogue(p, g, e, "shared_down", Mx8Epilogue::Gated)?,
-                quant: e.func("quant_mx8_rows_gate").context("quant_mx8_rows_gate is not loaded")?,
+                quant: e.func("quant_mx8_fp4_rows_gate").context("quant_mx8_fp4_rows_gate is not loaded")?,
                 gate_up: Mx8Gemm::new(p, g, e, "shared_gate_up")?,
                 down: Mx8Gemm::new(p, g, e, "shared_down")?,
             })
@@ -1836,9 +1840,9 @@ mod device {
     }
 
     /// One MoE layer at prefill for `tokens` tokens of `x` (BF16 `[T][H]`), written into `acc` (BF16
-    /// `[T][H]`, whatever it held): router GEMM, top-k, route table, shared expert and its gated
-    /// write, then the grouped quantizer, `gate_up` and `down` (and in ordered mode the slot-order
-    /// combine). Every check runs before the first launch (kernel-codegen "The MoE prefill layer
+    /// `[T][H]`, whatever it held): router GEMM, top-k, route table, x's quantizer for both
+    /// kinds of expert, the shared expert and its gated write, then `gate_up` and `down` (and in ordered
+    /// mode the slot-order combine). Every check runs before the first launch (kernel-codegen "The MoE prefill layer
     /// launches through one checked call").
     #[allow(clippy::too_many_arguments)]
     pub fn layer(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, sk: &SharedKernels, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
@@ -1858,7 +1862,7 @@ mod device {
         // The routed experts add into it.
         let routes = scratch.routes.as_ref().expect("built above");
         let mut a = Activations { x, q: &mut scratch.q, inter: &mut scratch.inter, acc, down_rows: scratch.down_rows.as_mut() };
-        Grouped::bind(e, g, w.experts, tokens, routes, &mut a, mode)?.run()
+        Grouped::bind(e, g, w.experts, tokens, routes, &mut a, mode)?.run_quantized()
     }
 
     /// The seed a layer call's routed rows add into: the shared expert's gated BF16 output for
@@ -1914,13 +1918,14 @@ mod device {
         shared_down(e, sk, w, tokens, scratch, acc)
     }
 
-    /// `quant_mx8_rows_gate`: x to MXFP8, and each token's gate.
+    /// `quant_mx8_fp4_rows_gate`: x to MXFP8 for the shared expert and to NVFP4 for the routed ones, and each token's gate.
     pub(crate) fn shared_quant(e: &Engine, sk: &SharedKernels, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32, scratch: &mut MoePrefillScratch) -> Result<()> {
         let t = i32::try_from(tokens)?;
         let cfg = LaunchConfig { grid_dim: (tokens.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: `preflight` checked x, the gate row and the scratch for `tokens` rows of H.
+        let [.., input_scale] = w.experts.bufs;
+        // SAFETY: `preflight` checked x, the gate row, the experts' scales and the scratch for `tokens` rows of H.
         unsafe { e.stream().launch_builder(sk.quant).arg(x).arg(w.gate).arg(&mut scratch.shared_x_values).arg(&mut scratch.shared_x_scales)
-            .arg(&mut scratch.shared_gates).arg(&t).launch(cfg)? };
+            .arg(&mut scratch.shared_gates).arg(input_scale).arg(&mut scratch.q).arg(&t).launch(cfg)? };
         Ok(())
     }
 
@@ -1951,6 +1956,19 @@ mod device {
         /// BF16 `[T][H]`: down's output, then the same times each token's gate.
         pub out: CudaSlice<u16>,
         pub gated: CudaSlice<u16>,
+    }
+
+    /// The two separate quantizers that `quant_mx8_fp4_rows_gate` does the work of, into the same buffers: the
+    /// checks' reference for it.
+    pub(crate) fn separate_quantizers(e: &Engine, sk: &SharedKernels, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32, scratch: &mut MoePrefillScratch) -> Result<()> {
+        let (s, t) = (e.stream(), i32::try_from(tokens)?);
+        mx8_quantize(s, &sk.gate_up, &x.as_view(), &mut scratch.shared_x_values.as_view_mut(), &mut scratch.shared_x_scales.as_view_mut(), tokens as usize)?;
+        let quant = e.func("quant_fp4_rows").context("quant_fp4_rows is not loaded")?;
+        let sm = u32::try_from(e.ctx().attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)?;
+        let [.., input_scale] = w.experts.bufs;
+        // SAFETY: x and the scratch hold `tokens` rows of H, as the caller's merged launch needed too.
+        unsafe { s.launch_builder(quant).arg(x).arg(input_scale).arg(&mut scratch.q).arg(&t).launch(cfg([8 * sm, 1, 1], 0))? };
+        Ok(())
     }
 
     impl SharedSteps {

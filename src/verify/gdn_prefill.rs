@@ -3,15 +3,18 @@
 //! crafted tokens. An error is taken over the head's largest value, because the blocked form's
 //! errors follow the head's largest state and not each element.
 use super::moe_prefill::par_map;
+use super::mx8_rows::{exact, Mx8Rows};
 use super::{cfg, kernel, state_drift, time_us_cold, to_f32, Ctx};
+use crate::codegen::GDN_PREFILL_MX8_KERNEL;
 use crate::fp4::Rng;
 use crate::gdn::{same_bits, Chunk, Params, Shape};
 use crate::gdn_prefill::{GdnChunk, GdnPrefill, GdnWeights};
 use crate::hc::f2bf;
-use crate::input_prefill::Span;
+use crate::input_prefill::{Rows, Span};
 use crate::moe_prefill::MEASURED_DRAM_GBS;
 use anyhow::{Context, Result};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg};
+use std::cell::Cell;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
@@ -80,12 +83,21 @@ fn chunk(sh: &Shape, kind: Kind, tokens: usize, seed: u64) -> Chunk {
 }
 
 /// What a chunk leaves behind. `clean` is false if a call wrote past its last row.
-#[derive(PartialEq)]
 struct Out {
     y: Vec<u16>,
     conv: Vec<u16>,
     state: Vec<f32>,
     clean: bool,
+}
+
+/// Both forms of the kernel, and what the MXFP8 one's runs showed: every chunk goes through both.
+struct Forms<'a> {
+    run: GdnPrefill<'a>,
+    chunks: Cell<usize>,
+    /// Bytes of the MXFP8 form's output that differ from the host quantizer of the BF16 form's.
+    bytes: Cell<usize>,
+    /// Chunks whose states differ between the forms.
+    states: Cell<usize>,
 }
 
 /// One chunk's operands on the device; `y` has one row more than the chunk.
@@ -115,12 +127,13 @@ impl Device {
         };
         let [conv, a_log, dt_bias, norm] = [0, 1, 2, 3].map(|i| span(s, &self.weights[i]));
         (GdnWeights { conv, a_log, dt_bias, norm },
-            GdnChunk { projection: from(&self.rows, sh.in_rows()), conv_state: span(s, &self.conv), conv_tail: span(s, &self.tail), state: span(s, &self.state), y: from(&self.y, sh.vd()) })
+            GdnChunk { projection: from(&self.rows, sh.in_rows()), conv_state: span(s, &self.conv), conv_tail: span(s, &self.tail), state: span(s, &self.state), y: Rows::Bf16(from(&self.y, sh.vd())) })
     }
 }
 
-/// Runs `c` in the parts that end at `ends`.
-fn launch(run: &GdnPrefill, s: &Arc<CudaStream>, c: &Chunk, ends: &[usize]) -> Result<Out> {
+/// Runs `c` in the parts that end at `ends`, through both forms of the kernel, and returns the BF16 one's outputs.
+fn launch(forms: &Forms, s: &Arc<CudaStream>, c: &Chunk, ends: &[usize]) -> Result<Out> {
+    let run = &forms.run;
     let mut d = Device::new(s, c)?;
     let (mut at, mut clean) = (0, true);
     for &end in ends {
@@ -134,7 +147,25 @@ fn launch(run: &GdnPrefill, s: &Arc<CudaStream>, c: &Chunk, ends: &[usize]) -> R
     }
     let mut y = s.memcpy_dtov(&d.y)?;
     y.truncate(c.tokens() * c.shape.vd());
-    Ok(Out { y, conv: s.memcpy_dtov(&d.conv)?, state: s.memcpy_dtov(&d.state)?, clean })
+    let out = Out { y, conv: s.memcpy_dtov(&d.conv)?, state: s.memcpy_dtov(&d.state)?, clean };
+
+    let (mut q, vd) = (Device::new(s, c)?, c.shape.vd());
+    let rows = Mx8Rows::new(s, c.tokens() + 1, vd)?;
+    let (mut at, mut differ) = (0, 0);
+    for &end in ends {
+        s.memcpy_htod(&vec![POISON; c.conv.len()], &mut q.tail)?;
+        let (w, x) = q.part(s, &c.shape, at);
+        // SAFETY: as above.
+        unsafe { run.run(&w, &GdnChunk { y: rows.from(s, at), ..x }, (end - at) as u32)? };
+        // Every row so far, because a part must also leave the ones before it alone.
+        differ += rows.differ(s, &out.y[..end * vd])?;
+        at = end;
+    }
+    let states = s.memcpy_dtov(&q.conv)? == out.conv && same_bits(&s.memcpy_dtov(&q.state)?, &out.state);
+    forms.chunks.set(forms.chunks.get() + 1);
+    forms.bytes.set(forms.bytes.get() + differ);
+    forms.states.set(forms.states.get() + usize::from(!states));
+    Ok(out)
 }
 
 /// Errors of a chunk, the worst over its heads.
@@ -284,7 +315,8 @@ impl Ctx<'_> {
     pub(super) fn gdn_prefill(&mut self) -> Result<()> {
         let (p, g, e) = (self.p, self.g, self.e);
         let (Some(plan), Some(d)) = (p.gdn_prefill.as_ref(), p.gdn.as_ref()) else { return Ok(()) };
-        let run = GdnPrefill::new(p, g, e).context("the plan has a Gated DeltaNet prefill, but gdn_prefill cannot run")?;
+        let run = Forms { run: GdnPrefill::new(p, g, e).context("the plan has a Gated DeltaNet prefill, but its kernels cannot run")?,
+            chunks: Cell::new(0), bytes: Cell::new(0), states: Cell::new(0) };
         let s = e.stream().clone();
         let eps = p.model.rms_eps;
         let sh = Shape { key_heads: d.key_heads as usize, value_heads: d.value_heads as usize, key_head_dim: d.key_head_dim as usize, value_head_dim: d.value_head_dim as usize };
@@ -333,26 +365,36 @@ impl Ctx<'_> {
         if longest >= 100 {
             worst = worst.max(self.gdn_against_decode(&run, &sh)?);
         }
+        let (bytes, states) = (run.bytes.get(), run.states.get());
+        let folded = exact(bytes + states);
+        self.push(GDN_PREFILL_MX8_KERNEL, format!("each of the {} chunks above: {bytes} bytes differ from the host quantizer of {ROW}'s output, {states} chunks' states from its states", run.chunks.get()), folded, None, 0.0);
         if self.o.bench {
             let c = chunk(&sh, Kind::Uniform, longest, self.rng.next_u64());
             let dev = Device::new(&s, &c)?;
             let (w, x) = dev.part(&s, &sh, 0);
             // SAFETY: the ranges are `dev`'s live allocations.
-            let t = time_us_cold(&s, self.ev()?, || unsafe { run.run(&w, &x, plan.tokens) })?;
+            let t = time_us_cold(&s, self.ev()?, || unsafe { run.run.run(&w, &x, plan.tokens) })?;
+            let rows = Mx8Rows::new(&s, longest, sh.vd())?;
+            let q = GdnChunk { y: rows.from(&s, 0), ..x };
+            // SAFETY: as above.
+            let tq = time_us_cold(&s, self.ev()?, || unsafe { run.run.run(&w, &q, plan.tokens) })?;
             let bytes = (longest * (sh.in_rows() + sh.vd()) * 2) as f64 + 2.0 * plan.state_bytes as f64;
             let layers = p.model.hybrid.as_ref().map_or(0, |h| h.count(crate::config::LayerKind::LinearAttention));
             let (ms, floor) = (t.median / 1e3, bytes / MEASURED_DRAM_GBS / 1e6);
             self.push(ROW, format!("{longest} tok: bench, {ms:.2} ms a layer, {:.0} ms for {layers} layers; {:.0}% of the {floor:.2} ms floor at {MEASURED_DRAM_GBS} GB/s; {t}", ms * f64::from(layers),
                 100.0 * floor / ms), worst, Some(t.median), bytes);
+            let written = crate::mx8::rows_bytes(longest as u64, sh.vd() as u64) as f64;
+            self.push(GDN_PREFILL_MX8_KERNEL, format!("{longest} tok: bench, {:.2} ms a layer, {:.0} ms for {layers} layers; {tq}", tq.median / 1e3, tq.median / 1e3 * f64::from(layers)),
+                worst.max(folded), Some(tq.median), bytes - (longest * sh.vd() * 2) as f64 + written);
         }
         Ok(())
     }
 
     /// 100 tokens (or the plan's) split at a block's end, which gives the whole chunk's bits, and inside
     /// a block, which moves every later block and may differ by both runs' rounding (1/64 each).
-    fn gdn_split(&mut self, run: &GdnPrefill, sh: &Shape) -> Result<f64> {
+    fn gdn_split(&mut self, run: &Forms, sh: &Shape) -> Result<f64> {
         let s = self.e.stream().clone();
-        let tokens = 100.min(run.plan.tokens as usize);
+        let tokens = 100.min(run.run.plan.tokens as usize);
         let c = chunk(sh, Kind::Normal, tokens, self.rng.next_u64());
         let whole = launch(run, &s, &c, &[tokens])?;
         let mut worst = 0f64;
@@ -373,7 +415,7 @@ impl Ctx<'_> {
     /// Decode's kernels run 100 tokens one by one: `gemv_gdn_in_proj` projects random tokens and
     /// convolves them, then `gdn_recurrence`. The chunk gets the same raw projections, which the
     /// decode kernel leaves in the newest column of its convolution state and in its z, a and b rows.
-    fn gdn_against_decode(&mut self, run: &GdnPrefill, sh: &Shape) -> Result<f64> {
+    fn gdn_against_decode(&mut self, run: &Forms, sh: &Shape) -> Result<f64> {
         const TOKENS: usize = 100;
         let s = self.e.stream().clone();
         let gp = self.p.gemv.iter().find(|t| t.linear == "gdn_in_proj" && t.mxfp8).context("the Gated DeltaNet prefill plan needs an MXFP8 gdn_in_proj")?;
@@ -414,10 +456,10 @@ impl Ctx<'_> {
     /// Decode's crafted steps, each as a chunk of its own and as token 5 of a block; a decay to 0
     /// at token 3 with ordinary tokens after it; and the update that cancels a state's largest value,
     /// whose state may be off by 1/64 of the value before the update.
-    fn gdn_crafted(&mut self, run: &GdnPrefill, sh: &Shape, eps: f64) -> Result<f64> {
+    fn gdn_crafted(&mut self, run: &Forms, sh: &Shape, eps: f64) -> Result<f64> {
         let s = self.e.stream().clone();
         let all: Vec<usize> = (0..sh.value_heads).collect();
-        let longest = run.plan.tokens as usize;
+        let longest = run.run.plan.tokens as usize;
         let mut errs: Vec<(String, Errs)> = vec![];
         for e in edges() {
             for (at, tokens) in [(0, 1), (5, 16)] {

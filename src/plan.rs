@@ -445,16 +445,13 @@ pub struct GdnPrefillPlan {
 }
 
 impl GdnPrefillPlan {
-    /// Bytes of each buffer that only one GDN stage uses, for `tokens` tokens of a model `hidden` wide: the
-    /// projections' outputs and quantized inputs, and the convolution tail.
-    pub fn stage_bytes(&self, hidden: u32, tokens: u32) -> [(&'static str, u64); 5] {
+    /// Bytes of each buffer that only one GDN stage uses, for `tokens` tokens: the input projection's output,
+    /// the kernel's own in MXFP8, and the convolution tail.
+    pub fn stage_bytes(&self, tokens: u32) -> [(&'static str, u64); 3] {
         let t = u64::from(tokens);
-        let quantized = |k: u32| t * (u64::from(k) + u64::from(k) / crate::mx8::BLOCK as u64);
         [
-            ("quantized_input", quantized(hidden)),
             ("projection", t * u64::from(self.in_rows) * 2),
-            ("attention", t * u64::from(self.out_rows) * 2),
-            ("quantized_attention", quantized(self.out_rows)),
+            ("attention", crate::mx8::rows_bytes(t, u64::from(self.out_rows))),
             ("conv_tail", self.conv_state_bytes),
         ]
     }
@@ -1134,6 +1131,9 @@ pub struct HcPrefillPlan {
     /// [`Plan::with_hc_exact`] plans the other one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub one_pass: bool,
+    /// An MXFP8 GEMM reads the attention mixers' output (`gdn_in_proj` or `qsa_in_proj`), so `hc_prefill_up_mx8`,
+    /// which writes it quantized, is generated too.
+    pub quantize: bool,
 }
 
 /// One block of a mixer prefill product: `tokens` rows, `k` elements of K per step.
@@ -1177,7 +1177,7 @@ fn hc_one_pass_smem(tokens: u32, k: u32) -> u64 {
 
 /// The mixers' prefill plan, or None with a note that names what is missing. The tiles are the
 /// fastest measured at 16,384 tokens on spark-5 (probes SHA-1360-hc-prefill).
-fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: &mut Vec<String>) -> Option<HcPrefillPlan> {
+fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, quantize: bool, t: &Target, notes: &mut Vec<String>) -> Option<HcPrefillPlan> {
     let h = m.hybrid.as_ref()?;
     let (hidden, streams, lowrank) = (m.hidden, h.hc.streams, h.hc.lowrank);
     let mut missing: Vec<String> = vec![];
@@ -1218,7 +1218,7 @@ fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: 
     let tile = |threads: u32, smem: u64, blocks_per_sm: u32| HcPrefillTile { tokens: tile, k, stages, threads, smem_bytes: smem as u32, blocks_per_sm };
     Some(HcPrefillPlan {
         tokens, hidden, streams, lowrank, combine_blocks: HC_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
-        down: tile(down_threads, if one_pass { one_pass_smem } else { down_smem }, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass,
+        down: tile(down_threads, if one_pass { one_pass_smem } else { down_smem }, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass, quantize,
     })
 }
 
@@ -1285,15 +1285,12 @@ impl QsaPrefillPlan {
         ]
     }
 
-    /// Bytes of the projections' outputs and quantized inputs, for `tokens` tokens.
-    pub fn projection_bytes(&self, tokens: u32) -> [(&'static str, u64); 4] {
-        let (t, q) = (u64::from(tokens), u64::from(self.heads * self.head_dim));
-        let quantized = |k: u64| t * (k + k / crate::mx8::BLOCK as u64);
+    /// Bytes of the input projection's output and of the attention's, which is in MXFP8, for `tokens` tokens.
+    pub fn projection_bytes(&self, tokens: u32) -> [(&'static str, u64); 2] {
+        let t = u64::from(tokens);
         [
-            ("quantized_input", quantized(u64::from(self.hidden))),
             ("projection", t * u64::from(self.projection_width) * 2),
-            ("attention", t * q * 2),
-            ("quantized_attention", quantized(q)),
+            ("attention", crate::mx8::rows_bytes(t, u64::from(self.heads * self.head_dim))),
         ]
     }
 }
@@ -2942,7 +2939,8 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let mx8_gemm: Vec<Mx8GemmPlan> = ls.iter().filter_map(|l| plan_gemm_mx8(l, o.prefill_tokens, t)).collect();
     let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), &mx8_gemm, t, &mut notes);
     let input_prefill = plan_input_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
-    let hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)), t, &mut notes);
+    let hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)),
+        mx8_gemm.iter().any(|g| ["gdn_in_proj", "qsa_in_proj"].contains(&g.linear.as_str())), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     let gdn_widths: Vec<GdnWidth> = gdn.iter().flat_map(|d| verify_rows.iter().map(|&rows| plan_gdn_width(d, rows))).collect();
     if gdn.is_some() {

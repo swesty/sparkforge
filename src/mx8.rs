@@ -9,6 +9,11 @@ use anyhow::{ensure, Result};
 /// Inputs per UE8M0 scale.
 pub const BLOCK: usize = 32;
 
+/// Bytes of `rows` rows of `k` values in MXFP8: every row's values, then a scale byte per block.
+pub fn rows_bytes(rows: u64, k: u64) -> u64 {
+    rows * (k + k / BLOCK as u64)
+}
+
 /// Scale bytes every check covers: 2^-127 (an f32 subnormal) and 2^-126.
 pub const EDGE_SCALES: [u8; 2] = [0x00, 0x01];
 

@@ -223,7 +223,7 @@ fn flash_next_generates_the_layers_gemms_with_the_plans_launch() {
     // One block per BM x BN tile of the planned T, the tile's warps and shared memory.
     let (r, gu, dn) = (&l.router, &l.shared_gate_up, &l.shared_down);
     for (name, grid, warps, smem) in [("gemm_moe_router", r.grid(16_384), r.warps, r.smem_bytes), ("gemm_shared_gate_up", gu.grid(16_384), gu.warps, gu.smem_bytes),
-                                      ("gemm_shared_down", dn.grid(16_384), dn.warps, dn.smem_bytes), ("quant_mx8_rows_gate", 16_384 / 8, 8, 0),
+                                      ("gemm_shared_down", dn.grid(16_384), dn.warps, dn.smem_bytes), ("quant_mx8_fp4_rows_gate", 16_384 / 8, 8, 0),
                                       ("gemm_shared_act", gu.grid(16_384), gu.warps, gu.smem_bytes), ("gemm_shared_down_gated", dn.grid(16_384), dn.warps, dn.smem_bytes)] {
         let e = g.kernels.iter().find(|e| e.entry == name).unwrap();
         assert_eq!((e.grid, e.block, e.dyn_smem), ([grid, 1, 1], warps * 32, smem), "{name}");
@@ -769,7 +769,7 @@ fn the_route_directory_is_read_once_and_later_replacements_do_not_reach_the_rout
 use sparkforge::moe_prefill::{rotation_copies, BenchSums, LayerTimes, OnceTimes, VLLM_ROUTED_BARS};
 
 fn times(layer: u32, routed_ms: f64, table_ms: f64) -> LayerTimes {
-    LayerTimes { layer, table_us: table_ms * 1e3, quant_us: 1e3, gate_up_us: 12e3, down_us: 7e3, routed_us: routed_ms * 1e3 }
+    LayerTimes { layer, table_us: table_ms * 1e3, gate_up_us: 12e3, down_us: 7e3, routed_us: routed_ms * 1e3 }
 }
 
 const ONCE: OnceTimes = OnceTimes { router_us: 600.0, topk_us: 150.0, shared_us: 1250.0 };
@@ -783,7 +783,7 @@ fn the_48_layer_sums_charge_router_and_shared_once_per_layer() {
     assert!((s.router_ms - 48.0 * 0.75).abs() < 1e-9 && (s.shared_ms - 48.0 * 1.25).abs() < 1e-9 && (s.routing_ms - 12.0).abs() < 1e-9);
     assert!((s.total_ms - (1101.0 + 36.0 + 12.0 + 60.0)).abs() < 1e-9);
     assert_eq!(s.line(16_384), format!("MoE ms per 16K prefill (48 layers): routed 1101.0 [{VLLM_ROUTED_BARS}], router 36.0 (GEMM + top-k), \
-routing 12.0 (route table), shared 60.0, total 1209.0"));
+routing 12.0 (route table), shared 60.0 (with x's quantizer for both experts), total 1209.0"));
     assert!(VLLM_ROUTED_BARS.contains("1,766 ms real text (36.8 ms x 48 layers, 14,568 tokens)") && VLLM_ROUTED_BARS.contains("1,366 ms random tokens (16K)"));
 }
 
@@ -801,7 +801,7 @@ fn one_layer_says_the_sums_cover_1_of_48() {
     assert_eq!((s.layers, s.of), (1, 48));
     assert!((s.total_ms - (21.5 + 0.75 + 0.3 + 1.25)).abs() < 1e-9);
     assert!(s.line(16_384).starts_with("MoE ms per 16K prefill (the sums cover 1 of 48 layers): routed 21.5 ["), "{}", s.line(16_384));
-    assert_eq!(times(47, 21.5, 0.3).line(), "layer 47: routed 21.50 ms (quant 1.00, gate_up 12.00, down 7.00), route table 0.300 ms");
+    assert_eq!(times(47, 21.5, 0.3).line(), "layer 47: routed 21.50 ms (gate_up 12.00, down 7.00), route table 0.300 ms");
 }
 
 #[test]
