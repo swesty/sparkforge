@@ -56,7 +56,7 @@ f32 rounding of it. Exactly equal scores SHALL give the lowest token id.
 `verify-weights` with a drafter SHALL run the real checkpoint on recorded inputs and compare with outputs recorded from
 the reference implementation. Fed the recorded input of each stage, each layer's output SHALL be within 1/16 of the
 recorded one, and a row's 16 candidates SHALL be distinct tokens that differ from the recorded ones only by tokens tied
-at the cutoff. The logits of the candidates both hold SHALL differ by at most 1/64 of the row's largest.
+at the cutoff. The logits of the candidates both hold SHALL differ by at most 1/128 of the row's largest.
 
 #### Scenario: Wrong rotary layout
 - **WHEN** the rotary embedding pairs elements in the interleaved layout instead of the reference's

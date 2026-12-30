@@ -18,8 +18,9 @@ Only the first `rows - 1` positions of the window are visible to some rows and h
 values as zeros and add each to the rows that see it in a loop of its own, at most 7 positions in one split of each KV head.
 A test of each weight in the main loop would run for every key of the window. The tensor-core product cannot test at all.
 
-Alternative: require finite cache values in the spec. Rejected unless D3 costs time, since a NaN then moves to rows that
-should not see it.
+Alternative: require finite cache values in the spec. Rejected, since a NaN then moves to rows that should not see it, and
+D3 costs nothing measurable: `main`'s kernels were at most 38 ± 10 us a pass faster (6 rows), where the same source compiled
+again was 34 ± 18 faster (sparkforge-probes `runs/2026-12-30-SHA-1483-pass-pairs-2`).
 
 ## D4. How a read outside a table is shown
 
@@ -30,5 +31,6 @@ cache is read, so an untouched buffer means the kernel returned first.
 
 ## D5. Tolerance of the recorded logits
 
-From the recorded hidden states only `lm_head`'s product differs. The bound is 1/64 of the row's largest logit, the tolerance
-of every GEMV check. BF16 steps by 1/16 at the logits recorded (8 to 16), up to 1/128 of them.
+From the recorded hidden states only `lm_head`'s product can differ. On GB10 all 16 recorded blocks give the recorded logits
+exactly (sparkforge-probes `runs/2026-12-30-SHA-1483-recorded`). The bound is 1/128 of the row's largest logit, the most one BF16
+step can be, so that a sum that rounds the other way still passes.

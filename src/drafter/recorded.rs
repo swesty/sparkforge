@@ -19,8 +19,9 @@ pub const BLOCK_TOL: f64 = 1.0 / 4.0;
 /// A draft may differ from the recorded one where the reference's two best scores are this close.
 pub const SCORE_TOL: f64 = 0.25;
 /// The largest difference allowed between a candidate's logit and the recorded one, over the row's largest
-/// recorded logit, from the reference's hidden states.
-pub const LOGIT_TOL: f64 = 1.0 / 64.0;
+/// recorded logit, from the reference's hidden states: one BF16 step of it, for a sum that rounds the other way.
+/// The 16 recorded blocks differ by none (sparkforge-probes `runs/2026-12-30-SHA-1483-recorded`).
+pub const LOGIT_TOL: f64 = 1.0 / 128.0;
 
 /// The inputs of one recorded block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
