@@ -29,8 +29,8 @@ otherwise, and "run-to-run variation" is about 2%.
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
 | MTP draft layer (input fusion, `fc` GEMVs, QSA projections, HyperConnection mixers, F9 MoE), one row | `gemv_mtp_qsa_in_proj` 289.8 µs, 246 GB/s; `gemv_mtp_fc_embedding` 57.0 µs, 230; `mtp_moe_mixed_gate_up` 162.2 µs, 231; `gemv_mtp_hc_up` 29.9 µs | 225 GB/s | SHA-775 (`7851da7`, run `mtp-kernels-bench-3`) | the drafts' `lm_head` reads, 16.3 ms of a round, take 6.4 on the 4-bit copy (SHA-1484) |
-| Verify widths at M = 5 (the MTP verify pass) | `gemv_lm_head_m5` 4,032.0 µs, 237 GB/s; `gemv_gdn_in_proj_m5` 186.4 µs, 233; `moe_mixed_gate_up_m5` with down 401.7 µs, 240 (448.0 before SHA-1432 in the same session); `mtp_moe_mixed_gate_up_m8` with down 698.1 µs, 224 (751.9 before) | 225 GB/s | PRs #160, #205 (SHA-979, SHA-1336), SHA-1432; run by SHA-775 | `gdn_recurrence_m<M>` is not in the engine yet |
-| Speculation control: `argmax_rows`, `sample_rows_partials`, `accept_greedy`, `accept_sampled`, `state_select`, `qsa_draft_selection` | 20.6, 332.6, 4.1, 17.7, 1,066.2 (217 GB/s) and 4.1 µs | `state_select` under 2% of a round (D3): 1.4% measured | SHA-775 (`7851da7`) | none |
+| Verify widths at M = 5 (the MTP verify pass) | `gemv_lm_head_m5` 4,032.0 µs, 237 GB/s; `gemv_gdn_in_proj_m5` 186.4 µs, 233; `moe_mixed_gate_up_m5` with down 401.7 µs, 240 (448.0 before SHA-1432 in the same session); `mtp_moe_mixed_gate_up_m8` with down 698.1 µs, 224 (751.9 before) | 225 GB/s | PRs #160, #205 (SHA-979, SHA-1336), SHA-1432; run by SHA-775 | none |
+| Speculation control: `argmax_rows`, `sample_rows_partials`, `accept_greedy`, `accept_sampled`, `state_select`, `qsa_draft_selection` | 20.6, 332.6, 4.1, 17.7, 16.4 (2.4 MB; 1,066.2 while it copied GDN states) and 4.1 µs | `state_select` under 2% of a round (D3): 0.1% measured | SHA-775 (`7851da7`); `state_select` SHA-1493 (`e8149f9`) | none |
 | PDL on the decode graph | −0.56 ms per token at 4K | est. 0.24–0.76 ms | branch for SHA-948, not merged | two follow-up tests in the SHA-948 comment |
 
 ### Prefill kernels
@@ -268,12 +268,13 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   kernel's bits. MXFP8 sums run in f32, and a warp repeats its rows with the f64 fallback only if a chunk sum needs it. The router
   ranks each token on its own warp. SHA-1432 cut `gdn_out_proj` from 101.3 to 76.8 µs at M = 8, the two MoE launches from 424.2 to 396.0 at
   M = 5 and 739.8 to 708.8 at M = 8, and the router from 32.8 to 25.0 at M = 8 (spark-5, CUDA 13.0, timed alone).
-- `gdn_recurrence_m<M>` and `gdn_state_fold` (M = 2..8, only with `--verify-rows`) — the Gated DeltaNet recurrence for a verify
+- `gdn_recurrence_m<M>` and `gdn_state_fold` (M = 2..8, only with `--verify-rows` or `--mtp`) — the Gated DeltaNet recurrence for a verify
   pass's M tokens in one launch. How many of the tokens will be accepted is not known yet, so the launch leaves the stored state alone
   and logs each token's update (one decay a head, k and d; 49,344 B a token and layer). The next launch first applies the accepted
   updates, stores that state and runs its own tokens; `gdn_state_fold` applies them when no pass follows, and whatever reads the state
   outside a pass must run it first. Same bits as one-token launches. 46.7 µs at M = 5 and 56.9 at M = 8, against 31.0 for each
-  one-token launch (spark-5, CUDA 13.0, SHA-1432). `generate --mtp` does not launch it yet: it runs one-token launches and copies the accepted state.
+  one-token launch (spark-5, CUDA 13.0, SHA-1432). `generate --mtp` launches it once per
+  layer and pass (SHA-1493), which took a 4-draft round from 61.0 to 57.9 ms; `state_select` copies the accepted count and no GDN state.
 - `gemv_gdn_in_proj` (conv1d epilogue) and `gdn_recurrence` — Flash Next's Gated DeltaNet decode as two kernels per layer,
   following the fork's decode path and its BF16 rounding points. The fused MXFP8 input projection runs its 10,240 q, k
   and v rows through the depthwise causal conv1d (kernel 4) and SiLU and shifts the BF16 conv state. The recurrence runs

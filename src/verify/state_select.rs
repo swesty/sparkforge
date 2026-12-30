@@ -1,7 +1,7 @@
 //! The round's rollback copy (OpenSpec change `add-mtp-speculative-decoding`, task 3.5; design D3):
 //! `state_select` bit for bit, for every j in 0..k and for out-of-range j, over a table of copies
-//! shaped like the engine's (a GDN state slot, a conv block, a PLE history block, and sizes that
-//! leave a tail after the unrolled loop), with every byte outside the destinations unchanged; and
+//! shaped like the engine's (a conv block, a PLE history block, one chunk like the count of kept rows, a
+//! block of several MB, and a size that leaves a tail after the unrolled loop), with every byte outside the destinations unchanged; and
 //! the verify pass's PLE save (task 4.2), `ple_history_save`, into each of k + 1 history blocks.
 use super::{cfg, kernel, time_us, Ctx};
 use crate::codegen::STATE_SELECT_COPY_BYTES;
@@ -15,7 +15,7 @@ impl Ctx<'_> {
         let drafts = self.p.mtp.as_ref().map_or(0, |m| m.drafts as usize);
         ensure!(drafts > 0, "state_select without an MTP plan");
         let threads = k.grid[0] as usize * k.block as usize;
-        // (bytes, stride): one Flash Next GDN state slot (48 value heads x 128 x 128 f32), its conv
+        // (bytes, stride): 3 MiB, far past the grid's reach in one pass; one Flash Next GDN conv
         // block (10,240 channels x 3 taps of BF16), one PLE history block (2,560 x 4 streams x 3 taps
         // x 3 of BF16, the arena's `ple_conv` size), a single chunk, and a size past the unrolled loop
         // by one chunk less than the grid, with a stride larger than the copy.

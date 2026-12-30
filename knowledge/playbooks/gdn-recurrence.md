@@ -6,7 +6,7 @@ Author: swesty
 # Playbook: Gated DeltaNet at decode (conv1d epilogue and `gdn_recurrence`) and at prefill (`gdn_prefill`)
 
 MTP rows added 2026-12-29 from SHA-775's round trace (sparkforge `410a89b`; no new search of published work).
-Last checked: 2026-12-29 for the verify pass (SHA-1432, at sparkforge `48e8646`; no new search of published work). 2026-12-27 for the prefill section (SHA-778; no new search of published work) and by SHA-775's planning check at sparkforge `8f9d730`
+Last checked: 2026-12-30 for the recurrence inside a speculative round (SHA-1493, at sparkforge `e8149f9`; no new search of published work). 2026-12-29 for the verify pass (SHA-1432, at sparkforge `48e8646`; no new search of published work). 2026-12-27 for the prefill section (SHA-778; no new search of published work) and by SHA-775's planning check at sparkforge `8f9d730`
 (no GDN kernel changed since `7514697`; published work looked up for MTP rollback, HybridSpec added). The rest: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
 SHA-1194; 2026-12-24, SHA-1318: FlashInfer's two Cake KDA PRs only). Labels and source names are defined in
 [../README.md](../README.md); hardware numbers are in
@@ -115,7 +115,8 @@ hides under the weight stream (code: `GDN_CONV_PRE` in `src/codegen.rs`).
 | `verify` hardening: second-slot destinations pre-filled with a NaN sentinel, nine crafted single steps each run into a second slot and then in place | catches a kernel that skips stores; no kernel change | code: `src/verify.rs`; `openspec/changes/archive/2026-11-30-tighten-gdn-recurrence-checks` |
 | Separate `state_in` / `state_out` (and `conv_in` / `conv_out`) pointers, so a step can write a second slot and keep the previous state for MTP rollback | built and verified both ways; not yet used by any runtime path | code: `src/codegen.rs` `GDN_REC_ARGS`, `GDN_IN_PROJ_ARGS` |
 | PDL phase 2 on the decode graph (`gemv_gdn_out_proj` prefetches before its wait) | recurrence +0.60 ms critical path, step −0.56 ms overall | measured: probes:SHA-948-pdl/README.md |
-| One launch for a verify pass's M tokens, log and fold (`gdn_recurrence_m<M>`, SHA-1432) | **Built.** One launch, µs: 37.0, 39.9, 43.1, 46.7, 49.8, 53.2 and 56.9 at M = 2 to 8, against 31.0 for each of the M one-token launches it replaces (medians of three runs, spark-5, CUDA 13.0). Rows, and the state after every accepted count from 0 to M, have the bits of one-token launches, on random tokens and 9 crafted ones; a kernel that drops a log entry or folds one too many fails. Timed alone, not yet in a round | measured: probes:runs/2026-12-29-SHA-1432-r{1,2,5}-{main,wide}; code: `src/codegen.rs`, `plan_gdn_width` in `src/plan.rs` |
+| One launch for a verify pass's M tokens, log and fold (`gdn_recurrence_m<M>`, SHA-1432) | **Built.** One launch, µs: 37.0, 39.9, 43.1, 46.7, 49.8, 53.2 and 56.9 at M = 2 to 8, against 31.0 for each of the M one-token launches it replaces (medians of three runs, spark-5, CUDA 13.0). Rows, and the state after every accepted count from 0 to M, have the bits of one-token launches, on random tokens and 9 crafted ones; a kernel that drops a log entry or folds one too many fails. Timed alone; the next row has it in a round | measured: probes:runs/2026-12-29-SHA-1432-r{1,2,5}-{main,wide}; code: `src/codegen.rs`, `plan_gdn_width` in `src/plan.rs` |
+| The same launch in `generate --mtp`'s verify pass (SHA-1493) | **Shipped.** 52.42 to 55.23 tok/s at 4 drafts on the 8 fleet prompts, 60.98 to 57.88 ms a round (pooled), 2.98 to 3.23 ms shorter on every prompt, same ids. The arena went from 0.71 to 0.20 GiB | measured: probes:runs/2026-12-30-SHA-1493-tbt-before-p0 to -p7 and -tbt-after-p0 to -p7, `f9eb3e1` against `e8149f9`, `gpu_shared: no` in all 16; `cpu_shared: yes` in 5, from readings at least 86 s before the run ended, before its 5 to 10 s of decode; the four pairs that read `no` give 2.98 to 3.13 ms |
 | One launch, a full state written per token | slower than log and fold at every width: 3.38 against 1.63 ms a pass at M = 5 over 36 layers, and 4.01 for five launches. Screened on spark-1 with other models loaded, so for the choice only | measured: probes:SHA-1432-verify-width/README.md, `gdn/` |
 
 The overflow cases are unreachable in real decode, where q and k are SiLU outputs and `A_log` is a learned decay of a
@@ -130,8 +131,8 @@ resume from the last accepted row. **Decided in SHA-1432: log and fold.** `gdn_r
 tokens of the previous pass from a log, stores that state, then runs its M tokens and logs them, so a pass reads and writes the state
 once. The log is 49,344 B a token and layer (each value head keeps its own copy of k, so one buffer can be updated in place), and
 `gdn_state_fold` applies it when no pass follows. The decision bar below was 0.5 ms a pass; the one launch saves about 3.9 ms at M = 5
-against five one-token launches (inference: isolated times over 36 layers). `generate --mtp` still copies snapshot slots; moving it over is
-its own change. The two designs as they were compared:
+against five one-token launches (inference: isolated times over 36 layers). `generate --mtp` runs it since SHA-1493 ("What SHA-1493 built"
+below). The two designs as they were compared:
 
 - **Snapshot slots.** Write the state after each row into its own slot and resume from the accepted slot. This is
   what vLLM does (one state per draft position, `num_spec + 1` slots, per the 2026-11-18 study cited below) and what
@@ -179,11 +180,40 @@ from nsys itself, so for planning):
 | all per-row verify kernels (recurrence, QSA attention and indexer per row, PLE per row) | 5.96 ms | 8.1% |
 | `state_select`, 2 launches | 1.02 ms | 1.4% |
 
-SHA-1432 has since built the width recurrence with a log (above); the engine still runs the slots measured here. By SHA-775's own rules neither
+SHA-1432 has since built the width recurrence with a log (above), and SHA-1493 replaced the slots measured here with it. By SHA-775's own rules neither
 change was due: the per-row kernels are under D2's 15%, and the copy is under D3's 2%, so indirection is
 not needed. The copy's time matches the arithmetic above (about 1.0 ms at 226.1 GB/s): in isolation `state_select`
 copies 115.6 MB in 1,066.2 µs, 217 GB/s counting read and write, and `ple_history_save` takes 2.1 µs (measured:
 probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)).
+
+**What SHA-1493 built and measured (2026-12-30).** One `gdn_recurrence_m<M>` per GDN layer in the verify pass, over one state and one log
+(code: `src/engine/verify_pass.rs`). Four points matter to whoever changes it:
+
+- **The number of rows to fold stays on the GPU.** The kernel reads its `accepted` count through a pointer, and the round is one captured
+  graph, so the pointer is fixed. `state_select` copies the right count over a live one from a small table of constants, with the same
+  indexed copy that moves the conv histories. No kernel source changed.
+- **The count is not the round's accept index j.** j = 0 means that one row was kept, and a round after a prefill must fold none. The live count
+  is therefore its own buffer, 0 at the start and j + 1 after a round.
+- **The state in memory is behind between passes.** It lacks the last pass's kept rows until the next pass folds them. Anything else that reads
+  the state must run `gdn_state_fold` first (`bind_state_fold`).
+- **What the checks see.** With the count left at 0, one short, or one layer's log bound to another, the first pass's logits are still right, so a
+  test that stops there passes. The state after select and fold, the plain steps and a second pass each fail (measured:
+  probes:SHA-1493-mtp-recurrence-once/logs/tiny-breaks.log, tiny random checkpoint). On Flash Next's weights all of them equal plain decode bit for bit at every accept count (measured:
+  probes:runs/2026-12-30-SHA-1493-real-checks).
+
+Two round traces a side on one prompt, 64 greedy steps, `f9eb3e1` against `e8149f9`, mean exclusive ms a round (measured shares, planning only:
+probes:SHA-1493-mtp-recurrence-once/results/round-table-2026-12-30.md from runs/2026-12-30-SHA-1493-round-before-1, -before-2, -after-1 and -after-2; one trace a side reads `cpu_shared: yes`):
+
+| term | before | after |
+|---|---|---|
+| recurrence | 3.76 (180 launches) | 1.87 (36 launches of `gdn_recurrence_m5`) |
+| `state_select`, 2 launches | 0.99 | 0.05 |
+| `gemv_gdn_out_proj_m5`, unchanged code, runs right after the recurrence | 2.69 | 2.41 |
+| every other kernel together | 52.15 | 52.10 |
+| whole round | 59.59 | 56.42 |
+
+The 3.17 ms agree with the 3.10 ms of the timed runs. Of them 1.89 come from the recurrence and 0.95 from the copy. Alone, `gdn_recurrence_m5` takes 47.0 µs, against 31.5 for each one-token launch, and
+`state_select` 16.4 µs for 2.4 MB (measured: probes:runs/2026-12-30-SHA-1493-kernels-bench-2, sparkforge `e8149f9`, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows).
 
 ## Prefill: one layer over a 16,384-token chunk
 
@@ -258,8 +288,8 @@ patch, reports a GB10 measurement, on a much smaller model.
 
 - **Snapshots or log and fold for MTP?** Answered in SHA-1432 (2026-12-29): log and fold. In a chained pass of 48 layers it saves 2.87 ms at
   M = 5 against five one-token launches, before the state copy that it also removes (measured:
-  probes:SHA-1432-verify-width/results/spark-5-2026-12-29/steps/chain-m5.txt). SHA-775's engine runs snapshots, whose rows take 5.7% of a round
-  ("What MTP needs" above). Still open: the gain inside a real round.
+  probes:SHA-1432-verify-width/results/spark-5-2026-12-29/steps/chain-m5.txt). SHA-775's engine ran snapshots, whose rows took 5.7% of a round
+  ("What MTP needs" above). Inside a real round the change saves 3.1 ms at M = 5 (SHA-1493, measured, "Tried" above).
 - **How does a captured graph resume from the accepted slot? (SHA-775, 2026-12-27.)** The decode graph binds each GDN
   layer's `state_in` and `state_out` to the same `gdn_state` buffer, and `conv_in` and `conv_out` to the same
   `gdn_conv` buffer, so the step updates in place (code: `src/engine/binding.rs`), and a replay always uses the pointers
@@ -277,7 +307,8 @@ patch, reports a GB10 measurement, on a much smaller model.
 
   Decision experiment: build the copy first (simplest), time it in the round's node trace, and switch to indirection
   only if the copy is more than about 2% of the round. **Answered (SHA-775, 2026-12-29): the copy, `state_select`,
-  takes 1.02 ms, 1.4% of a 73.3 ms round (measured share, "What MTP needs" above), so the copy stays.**
+  takes 1.02 ms, 1.4% of a 73.3 ms round (measured share, "What MTP needs" above), so the copy stays.** Since SHA-1493 no GDN state is
+  copied: the state stays in place, and the copy moves the conv and PLE histories and the count of rows to fold.
 - **What does the recurrence read from DRAM in the graph?** Decision experiment in item 2. If the reads come from DRAM
   and only the writes are absorbed, the graph's 20.8 µs means the kernel's reads already run at about 151 GB/s with
   48 CTAs, and a multi-row verify kernel will pay its state read in full.

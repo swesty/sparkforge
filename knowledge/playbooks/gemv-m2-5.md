@@ -34,7 +34,7 @@ gather also need M > 1 work, owned by SHA-775, not here.
 
 **Width variants for M = 2..8 of every Flash Next decode GEMV class, behind `--verify-rows`** (code: SHA-979 branch,
 `plan_gemv_width`, `plan_moe_router_width` and `plan_moe_mixed_width` in `src/plan.rs`, `width_kernels` in
-`src/codegen.rs`). `generate --mtp`'s verify pass runs them (SHA-775), except `gdn_recurrence_m<M>`; SHA-884 (DFlash2) is to use them too. With no
+`src/codegen.rs`). `generate --mtp`'s verify pass runs them (SHA-775), `gdn_recurrence_m<M>` included since SHA-1493; SHA-884 (DFlash2) is to use them too. With no
 `--verify-rows` the plan, source and cache key are byte-identical to a build without the option (code: tests
 `no_widths_plans_and_generates_what_main_did`, `widths_leave_every_m1_kernel_unchanged`).
 
@@ -583,6 +583,12 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   the runs, 52.6 / 53.9 / 52.7 from the acceptance above and an assumed 7.5 ms, had the order of 3 and 4 right and was within 2%.
   Open (unverified): choosing k during a run from recent acceptance could gain at most 3.4% over k = 3 if one k is kept per prompt (55.09
   against 53.27). Decision experiment: replay the 24 saved runs' acceptance through a rule that switches k, before writing any engine code.
+
+  **One recurrence launch a pass (SHA-1493, 2026-12-30).** At k = 4 on the same 8 prompts, `f9eb3e1` against `e8149f9`, the order alternating by
+  prompt: 52.42 to 55.23 tok/s, 60.98 to 57.88 ms a round, same ids and 3.010 tokens a round (measured: probes:runs/2026-12-30-SHA-1493-tbt-before-p0
+  to -tbt-after-p7; the shared lines are in [gdn-recurrence.md](gdn-recurrence.md)). At k = 3 only prompts 0 to 2 were run, 4.6 to 4.8% faster
+  than the paragraph above. Open (unverified): whether 3 or 4 drafts is best now. The saving falls with fewer rows, so 4 gains more than 3
+  in ms, but the two were 1.3% apart. Decision experiment: `--mtp 3` on prompts 3 to 7 at `e8149f9` (stops the lane).
 
   **The MTP layer's own GEMVs**, cold-L2 isolated medians in µs (GB/s) at M = 1 / the catch-up width / 8 (measured:
   probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)): `gemv_mtp_fc_embedding` 57.0 (230) / 67.4 (194, M = 5) / 81.2 (161); `gemv_mtp_fc_hidden` 55.5 (236) /
