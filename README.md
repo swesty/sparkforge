@@ -197,7 +197,8 @@ it scored 0.30 points less than the exact kernels (at most 0.94 with 95% confide
 (at most 1.06 less). `--hc-exact` (on `plan`, `emit`, `verify` and `generate`) runs the exact kernels, which round as decode does.
 
 "Done" for a kernel means `verify <config> --bench` passes on a GB10, with the host, CUDA version and
-numbers recorded in the PR. CI runs only `cargo test` and `cargo check --features cuda` because it has no GPU.
+numbers recorded in the PR. CI has no GPU: it runs only
+`openspec validate --all --strict`, `cargo test` and `cargo check --features cuda`.
 
 ## Not supported yet (rejected or flagged, never silently wrong)
 
