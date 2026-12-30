@@ -103,41 +103,47 @@ The quantizer is not in the GEMM's time, as it is not in FlashInfer's below.
   the six kernels.
 - **Error:** 3.8e-3 at most for every K (640, 2,560, 6,144), which is BF16 output rounding (2⁻⁸ = 3.9e-3).
 
-### sparkforge grouped NVFP4 W4A4 routed experts (SHA-759, SHA-1323)
+### sparkforge grouped NVFP4 W4A4 routed experts (SHA-759, SHA-1323, SHA-1455)
 
-Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-25, vLLM lane
-resident and serving nothing), medians of 3 runs, probes:runs/2026-12-25-SHA-1323-r*-two-bm128. Layer 47's routes
+Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-29, vLLM lane
+resident and serving nothing), medians of 3 runs, probes:runs/2026-12-30-SHA-1455-tail-pair*-change (2K: 2 runs of
+the prototype at the same shape, in an earlier session that read 2–4% faster, probes:runs/2026-12-29-SHA-1455-r6-zs5 and
+-r7-zs5). Layer 47's routes
 replayed from the 14,568-token prompt (16K repeats its first 1,816 tokens), random experts with the checkpoint's scale
 spread, launches rotated over expert-table copies so the weights come from DRAM. Floor: the touched experts' bytes at
 262.6 GB/s. TFLOPS counts routed rows only.
 
 | tokens | BM | `quant_fp4_rows` | `gate_up` | `down` (BF16 atomics) | layer | floor (experts) |
 |---|---|---|---|---|---|---|
-| 2,048 | 64 | 120 µs | 3.71 ms, 36 TFLOPS (7%) | 2.53 ms, 26 TFLOPS (5%) | 6.28 ms | 3.99 ms (379) |
-| 4,096 | 64 | 115 µs | 4.43 ms, 61 TFLOPS (12%) | 3.41 ms, 39 TFLOPS (8%) | 7.81 ms | 4.29 ms (407) |
-| 16,384 | 128 | 477 µs | 7.98 ms, 135 TFLOPS (27%) | 8.56 ms, 63 TFLOPS (13%) | 17.29 ms | 4.59 ms (436) |
+| 2,048 | 64 | 163 µs | 3.72 ms, 36 TFLOPS (7%) | 2.04 ms, 33 TFLOPS (7%) | 5.83 ms | 3.99 ms (379) |
+| 4,096 | 64 | 123 µs | 4.59 ms, 59 TFLOPS (12%) | 2.75 ms, 49 TFLOPS (10%) | 7.41 ms | 4.29 ms (407) |
+| 16,384 | 128 | 494 µs | 8.05 ms, 133 TFLOPS (27%) | 8.18 ms, 66 TFLOPS (13%) | 16.81 ms | 4.59 ms (436) |
 
 - **Against vLLM:** b12x takes 36.8 ms a layer for the 14,568 tokens (4 chunks of 4,096); the grouped kernels take
-  17.29 ms for 16,384 in one chunk, 2.39× less per token.
-- **Over the 48 layers at 16K:** 854.9 ms [850.4–858.8], from 1,050.4 [1,047.7–1,056.4] before SHA-1323 in the same
-  session.
-- **With SHA-1341's bench**, which clears L2 before each rotated row (the table above and the 48-layer line predate
-  it): 6.22 ms [6.16–6.23] at 2K, 7.91 [7.72–8.00] at 4K, 17.24 [17.09–17.26] at 16K, and 861.3 [849.2–867.4] over the
-  48 layers (measured: medians of 3 runs, probes:runs/2026-12-26-SHA-1323-merged-r1 to -r3). The kernels before
-  SHA-1323 read 8.99 at 4K and 21.73 at 16K on that bench ([../bench-timing.md](../bench-timing.md)).
-- **Against the floor:** 3.8× at 16K, 1.8× at 4K. Neither GEMM is near its compute or DRAM limit: `gate_up` at 27% of
+  16.81 ms for 16,384 in one chunk, 2.46× less per token.
+- **Over the 48 layers at 16K:** 833.4 ms [829.1–833.8], from 863.3 [858.7–864.2] on `main` (`777fcc3`) in the same
+  session, three alternating pairs. One layer went from 17.46 ms [17.42–17.52] to 16.81 [16.78–16.85], and at 4K from
+  8.05 [7.98–8.19] to 7.41 [7.34–7.46]. A session a few hours earlier read both sides 3–4% faster over the 48 layers (830.6 to 806.4,
+  probes:runs/2026-12-*-SHA-1455-pair*), so compare within a session.
+- **A short block copies only the rows it has.** In that earlier session it copied its last row into every unused slot: 42%
+  more row copies at 4K and 11% at 16K on layer 47's routes. Leaving them out gained nothing measurable: `down` was 0.66 ms
+  under its own session's `main` at 4K before, and 0.64 after. That L2 already held the repeated row is an inference.
+  The products still read all 64 slots, so the unused ones are zeroed, which costs nothing measurable either: over the 48 layers
+  824.6 ms [824.0–828.9] with the zeroing and 826.4 [824.2–830.0] without (probes:runs/2026-12-30-SHA-1455-zero-pair*).
+- **Against the floor:** 3.7× at 16K, 1.7× at 4K. Neither GEMM is near its compute or DRAM limit: `gate_up` at 27% of
   peak and `down` at 13%. `down` (K = 640, ten 64-wide K steps a tile) takes longer than `gate_up` with half the FLOPs.
 - **`down`'s error is its BF16 adds' rounding.** At `a1235d4`, `--seed 6` read 1.5748e-2 at 4,096 tokens, over
   `verify`'s 1/64 = 1.5625e-2. That value is one of the nine the token's ten adds can leave, depending on their order, and
   uses 18% of their rounding bound: the running sum can reach about 27, where a BF16 step is 0.125, and ends near 14.7
   (measured: probes:SHA-1346-atomic-bound). Since SHA-1346 `verify` holds the atomic path to that bound at every token
   and column. The old limit also passed a `down` that skips one row's add, at 2,048 and 4,096 tokens.
-- Design: 8 warps, BN = BK = 128, two blocks per SM: 2 stages at BM = 128 (43,008 B of shared memory) and 3 at BM = 64
-  (46,592 B), at most 128 registers a thread. cp.async, the decode GEMV's packed experts read directly, each token
+- Design: 8 warps, BN = BK = 128, two blocks per SM. `gate_up` has 2 stages at BM = 128 (43,008 B of shared memory) and 3 at
+  BM = 64 (46,592 B). `down` keeps 64 rows' whole activations in shared memory beside 2 weight stages (43,776 B) and walks
+  its N group, at most 5 tiles. At most 128 registers a thread. cp.async, the decode GEMV's packed experts read directly, each token
   quantized once per layer. In `gate_up`'s epilogue the gate warps write their values to shared memory and the up warps
   replace them with SiLU(gate) × up (BM × 68 f32). `down` reads its rows' token indices once and adds with `red`. Every
-  kernel has 0 bytes of spill at BM 64 and 128 (the driver's compile: 127 registers for `gate_up` and 126 for `down` at
-  BM = 128, 111 and 106 at BM = 64).
+  kernel has 0 bytes of spill at BM 64 and 128 (the driver's compile: 128 registers for `gate_up` and 112 for `down` at
+  BM = 128, 111 and 114 at BM = 64).
 
 ### External bars: FlashInfer 0.7.7 on this GB10
 
@@ -348,6 +354,54 @@ one prefill kernel". Less time, with the 1/64-a-side interval:
   shipped kernels have them, its 4-byte form is about 4% faster at M = 4,096 and its 16-byte form is unchanged (three
   rounds on `gdn_in_proj`, `compiled-shape.txt`).
 
+In SHA-1455 (measured on spark-5, 2026-12-29, `verify --bench --moe-routes`, lane resident and idle, runs with
+`gpu_shared: no` and `cpu_shared: no`; prototype patch, variants and `table.py` in probes:SHA-1455-down-tiles, runs
+probes:runs/2026-12-*-SHA-1455-r1 to -r9; ms, median [range], one run where no range is given). `down`, by how a block
+gets its rows and how many N tiles it walks:
+
+| variant | runs | 4K | 16K |
+|---|---|---|---|
+| before (a block per N tile, group 10 at 4K and 2 at 16K) | 7 | 3.36 [3.26–3.43] | 8.71 [8.48–8.84] |
+| 2 tiles a block, rows gathered again for each | 3 | 3.27 [3.24–3.40] | 9.09 [9.06–9.14] |
+| 64 rows' activations kept in shared memory, 2 tiles a block | 5 | 3.14 [3.04–3.20] | **8.07** [7.76–8.08] |
+| kept, group 4, one block walks it | 4 | 2.62 [2.58–2.75] | 9.35 [9.31–9.38] |
+| kept, group 5, one block walks it | 3 | **2.66** [2.64–2.70] | 10.03 [10.01–10.03] |
+| group 4, a block per tile | 3 | 3.05 [3.00–3.13] | 9.82 [9.74–9.92] |
+| group 4, 2 tiles a block, rows gathered again | 3 | 2.87 [2.85–2.87] | 10.00 [9.97–10.04] |
+| group 4, 4 tiles a block, rows gathered again | 3 | 2.81 [2.79–2.84] | 10.36 [10.34–10.41] |
+
+Bold is what the planner now picks at that size. Groups 4 and 5 are level at 4K.
+
+At 2K and 8K, two runs each, the kept form walking its whole group:
+
+| | before | G = 2 | 4 | 5 | 10 | 20 |
+|---|---|---|---|---|---|---|
+| 2K | 2.45 (G 20) | 2.29 | 2.13 | **2.04** | 2.21 | 2.52 |
+| 8K | 4.99 (G 5) | 4.38 | **4.30** | 4.46 | 5.62 | 6.62 |
+
+- **Chaining alone does not pay at 16K; keeping the activations does.** At 4K chaining gains up to
+  0.24 ms (group 4); at 16K it costs 0.2 to 0.5. The kept form took 0.6 ms off `down` at 16K at the same group. That the
+  saving is the repeated row reads is an inference: no counter was read.
+- **The best group is not one share of L2.** Its accumulator slice is 2.5 MiB at 2K and 8 MiB at 8K and 16K. The planner
+  takes at most a third of L2 and at most 5 tiles. Why a longer walk costs more at 2K is unknown.
+- **Experts wider than Flash Next's may not fit.** 64 rows of K = 1,152 (Inkling 2 mini) with two weight stages need
+  62,208 B, over the 50,176 B two blocks an SM allow, so its `down` still gathers rows for each tile.
+
+`gate_up` in rounds 1 to 5. "No rows" and "no weights" skip those loads (wrong results, bounds only):
+
+| variant | runs | 4K | 16K |
+|---|---|---|---|
+| shipped | 5 | 4.50 [4.46–4.54] | 7.87 [7.80–8.03] |
+| bound: no rows | 4 | 4.09 [4.08–4.10] | 6.20 [6.18–6.25] |
+| bound: no weights | 4 | 2.01 [2.00–2.04] | 5.82 [5.72–5.84] |
+| bound: neither | 1 | 1.56 | 3.98 |
+| one warp copies weights in bulk, completion by mbarrier | 3 | 5.10 [5.09–5.17] | 9.08 [9.04–9.10] |
+| weights prefetched into L2, 2 k-blocks ahead | 3 | 4.29 [4.28–4.32] | 8.22 [8.18–8.30] |
+| the same, 4; 8 ahead | 1 | 4.50; 4.47 | 8.45; 8.67 |
+
+- **Weight loads cost at most 2.0 ms of `gate_up` at 16K and 2.5 at 4K, and neither idea recovered them at 16K.** Bulk copies
+  were slower at both sizes. Prefetching 2 ahead took 0.2 ms off at 4K and added 0.35 at 16K. Nothing shipped.
+
 In SHA-1323 (measured on spark-5 as in "Current best"; patches, runner and table in probes:SHA-1323-two-blocks, runs
 probes:runs/2026-12-25-SHA-1323-r*). Whole layer in ms, median [range]. A run counts only if the vLLM lane served no
 token and no other sparkforge ran during it:
@@ -358,7 +412,7 @@ token and no other sparkforge ran during it:
 | `down` reads its indices once and adds with `red` | 3 | 8.59 | 12.24 | 18.50 [18.33–18.55] | 39.62 | 897.1 [895.7–897.2] |
 | the same, BM 64 at 3 stages, still one block | 3 | 8.67 | 12.41 | 20.38 [20.30–20.49] | 42.87 | 991.4 [991.0–991.7] |
 | the same, BM 64 at 3 stages, two blocks | 5 | 7.84 | 10.83 | 17.67 [17.39–17.80] | 39.78 | 864.3 [860.1–866.2] |
-| **shipped:** BM by the rule, two blocks, 2 stages at BM 128 | 3 | 7.81 | 10.94 | **17.29** [17.15–17.32] | 39.16 | **854.9** [850.4–858.8] |
+| **shipped in SHA-1323:** BM by the rule, two blocks, 2 stages at BM 128 | 3 | 7.81 | 10.94 | **17.29** [17.15–17.32] | 39.16 | **854.9** [850.4–858.8] |
 
 - **The second block gives the gain, not the shorter pipeline.** At 4K, going from 4 stages to 3 with one block changes
   the layer by +0.08 ms, and the second block then takes off 0.83 ms. At 16K the second block takes 2.71 ms off the
@@ -453,19 +507,19 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
   with one block per SM and with two; timings under "Tried".
 - **Closed (SHA-1314): why is the grouped layer 4.5× its weight floor at 16K?** `down` re-reads a token index before every
   atomic, `gate_up` is held up by its loads, and only one block fits on an SM. Counters under "Where the 16K layer's time
-  goes", the fix (SHA-1323) under "Tried". The layer is now 3.8× its floor.
-- **Why does `down` cost 2.9 times as much for twice the tokens at 32K?** It launches one N group at a time, sized so the
-  accumulator slice stays in half the L2, so at 32K it makes twice the launches and each reads the whole intermediate,
+  goes", the fix (SHA-1323) under "Tried". The layer was then 3.8× its floor.
+- **Why does `down` cost 2.9 times as much for twice the tokens at 32K?** (Measured before SHA-1455; not timed since.) It
+  launches one N group at a time, sized so the accumulator slice stays in half the L2 (a third since SHA-1455), so at 32K it makes twice the launches and each reads the whole intermediate,
   now 118 MB (code, and arithmetic; that this is the cause is unverified). Decision experiment, only if 32K chunks are
   planned: time `down` at 32K with 1, 2 and 4 N tiles a group, and read `lts__d_sectors_fill_sysmem.sum` for one launch
   of each.
-- **How much of `gate_up`'s load cost can go?** In v6 the K loop's loads are 57% of its samples, and the bound on the
-  shipped kernel was 3.4 ms. Untried idea: one warp copies the packed weight tiles in bulk while the others gather token
-  rows, which cannot be bulk copies ([../gb10.md](../gb10.md), "Divergent per-lane bulk copies"). Decision experiment: on
-  the shipped kernels, skip only the weight loads, then only the row loads (wrong results, bounds), and build the loader warp if the
-  weight half is worth more than the 1.3% run-to-run spread. `verify --bench --moe-routes`, lane up.
-- **Does chaining N tiles in one block help `down`?** v6's `down` spent 29% of its samples in the prologue. Decision
-  experiment: on the shipped kernels, run 2 and 4 consecutive N tiles per block and time `down` at 4K and 16K, lane up.
+- **How much of `gate_up`'s load cost can go?** Partly answered (SHA-1455, "Tried"): at 16K the weight loads are worth at
+  most 2.0 ms and the row loads 1.7, of 7.9. A warp that copies weights in bulk, and L2 prefetches, did not recover the
+  weight half. Untried: one 512-thread block over 256 columns, which would gather each token row half as often (strata's
+  shape, "Published" below; an idea, no gain estimated). Decision experiment: that block at 4K and 16K, `verify --bench
+  --moe-routes`, lane up.
+- **Closed (SHA-1455): does chaining N tiles in one block help `down`?** Not at 16K by itself. A block that also keeps its
+  rows' activations in shared memory does; timings under "Tried".
 - **What does the 70% kernel on `out` look like?** (Still open after SHA-1352, whose kernel is at 66% there at M = 4,096 and 70% at 16,384.) FlashInfer's cuDNN backend reaches 70–71% of peak on `out` at
   M = 4,096 in both formats, and b12x is 1.9× slower than cuDNN on MXFP8 `out` at that M while it wins at M ≤ 128.
   Decision experiment (SHA-759, SHA-776): under Nsight Compute on spark-5, as root, capture the best backend's kernel

@@ -682,6 +682,23 @@ pub struct MoePrefillPlan {
     pub max_tiles: u32,
     /// The down kernel's N group: 128-column N-tiles every M-tile finishes before the next group.
     pub down_group: u32,
+    /// Whether a `down` block keeps [`MOE_PREFILL_DOWN_ROWS`] rows' whole activations in shared memory and
+    /// walks the N group over them, streaming only weights (SHA-1455). False where they do not fit with two
+    /// blocks on an SM: a block then takes one N-tile and gathers its rows for each k-block.
+    pub down_stationary: bool,
+}
+
+impl MoePrefillPlan {
+    /// The grid of one `gemm_moe_down_fp4*` launch over `tiles` M-tiles: a block per
+    /// [`MOE_PREFILL_DOWN_ROWS`] rows of each with stationary activations, else one per N-tile of the group.
+    pub fn down_grid(&self, tiles: u32) -> [u32; 3] {
+        [if self.down_stationary { self.bm / MOE_PREFILL_DOWN_ROWS } else { self.down_group }, tiles, 1]
+    }
+
+    /// Rows of one `gemm_moe_down_fp4*` block.
+    pub fn down_rows(&self) -> u32 {
+        if self.down_stationary { MOE_PREFILL_DOWN_ROWS } else { self.bm }
+    }
 }
 
 /// CUDA's largest grid y dimension: the grouped prefill GEMMs' M-tile bound must fit it.
@@ -700,11 +717,38 @@ pub const MOE_PREFILL_A_ROW: u32 = MOE_PREFILL_BK / 2 + 16;
 /// in banks.
 pub const MOE_PREFILL_TILE_SMEM: u32 = 544;
 
-/// Bytes of one pipeline stage of a grouped prefill GEMM at `bm` rows: the A rows, their scales
-/// (BK/16 per row), BK/16 x BN/64 packed weight tiles, and the weight scales (BK/16 x BN).
-pub fn moe_prefill_stage_bytes(bm: u32) -> u32 {
+/// Rows of one `gemm_moe_down_fp4*` block with stationary activations. 128 would leave no room for a second
+/// block on GB10's SM.
+pub const MOE_PREFILL_DOWN_ROWS: u32 = 64;
+
+/// The BF16 accumulator slice of one N group takes at most one part in this many of L2 with stationary
+/// activations.
+pub const MOE_PREFILL_DOWN_L2_SHARE: u64 = 3;
+
+/// The most N-tiles one stationary `gemm_moe_down_fp4*` block walks. A small chunk's accumulator slice fits the L2
+/// share at any group, yet at 2,048 tokens 5 tiles took 2.04 ms against 2.21 for 10 and 2.52 for 20 (SHA-1455,
+/// spark-5, medians of 2).
+pub const MOE_PREFILL_DOWN_WALK: u32 = 5;
+
+/// Bytes of one stage's weights in a grouped prefill GEMM: BK/16 x BN/64 packed tiles and their scales
+/// (BK/16 x BN).
+pub fn moe_prefill_weight_bytes() -> u32 {
     let (bn, bk) = (MOE_PREFILL_BN, MOE_PREFILL_BK);
-    bm * MOE_PREFILL_A_ROW + bm * (bk / 16) + (bk / 16) * (bn / 64) * MOE_PREFILL_TILE_SMEM + (bk / 16) * bn
+    (bk / 16) * (bn / 64) * MOE_PREFILL_TILE_SMEM + (bk / 16) * bn
+}
+
+/// Shared memory of `gemm_moe_down_fp4*` with stationary activations and `stages` weight stages: its rows'
+/// I/2 code bytes (plus 16 of pad, so `ldmatrix` reads of 8 rows hit distinct banks) and I/16 scale bytes, the
+/// stages, and an f32 routing weight a row.
+pub fn moe_prefill_down_smem(inter: u32, stages: u32) -> u32 {
+    MOE_PREFILL_DOWN_ROWS * (inter / 2 + 16 + inter / 16 + 4) + stages * moe_prefill_weight_bytes()
+}
+
+/// Bytes of one pipeline stage of a grouped prefill GEMM that streams its rows, at `bm` rows: the A rows, their
+/// scales (BK/16 per row) and the stage's weights.
+pub fn moe_prefill_stage_bytes(bm: u32) -> u32 {
+    let bk = MOE_PREFILL_BK;
+    bm * MOE_PREFILL_A_ROW + bm * (bk / 16) + moe_prefill_weight_bytes()
 }
 
 /// Blocks of a grouped prefill GEMM that share an SM: the plan's shared memory and the compiled
@@ -772,16 +816,21 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
         notes.push(format!("a {tokens}-token chunk needs {max_tiles} M-tiles, over CUDA's grid height of {CUDA_MAX_GRID_Y}; the grouped W4A4 prefill GEMMs are not planned at this chunk size"));
         return None;
     }
-    // The largest divisor G of the N-tiles whose BF16 accumulator slice (T x G x 128 x 2 B) fits half the L2.
+    // Stationary activations where two blocks on an SM have room for them and two weight stages.
+    let stationary = moe_prefill_down_smem(e.expert_intermediate, 2);
+    let down_stationary = stationary <= limit;
+    // The largest divisor G of the N-tiles whose BF16 accumulator slice (T x G x 128 x 2 B) fits its share of L2,
+    // within the longest walk of a stationary block.
     let n_tiles = m.hidden / tile;
     let slice = |g: u32| u64::from(tokens) * u64::from(g) * u64::from(tile) * 2;
-    let down_group = (1..=n_tiles).filter(|g| n_tiles.is_multiple_of(*g) && slice(*g) <= t.l2_bytes / 2).max().unwrap_or(1);
+    let (share, walk) = if down_stationary { (t.l2_bytes / MOE_PREFILL_DOWN_L2_SHARE, MOE_PREFILL_DOWN_WALK) } else { (t.l2_bytes / 2, n_tiles) };
+    let down_group = (1..=n_tiles.min(walk)).filter(|g| n_tiles.is_multiple_of(*g) && slice(*g) <= share).max().unwrap_or(1);
     Some(MoePrefillPlan {
         experts: e.num_experts, topk: e.experts_per_tok, hidden: m.hidden, inter: e.expert_intermediate, tokens,
         bm, bn: MOE_PREFILL_BN, bk: MOE_PREFILL_BK, warps: 8,
         gate_up_stages: gu, gate_up_smem: moe_prefill_smem(bm, gu, true),
-        down_stages: dn, down_smem: moe_prefill_smem(bm, dn, false),
-        max_tiles: u32::try_from(max_tiles).ok()?, down_group,
+        down_stages: if down_stationary { 2 } else { dn }, down_smem: if down_stationary { stationary } else { moe_prefill_smem(bm, dn, false) },
+        max_tiles: u32::try_from(max_tiles).ok()?, down_group, down_stationary,
     })
 }
 
