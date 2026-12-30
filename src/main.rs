@@ -1376,13 +1376,13 @@ fn verify_drafter_weights(dir: &Path, drafter: &Path, recording: &Path, cuda_inc
     let runs = recorded(&plan, &d::codegen::generate(&plan, &GB10), &target, &codegen::generate(&target), &ck, &big, &rec, cuda_include)?;
     println!("worst row of each layer's output, then of the normalized output (tolerance {:.4} for a layer alone, {:.2} run through)", d::recorded::LAYER_TOL, d::recorded::BLOCK_TOL);
     let mut fails = 0;
-    let (mut equal, mut excepted, mut swapped, mut through, mut all) = (0, 0, 0, 0, 0);
+    let (mut equal, mut excepted, mut swapped, mut changed, mut all) = (0, 0, 0, 0, 0);
     for r in &runs {
         let (c, at) = (&r.result, format!("{} rows at {:>5} after {:>4}", r.run.rows, r.run.start, r.run.context));
         fails += !c.passes() as usize;
         equal += c.alone.equal;
         excepted += c.alone.excepted;
-        through += c.through.equal;
+        changed += c.through.changed;
         all += r.run.rows as usize - 1;
         swapped += c.swapped.unwrap_or(0);
         println!("{at}: each layer alone {}{} {}", c.alone, if c.swapped.is_none() { ", other candidates" } else { "" }, if c.passes() { "yes" } else { "NO" });
@@ -1390,7 +1390,7 @@ fn verify_drafter_weights(dir: &Path, drafter: &Path, recording: &Path, cuda_inc
     }
     println!("{equal} of {all} drafts equal the recorded ones from the recorded candidates; {excepted} not compared, from a choice the reference made by {} or less", d::recorded::SCORE_TOL);
     println!("{swapped} candidates from the recorded hidden states differ, each tied at the cutoff");
-    println!("{through} of {all} equal with the block run through, counted up to each block's first difference");
+    println!("{changed} of {all} drafts changed with the block run through");
     anyhow::ensure!(fails == 0, "{fails} of {} recorded blocks differ", runs.len());
     Ok(())
 }

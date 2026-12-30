@@ -58,6 +58,8 @@ pub struct Comparison {
     pub layers: Vec<f64>,
     /// Drafts equal to the recorded ones, before any difference.
     pub equal: usize,
+    /// Drafts that differ from the recorded ones, wherever they are.
+    pub changed: usize,
     /// Drafts not compared: the first one that differs within `SCORE_TOL`, and those after it, which
     /// follow another token.
     pub excepted: usize,
@@ -74,19 +76,22 @@ impl std::fmt::Display for Comparison {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for e in &self.layers { write!(f, "{e:.4} ")?; }
         write!(f, "| {} drafts equal", self.equal)?;
+        if self.changed > 0 { write!(f, ", {} changed", self.changed)?; }
         if self.excepted > 0 { write!(f, ", {} excepted", self.excepted)?; }
         if let Some(d) = self.wrong { write!(f, ", draft {} differs", d + 1)?; }
         Ok(())
     }
 }
 
-/// Candidates in only one of the two lists, if each ties with the lowest logit kept. Which of two tied tokens stays is undefined in the reference (`torch.topk`) and the lowest id
-/// here. None if another candidate differs.
+/// Candidates in only one of the two lists, if each ties with the lowest logit kept. Which of two tied tokens
+/// stays is undefined in the reference (`torch.topk`) and the lowest id here. None if another candidate differs,
+/// or a list holds a token twice.
 pub fn swapped(want: &[(u32, f32)], got: &[(u32, f32)]) -> Option<usize> {
     let cutoff = want.last()?.1;
     let only = |a: &[(u32, f32)], b: &[(u32, f32)]| a.iter().filter(|x| b.iter().all(|y| y.0 != x.0)).map(|x| x.1).collect::<Vec<f32>>();
     let (dropped, added) = (only(want, got), only(got, want));
-    (want.len() == got.len() && dropped.iter().chain(&added).all(|v| *v == cutoff)).then_some(added.len())
+    let distinct = |a: &[(u32, f32)]| a.iter().enumerate().all(|(i, x)| a[..i].iter().all(|y| y.0 != x.0));
+    (want.len() == got.len() && distinct(want) && distinct(got) && dropped.iter().chain(&added).all(|v| *v == cutoff)).then_some(added.len())
 }
 
 /// A block compared twice.
@@ -156,6 +161,7 @@ impl Recording {
             && [scores.len(), ids.len(), logits.len()] == [(rows - 1) * k; 3],
             "run {i} was recorded from another drafter");
         if let Some(id) = ids.iter().find(|&&id| id >= s.vocab) { bail!("run {i} holds candidate {id}, outside the vocabulary of {}", s.vocab); }
+        check_drafts(&tokens, &ids, k).with_context(|| format!("run {i} of the recording"))?;
         let drafts = tokens.iter().zip(scores.chunks(k)).map(|(&token, row)| {
             let mut row: Vec<f32> = row.iter().map(|&b| f32::from_bits(b)).collect();
             row.sort_by(|a, b| b.total_cmp(a));
@@ -168,6 +174,14 @@ impl Recording {
     fn bf16(&self, i: usize, name: &str) -> Result<Vec<u16>> {
         Ok(bytes(&self.file, &format!("run.{i}.{name}"), "BF16")?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
     }
+}
+
+/// Whether each recorded draft is one of its `k` recorded candidates, as the selector's choice always is.
+pub fn check_drafts(drafts: &[u32], candidates: &[u32], k: usize) -> Result<()> {
+    for (d, (token, from)) in drafts.iter().zip(candidates.chunks(k)).enumerate() {
+        ensure!(from.contains(token), "draft {} is token {token}, which is not one of its candidates", d + 1);
+    }
+    Ok(())
 }
 
 fn bytes(file: &Checkpoint, name: &str, dtype: &str) -> Result<Vec<u8>> {
@@ -190,6 +204,7 @@ pub fn compare(s: &DrafterSpec, want: &Expected, layers: &[Vec<u16>], hidden: &[
     errs.push(worst(hidden, &want.hidden));
     let n = want.drafts.len();
     let equal = want.drafts.iter().zip(drafts).take_while(|(w, &g)| w.token == g).count();
+    let changed = n - want.drafts.iter().zip(drafts).filter(|(w, &g)| w.token == g).count();
     let close = equal == n || (drafts.len() == n && want.drafts[equal].margin <= SCORE_TOL);
-    Comparison { layers: errs, equal, excepted: if close { n - equal } else { 0 }, wrong: (!close).then_some(equal) }
+    Comparison { layers: errs, equal, changed, excepted: if close { n - equal } else { 0 }, wrong: (!close).then_some(equal) }
 }

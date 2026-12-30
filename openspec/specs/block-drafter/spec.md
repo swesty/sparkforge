@@ -113,8 +113,13 @@ before (the anchor at the first), and choose the highest score. Equal logits or 
 ### Requirement: Drafter calls refuse unusable buffers
 
 The context call and the draft call SHALL check every buffer's size and alignment, the positions and the row counts
-before their first launch. A refused call SHALL launch nothing.
+before their first launch. A refused call SHALL launch nothing. The kernels read positions from device memory, so a
+kernel that writes the cache SHALL also check the position it reads and write nothing for rows outside the model's.
 
 #### Scenario: Position past the model's limit
 - **WHEN** a block would end past the target's last position
 - **THEN** the call fails, names the position, and leaves the cache unchanged
+
+#### Scenario: A stale position on the device
+- **WHEN** a launch or a replayed graph finds a negative position, or one whose rows end past the last position
+- **THEN** the cache is unchanged

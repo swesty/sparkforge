@@ -230,6 +230,17 @@ fn every_kernel_fits_a_block_at_every_row_count() {
     assert_eq!(p.buffer("k_cache"), Some(2064 * 5 * 1024 * 2));
 }
 
+/// A block has a rotation for each of its rows, however short the window.
+#[test]
+fn a_window_shorter_than_the_block_still_has_a_rotation_a_row() {
+    for (window, rows) in [(4, 8), (8, 8), (2048, 2048)] {
+        let mut c = config();
+        c["sliding_window"] = json!(window);
+        let p = DrafterPlan::new(&DrafterSpec::from_json(&c.to_string()).unwrap(), &target(TARGET, Bf16Storage::Auto)).unwrap();
+        assert_eq!(p.buffer("rotary"), Some(rows * 128 * 2), "window {window}");
+    }
+}
+
 #[test]
 fn the_real_config_calls_for_the_checkpoints_81_tensors() {
     let names: std::collections::BTreeSet<_> = layout(&spec()).into_iter().flat_map(|p| p.parts).map(|(n, _)| n).collect();
@@ -481,7 +492,7 @@ fn the_rotary_table_rounds_through_f32_as_the_reference_makes_it() {
     assert_eq!(sin, -0.9296875);
 }
 
-use sparkforge::drafter::recorded::{compare, swapped, taps, Compared, Comparison, Expected, Recording, Run, SCORE_TOL};
+use sparkforge::drafter::recorded::{check_drafts, compare, swapped, taps, Compared, Comparison, Expected, Recording, Run, SCORE_TOL};
 
 /// The first values are the ones `record.py` draws, so both sides feed the drafter the same taps.
 #[test]
@@ -506,12 +517,16 @@ fn a_draft_may_differ_only_where_the_recorded_scores_nearly_tie() {
     let got = |margin, drafts: &[u32]| compare(&s, &want(margin), &want(margin).layers, &row, drafts);
     let passes = |alone: &Comparison| Compared { alone: alone.clone(), swapped: Some(0), through: got(1.0, &[5, 6, 7]) }.passes();
     let same = got(1.0, &[5, 6, 7]);
-    assert!(passes(&same) && (same.equal, same.excepted) == (3, 0));
+    assert!(passes(&same) && (same.equal, same.changed, same.excepted) == (3, 0, 0));
     let near = got(SCORE_TOL, &[5, 9, 9]);
-    assert!(passes(&near) && (near.equal, near.excepted) == (1, 2), "{near:?}");
+    assert!(passes(&near) && (near.equal, near.changed, near.excepted) == (1, 2, 2), "{near:?}");
     let wrong = got(2.0 * SCORE_TOL, &[5, 9, 7]);
     assert!(!passes(&wrong) && wrong.wrong == Some(1), "{wrong:?}");
-    assert!(!passes(&got(1.0, &[5, 6])), "a missing draft passed");
+    // Every changed draft is counted, and one that agrees again after it is not.
+    assert_eq!((wrong.equal, wrong.changed), (1, 1));
+    assert!(wrong.to_string().contains("1 drafts equal, 1 changed"), "{wrong}");
+    let missing = got(1.0, &[5, 6]);
+    assert!(!passes(&missing) && missing.changed == 1, "a missing draft passed");
     // Run through, rounding alone may change a draft, but a layer far off is an error either way.
     assert!(Compared { alone: same.clone(), swapped: Some(1), through: wrong }.passes());
     let off = |by: f32| { let mut c = same.clone(); c.layers[4] = by as f64; c };
@@ -529,6 +544,20 @@ fn candidates_may_differ_only_at_the_cutoff() {
     assert_eq!(swapped(&want, &[(314, 11.5625), (440, 9.625), (313, 9.5625), (256, 9.5625)]), None, "a high candidate went missing");
     assert_eq!(swapped(&want, &[(314, 11.5625), (25, 11.0), (440, 9.625), (256, 9.5)]), None, "one BF16 step under the cutoff");
     assert_eq!(swapped(&want, &want[..3]), None);
+    let twice = [(314, 11.5625), (25, 11.0), (440, 9.625), (440, 9.625)];
+    assert_eq!(swapped(&want, &twice), None, "a candidate twice in place of the one at the cutoff");
+    assert_eq!(swapped(&twice, &twice), None);
+}
+
+/// A recorded draft that no selector could have chosen is an error, not a near tie.
+#[test]
+fn a_recorded_draft_must_be_one_of_its_candidates() {
+    let candidates = [314, 25, 440, 313];
+    assert!(check_drafts(&[25, 440], &candidates, 2).is_ok());
+    for (drafts, names) in [([248_320, 440], "draft 1 is token 248320"), ([25, 25], "draft 2 is token 25")] {
+        let e = check_drafts(&drafts, &candidates, 2).unwrap_err().to_string();
+        assert!(e.contains(names), "{e}");
+    }
 }
 
 #[test]
@@ -664,6 +693,20 @@ fn no_drafter_kernel_may_load_a_buffer_of_the_pass_before_it_waits() {
     }
     // Buffers a kernel reads and then writes in place.
     assert!(src.contains("\ndflash_block_append(bf16* qkv,") && src.contains(" bf16* residual, bf16* __restrict__ normed) {"));
+}
+
+/// A replayed graph is not checked on the host, so the kernels that write the cache check the position they read.
+#[test]
+fn the_kernels_that_write_the_cache_check_the_position_on_the_device() {
+    let (p, g, _) = generated();
+    let src = &g.files[0].1;
+    assert!(src.contains(&format!("constexpr int MAX_POS = {};", p.max_pos)));
+    for k in g.kernels.iter().filter(|k| k.args.contains(&"k_cache") && !k.entry.starts_with("dflash_attn_")) {
+        let body = sparkforge::codegen::kernel_body(src, &k.entry).unwrap();
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{} has no {s}", k.entry));
+        assert!(at("pdl_entry();") < at("if (!has_positions(*start, gridDim.y)) return;"), "{}", k.entry);
+        assert!(at("has_positions") < at("(k_cache)[at]"), "{}", k.entry);
+    }
 }
 
 #[test]

@@ -167,7 +167,8 @@ impl<'a> Pass<'a> {
     }
 
     /// Appends the keys and values of the first `rows` rows of the `taps` buffer, whose first is at
-    /// position `start`; the device reads that position from the `context_position` buffer. Two to
+    /// position `start`. The kernels read that position from the `context_position` buffer, so one graph serves
+    /// every round, and append nothing if the one they find is outside the model's. Two to
     /// eight rows (a round) go through the GEMVs, any other count up to the window through the GEMMs.
     pub fn context(&self, rows: u32, start: u32) -> Result<Vec<Launch>> {
         let s = &self.plan.spec;
@@ -191,7 +192,8 @@ impl<'a> Pass<'a> {
     }
 
     /// Runs a block whose anchor is at position `position` (both read on the device, from `anchor`
-    /// and `position`) and leaves its drafts in `drafts`.
+    /// and `position`) and leaves its drafts in `drafts`. If the position on the device is outside the
+    /// model's, the cache stays as it was and the drafts mean nothing.
     pub fn draft(&self, shape: BlockShape, position: u32) -> Result<Vec<Launch>> {
         let BlockShape { rows, drafts } = BlockShape::new(shape.drafts, Some(shape.rows))?;
         self.positions(position, rows)?;

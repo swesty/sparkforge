@@ -1601,7 +1601,7 @@ For a plan with the one pass, `verify` SHALL run the mixer's length, padding, sp
 
 `verify --drafter <config>` SHALL check every generated drafter kernel at every planned block size against an f64
 reference, within 1/64. Each kernel SHALL be fed the device output of the kernel before it. Output past the rows asked
-for SHALL be checked to be unwritten.
+for SHALL be checked to be unwritten, and `verify` SHALL confirm that a selector writing one draft too many fails.
 
 #### Scenario: All block sizes
 - **WHEN** `verify configs/qwen3.8-flash-next-nvfp4.json --drafter configs/qwen3.8-flash-next-dflash2.json` runs on a GB10
@@ -1643,7 +1643,8 @@ the cutoff, tied selector scores, and candidates at the first and last token id.
 
 `verify-weights` with a drafter SHALL run the real checkpoint on recorded inputs and compare with outputs recorded from
 the reference implementation. Fed the recorded input of each stage, each layer's output SHALL be within 1/16 of the
-recorded one, and a row's 16 candidates SHALL differ from the recorded ones only by tokens tied at the cutoff.
+recorded one, and a row's 16 candidates SHALL be distinct tokens that differ from the recorded ones only by tokens tied
+at the cutoff.
 
 #### Scenario: Wrong rotary layout
 - **WHEN** the rotary embedding pairs elements in the interleaved layout instead of the reference's
@@ -1657,7 +1658,8 @@ recorded one, and a row's 16 candidates SHALL differ from the recorded ones only
 
 Fed the recorded candidates, `verify-weights` SHALL choose the recorded drafts, except where the reference's two best
 scores are within 0.25 of each other. A block's drafts after such a near tie SHALL NOT be compared, since each draft is
-chosen given the one before it. The number of drafts not compared SHALL be printed.
+chosen given the one before it. The number of drafts not compared SHALL be printed. A recorded draft that is not one of
+its recorded candidates SHALL be refused, naming the run and the draft.
 
 #### Scenario: Recorded blocks
 - **WHEN** the recorded blocks are drafted on a GB10
@@ -1671,7 +1673,8 @@ chosen given the one before it. The number of drafts not compared SHALL be print
 
 `verify-weights` with a drafter SHALL also run each recorded block from its first input to its drafts without replacing
 any stage's input. Each layer's output SHALL stay within 1/4 of the recorded one. Drafts that differ from the recorded
-ones in this run SHALL be counted and printed, and SHALL NOT fail the check.
+ones in this run SHALL be counted and printed, those after a block's first difference included, and SHALL NOT fail the
+check.
 
 #### Scenario: A changed draft in the full run
 - **WHEN** rounding carried through the layers changes a draft, and every layer stays within 1/4

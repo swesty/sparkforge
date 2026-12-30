@@ -52,10 +52,14 @@ namespace dflash_ns {
 constexpr int H = @H@, HV = H / 8, LAYERS = @LAYERS@, HEADS = @HEADS@, KVH = @KVH@, HD = 128, GROUP = HEADS / KVH;
 constexpr int RING = @RING@, WINDOW = @WINDOW@, QKV = (HEADS + 2 * KVH) * HD, KV = KVH * HD;
 constexpr int CONV_GROUPS = @CONV_GROUPS@, CONV_GROUP = H / CONV_GROUPS;
+constexpr int MAX_POS = @MAX_POS@;
 constexpr float EPS = @EPS@f;
 static_assert(H % 256 == 0 && HV <= 1024 && CONV_GROUP % 8 == 0, "one thread per 8 channels, in whole warps");
 static_assert(HEADS % 8 == 0 && KVH % 8 == 0, "the append kernels take 8 heads a block");
 }
+// Whether `rows` rows from position `start` are ones the model has. The kernels that write the cache check the
+// position they read: a replayed graph has no host check, and a slot is the position modulo RING.
+__device__ __forceinline__ bool has_positions(int start, int rows) { return start >= 0 && start <= dflash_ns::MAX_POS - rows; }
 __device__ __forceinline__ float bf(bf16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ bf16 rn(float v) { return __float2bfloat16(v); }
 __device__ __forceinline__ uint4 pack8(const float* f) {
@@ -165,12 +169,14 @@ dflash_rotary(const int* start, bf16* __restrict__ table) {
   bf16* row = table + (size_t)blockIdx.x * 128;
   row[threadIdx.x] = rn((float)c); row[64 + threadIdx.x] = rn((float)s);
 }
-// Context K and V [rows][layers][K heads, V heads][128] into the ring: grid (KVH / 8 * layers, rows).
+// Context K and V [rows][layers][K heads, V heads][128] into the ring: grid (KVH / 8 * layers, rows). Rows past the
+// last position, or before 0, leave the cache as it is.
 extern "C" __global__ void __launch_bounds__(64)
 dflash_context_append(const bf16* kv, const bf16* __restrict__ k_norms, const bf16* table,
                       const int* start, bf16* __restrict__ k_cache, bf16* __restrict__ v_cache) {
   using namespace dflash_ns;
   pdl_entry();
+  if (!has_positions(*start, gridDim.y)) return;
   const int row = blockIdx.y, layer = blockIdx.x / (KVH / 8), head = blockIdx.x % (KVH / 8) * 8 + (threadIdx.x >> 3), j = threadIdx.x & 7;
   const uint4* k = reinterpret_cast<const uint4*>(kv + ((size_t)row * LAYERS + layer) * 2 * KV + head * HD);
   const uint4* v = k + KV / 8;
@@ -228,12 +234,13 @@ dflash_conv_out(const bf16* x, const bf16* deltas, const bf16* __restrict__ base
   reinterpret_cast<uint4*>(normed)[at] = pack8(r);
 }
 // Normalizes and rotates a layer's query heads in place, and its key heads into the ring with their values:
-// grid ((HEADS + KVH) / 8, rows), row y at position *start + y.
+// grid ((HEADS + KVH) / 8, rows), row y at position *start + y. A block outside the model's positions writes nothing.
 extern "C" __global__ void __launch_bounds__(64)
 dflash_block_append(bf16* qkv, const bf16* __restrict__ q_norm, const bf16* __restrict__ k_norm, const bf16* table,
                     const int* start, bf16* __restrict__ k_cache, bf16* __restrict__ v_cache) {
   using namespace dflash_ns;
   pdl_entry();
+  if (!has_positions(*start, gridDim.y)) return;
   const int row = blockIdx.y, head = blockIdx.x * 8 + (threadIdx.x >> 3), j = threadIdx.x & 7;
   uint4* x = reinterpret_cast<uint4*>(qkv + (size_t)row * QKV + head * HD);
   const bool key = head >= HEADS;
@@ -692,7 +699,7 @@ pub fn generate(p: &DrafterPlan, t: &Target) -> Generated {
     }
     let (rows, window, hv) = (MAX_BLOCK_ROWS, s.window, s.hidden / 8);
     src += &fill(HELPERS, &[("CONV_GROUPS", s.conv_groups().to_string()), ("H", s.hidden.to_string()), ("LAYERS", s.layers.to_string()),
-        ("HEADS", s.heads.to_string()), ("KVH", s.kv_heads.to_string()), ("RING", p.ring.to_string()), ("WINDOW", window.to_string()), ("EPS", format!("{:e}", s.rms_eps))]);
+        ("HEADS", s.heads.to_string()), ("KVH", s.kv_heads.to_string()), ("RING", p.ring.to_string()), ("WINDOW", window.to_string()), ("MAX_POS", p.max_pos.to_string()), ("EPS", format!("{:e}", s.rms_eps))]);
     let inv_freq = crate::qsa::inv_freq(s.rope_theta, s.head_dim).iter().map(|f| format!("{f:e}f")).collect::<Vec<_>>().join(", ");
     src += &fill(CONTEXT, &[("STREAMS", p.streams.to_string()), ("TAPS", s.taps.len().to_string()), ("INV_FREQ", inv_freq)]);
     add("dflash_tap".into(), [window, 1, 1], hv, 0, TAP_ARGS);

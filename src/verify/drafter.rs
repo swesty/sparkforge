@@ -4,7 +4,7 @@
 //! launch leaves outside the rows asked for must not change.
 use super::{time_us_pdl_reset, time_us_rotated, Evictor, Opts};
 use crate::codegen::Generated;
-use crate::drafter::pass::{arm, launch, Half, Launch, Memory, Pass, Step};
+use crate::drafter::pass::{arm, launch, Arg, Half, Launch, Memory, Pass, Step};
 use crate::drafter::plan::DrafterPlan;
 use crate::drafter::recorded::{compare, swapped, Compared, Recording, Run};
 use crate::drafter::reference::{self as dref, Weights};
@@ -392,7 +392,7 @@ impl<'a> Bench<'a> {
                 worst = f64::INFINITY;
             }
         }
-        if l.step == Step::Select { worst = self.selected(shape.drafts)?; }
+        if l.step == Step::Select { worst = worst.max(self.selected(shape.drafts)?); }
         Ok(worst)
     }
 
@@ -583,7 +583,14 @@ impl<'a> Bench<'a> {
         self.write("candidate_ids", 0, &le(&ids))?;
         self.write("candidate_logits", 0, &le(&logits))?;
         self.set("selector_hidden", &vec![0; d * s.selector_rank as usize])?;
-        self.walk(&launches[2..], shape, 0, 0, "tied scores")
+        self.walk(&launches[2..], shape, 0, 0, "tied scores")?;
+        // The check itself: right drafts and one more than were asked for must fail.
+        let four = BlockShape::new(4, None)?;
+        let mut over = self.pass.draft(four, 0)?.into_iter().find(|l| l.step == Step::Select).context("no selector launch")?;
+        *over.args.last_mut().context("the selector takes no count")? = Arg::Int(5);
+        let err = self.step(&over, four, 0, 0)?;
+        ensure!(self.selected(4)? == 0.0 && err.is_infinite(), "a selector that wrote a fifth draft of four passed");
+        Ok(())
     }
 
     /// The state a round starts from: these caches, and NaN in every buffer the pass writes, so that a kernel
@@ -637,12 +644,33 @@ impl<'a> Bench<'a> {
         }, || caches.map_or(Ok(()), |c| self.round_state(c)))
     }
 
-    /// A call past the last position is refused with the cache and the drafts as they were.
-    fn refusal(&mut self) -> Result<()> {
+    /// A call past the last position is refused with the cache and the drafts as they were. One the host let
+    /// through must not write the cache either when the position on the device is outside the model's.
+    fn refusal(&mut self, rng: &mut Rng) -> Result<()> {
         let before = [self.read("k_cache")?, self.read("drafts")?];
         let shape = BlockShape::new(4, None)?;
         let refused = self.pass.draft(shape, self.plan.max_pos - 2).is_err() && self.pass.context(5, self.plan.max_pos - 2).is_err();
         ensure!(refused && before == [self.read("k_cache")?, self.read("drafts")?], "a drafter call past the last position ran");
+
+        let s = self.spec();
+        let rows = shape.rows;
+        let (kv, qkv) = (rng.bf16((rows * 2 * s.kv_dim() * s.layers) as usize), rng.bf16((rows * (s.q_dim() + 2 * s.kv_dim())) as usize));
+        let appends: Vec<Launch> = self.pass.context(rows, POSITION)?.into_iter().chain(self.pass.draft(shape, POSITION)?)
+            .filter(|l| matches!(l.step, Step::ContextAppend | Step::BlockAppend(0))).collect();
+        ensure!(appends.len() == 2, "a round has two kinds of append");
+        let last = (self.plan.max_pos - rows) as i32;
+        for (at, writes) in [(last, true), (last + 1, false), (i32::MAX, false), (-1, false), (i32::MIN, false)] {
+            for l in &appends {
+                self.set("context_kv", &kv)?;
+                self.set("qkv", &qkv)?;
+                self.set("rotary", &vec![f2bf(1.0); (rows * s.head_dim) as usize])?;
+                for c in ["k_cache", "v_cache"] { self.poison(c)?; }
+                for p in ["position", "context_position"] { self.write(p, 0, &at.to_le_bytes())?; }
+                self.run(l)?;
+                let wrote = ["k_cache", "v_cache"].into_iter().map(|c| Ok(self.read(c)?.iter().any(|&b| b != 0xff))).collect::<Result<Vec<_>>>()?;
+                ensure!(wrote == [writes; 2], "{} at device position {at} wrote (keys, values): {wrote:?}", l.entry);
+            }
+        }
         Ok(())
     }
 }
@@ -669,7 +697,7 @@ pub fn run(plan: &DrafterPlan, g: &Generated, engine: &Engine, p: &Plan, tg: &Ge
     }
     for rows in 2..=MAX_BLOCK_ROWS { b.overlapped(rng, g, tg, rows)?; }
     b.ties(rng)?;
-    b.refusal()?;
+    b.refusal(rng)?;
     let rows = Rows::default();
     for (kernel, case, covers, err) in std::mem::take(&mut b.worst) {
         rows.push(Row { kernel: kernel.clone(), case: case.clone(), err, us: None, gbs: None, covers: covers.clone(), skipped: false });
