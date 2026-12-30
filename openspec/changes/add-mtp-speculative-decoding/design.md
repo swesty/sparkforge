@@ -39,7 +39,10 @@ See proposal.md for motivation. The state this design starts from, at main `8f9d
   the sharing path. The baseline this change is compared with (51.60 tok/s; acceptance 0.778 / 0.567 / 0.398 / 0.287)
   was measured on the lane while it still served MTP k = 4: probes `SHA-884-dflash2-acceptance`, run 1
   (`mtp4-live`, 2026-12-18), whose `results/run1/live-spec.txt` records `{"method":"mtp","num_speculative_tokens":4}`,
-  over `bench.py`'s four prompts (code, math, prose, chat; thinking off; temperature 0; at most 384 tokens). The lane
+  over `bench.py`'s eight prompts (two each of code, math, prose and chat; thinking off; temperature 0; `max_tokens`
+  384; two repetitions; `results/run1/mtp4-live.json`). sparkforge's runs use the same eight prompt texts and 384
+  tokens (probes `SHA-775-mtp/ab-prompts.json`, made by `make-ab-prompts.py` from `bench.py`); the engines differ, so the
+  comparison is of the same workload on two engines. The lane
   moved to DFlash2 on 2026-12-19 (run 9), and the MTP container is kept, stopped, as `vllm_qwen38_next-mtp`
   (measured).
 - **Parent design** `add-inference-engine`: decision 3 (one graph per speculative step, accept on the device, result

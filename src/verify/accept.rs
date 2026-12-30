@@ -8,7 +8,7 @@
 //! A second fixture (the spec's: eight non-negligible tokens a row, draft 1 at probability 0.05 at
 //! row 0) runs 10^6 rounds more, with separate chi-squared tests of the first emitted token, the
 //! accepted count and the token emitted when row 0 rejects; and one round at T = 1e-307 must keep
-//! every draft of logit 20 against logit 0.
+//! every draft of logit 20 against logit 0, and one at T = 3 x 2^-70 every draft of logit 3.
 use super::{bf2f, cfg, f2bf, kernel, philox_words, temperature_reference_excluding, time_us, Ctx, WARMUPS};
 use crate::codegen::{ROW_PARTIAL_BYTES, STOP_TOKEN_SLOTS};
 use anyhow::{ensure, Result};
@@ -37,7 +37,8 @@ struct State {
     ring: Vec<i32>,
     counters: Vec<u64>,
     rounds: u64,
-    /// The next round's catch-up tokens: every token the round produced, whatever the budget.
+    /// The next round's catch-up tokens: every token the round produced, whatever the budget, then
+    /// the last of them again in every remaining slot, so each row the catch-up embeds is a token.
     next: Vec<i32>,
 }
 
@@ -52,7 +53,9 @@ impl State {
     /// token as accepted.
     fn finish(&mut self, e: &[i32], stops: &[i32]) {
         let k = self.counters.len();
-        self.next[..e.len()].copy_from_slice(e);
+        for (i, slot) in self.next.iter_mut().enumerate() {
+            *slot = e[i.min(e.len() - 1)];
+        }
         let (p, budget) = (self.pos as usize, self.remaining);
         let (mut n, mut stop) = (0usize, false);
         for &t in e {
@@ -550,29 +553,33 @@ impl Ctx<'_> {
         let eight = format!("eight-token fixture, draft 1 at p {p_draft:.4} after rounding kept in {draft1_rate:.4} of {ROUNDS} rounds; {}",
             tests.iter().map(|(what, (stat, bins, p))| format!("{what} chi-squared {stat:.1} over {bins} bins (p {p:.3})")).collect::<Vec<_>>().join(", "));
 
-        // A temperature far below f32's (1e-307): the kernels use f32's least positive T, so z/T
-        // stays finite and a draft of logit 20 against one of logit 0 is kept in every row.
-        let mut tiny_logits = vec![0xff80u16; rows * vocab];
-        for r in 0..rows {
-            tiny_logits[r * vocab + ids(r)[0]] = f2bf(20.0);
-            tiny_logits[r * vocab + ids(r)[1]] = f2bf(0.0);
-        }
-        let (dtl, dtt) = (s.memcpy_stod(&tiny_logits)?, s.memcpy_stod(&[1e-307f64])?);
-        let mut dtoff = s.memcpy_stod(&[offset0])?;
-        let mut tst = State::new(k, 64, 1);
-        let mut tdev = Dev::upload(&s, &tst)?;
-        let mut tp = s.alloc_zeros::<u8>(rows * blocks * ROW_PARTIAL_BYTES)?;
-        unsafe {
-            s.launch_builder(fp).arg(&dtl).arg(&dtt).arg(&dseed).arg(&dtoff).arg(&dd).arg(&mut tp).launch(cfg(kp.grid, kp.block, 0))?;
-            s.launch_builder(fs).arg(&dd).arg(&tp).arg(&dtt).arg(&dseed).arg(&mut dtoff).arg(&ds).arg(&mut tdev.token).arg(&mut tdev.pos)
-                .arg(&mut tdev.remaining).arg(&mut tdev.finished).arg(&mut tdev.history).arg(&mut tdev.accepted).arg(&mut tdev.ring_slot)
-                .arg(&mut tdev.ring).arg(&mut tdev.counters).arg(&mut tdev.rounds).arg(&mut tdev.next).launch(cfg(ks.grid, ks.block, 0))?;
-        }
-        let tiny_e: Vec<i32> = (0..rows).map(|r| ids(r)[0] as i32).collect();
-        tst.finish(&tiny_e, &[]);
-        let tiny_got = tdev.download(&s)?;
-        if tiny_got != tst {
-            failures.push(format!("T 1e-307: emitted {:?}, want {tiny_e:?}", &tiny_got.ring[1..2 + k]));
+        // Two near-certain drafts, each against one alternative of logit 0, which every row must keep:
+        // at T = 1e-307, far below f32's least positive T (the kernels use that), a logit of 20; and
+        // at T = 3 x 2^-70, a logit of 3, where 1/T rounds so that z x (1/T) - max computed as one
+        // multiply-add is -65536, not 0 (codex-review fp:644acf121a2a): both kernels round z/T alone.
+        for (t_tiny, z_tiny, what) in [(1e-307f64, 20.0f32, "T 1e-307, logit 20"), (3.0 * 2f64.powi(-70), 3.0, "T 3 x 2^-70, logit 3")] {
+            let mut tiny_logits = vec![0xff80u16; rows * vocab];
+            for r in 0..rows {
+                tiny_logits[r * vocab + ids(r)[0]] = f2bf(z_tiny);
+                tiny_logits[r * vocab + ids(r)[1]] = f2bf(0.0);
+            }
+            let (dtl, dtt) = (s.memcpy_stod(&tiny_logits)?, s.memcpy_stod(&[t_tiny])?);
+            let mut dtoff = s.memcpy_stod(&[offset0])?;
+            let mut tst = State::new(k, 64, 1);
+            let mut tdev = Dev::upload(&s, &tst)?;
+            let mut tp = s.alloc_zeros::<u8>(rows * blocks * ROW_PARTIAL_BYTES)?;
+            unsafe {
+                s.launch_builder(fp).arg(&dtl).arg(&dtt).arg(&dseed).arg(&dtoff).arg(&dd).arg(&mut tp).launch(cfg(kp.grid, kp.block, 0))?;
+                s.launch_builder(fs).arg(&dd).arg(&tp).arg(&dtt).arg(&dseed).arg(&mut dtoff).arg(&ds).arg(&mut tdev.token).arg(&mut tdev.pos)
+                    .arg(&mut tdev.remaining).arg(&mut tdev.finished).arg(&mut tdev.history).arg(&mut tdev.accepted).arg(&mut tdev.ring_slot)
+                    .arg(&mut tdev.ring).arg(&mut tdev.counters).arg(&mut tdev.rounds).arg(&mut tdev.next).launch(cfg(ks.grid, ks.block, 0))?;
+            }
+            let tiny_e: Vec<i32> = (0..rows).map(|r| ids(r)[0] as i32).collect();
+            tst.finish(&tiny_e, &[]);
+            let tiny_got = tdev.download(&s)?;
+            if tiny_got != tst {
+                failures.push(format!("{what}: emitted {:?}, want {tiny_e:?}", &tiny_got.ring[1..2 + k]));
+            }
         }
         // Timed: `accept_sampled` alone (`sample_rows_partials` has its own row) over the last
         // round's partials, on a state with room for the rounds.
@@ -593,7 +600,7 @@ impl Ctx<'_> {
         } else { None };
         self.push("accept_sampled", format!("k {k}, T {temp}: {REPLAYED} rounds replayed exactly; {ROUNDS} rounds from offset {offset0}, \
             chi-squared {stat:.1} over {bins} bins (p {p_value:.3}, pass at 0.001 or above), drafts kept by position {}; {eight}; \
-            T 1e-307 keeps every draft of logit 20; {}",
+            T 1e-307 (logit 20) and T 3 x 2^-70 (logit 3) keep every draft; {}",
             accept_rate.join("/"), if failures.is_empty() { "ok".to_string() } else { failures.join("; ") }),
             if failures.is_empty() { 0.0 } else { f64::INFINITY }, us, 0.0);
         Ok(())
@@ -638,8 +645,9 @@ mod tests {
         assert_eq!((st.pos, st.token, st.remaining, st.finished, st.accepted), (42, 6, 0, 1, 1));
         assert_eq!(&st.ring[..6], &[2, 5, 6, -7, -7, -7]);
         assert_eq!((&st.history[41..44], st.counters.as_slice(), st.rounds), (&[5, 6, -7][..], &[1, 0, 0, 0][..], 1));
-        // The next round's catch-up tokens are every token the round produced, past the budget too.
-        assert_eq!(st.next, [5, 6, 7, -7, -7]);
+        // The next round's catch-up tokens are every token the round produced, past the budget too,
+        // and no slot keeps the buffer's -7: the rest repeat the last token.
+        assert_eq!(st.next, [5, 6, 7, 7, 7]);
         st.remaining = 10;
         st.finished = 0;
         // Cut by the stop token 9 (draft 2): row 1's state again.
@@ -647,6 +655,7 @@ mod tests {
         assert_eq!((st.pos, st.token, st.remaining, st.finished, st.ring_slot, st.accepted), (44, 9, 8, 1, 2, 1));
         assert_eq!(&st.ring[6..9], &[2, 8, 9]);
         assert_eq!(st.counters, [2, 0, 0, 0]);
+        assert_eq!(st.next, [8, 9, 10, 10, 10]);
         // A whole round keeps row j: four drafts and the row 4 token.
         st.remaining = 10;
         st.finished = 0;

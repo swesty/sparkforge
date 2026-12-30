@@ -150,7 +150,8 @@ M = 5 pass. Per speculative step the sampler then runs:
   a single row filled only one SM (published, above).
 - **Acceptance sets the payoff.** gb10-kernel-lab measured 82% acceptance on live traffic (92%, 86%, 79%, 72% by draft
   position, about 4.3 tokens per step) and 47–58% on the A/B prompt (measured in vLLM: lab:REPORT.md §5).
-- **Acceptance length by k on the fleet suite.** vLLM's MTP k = 4 on spark-5 accepted 0.778, 0.567, 0.398 and 0.287 of
+- **Acceptance length by k on the fleet suite** (SHA-884 `bench.py`: eight prompts, two each of code, math, prose and
+  chat; 384 tokens; temperature 0, thinking off). vLLM's MTP k = 4 on spark-5 accepted 0.778, 0.567, 0.398 and 0.287 of
   drafts at positions 0–3 (accepted over drafted, so each already includes the earlier positions' rejections), for an
   acceptance length (tokens per verify step) of 3.03 and 51.60 tok/s; k = 3 gave 2.74–2.76 and 50.99–51.08 tok/s
   (measured in vLLM: probes:SHA-884-dflash2-acceptance/README.md, runs 1 and 3, 2026-12-18). Summing the positions gives

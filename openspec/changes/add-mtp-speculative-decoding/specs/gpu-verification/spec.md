@@ -10,7 +10,8 @@ step's layer boundaries are. The reference SHALL follow the model's reference im
 formulas.
 
 #### Scenario: Flash Next MTP layer
-- **WHEN** `verify configs/qwen3.8-flash-next-nvfp4.json` runs the MTP check from a prefilled prompt
+- **WHEN** `verify configs/qwen3.8-flash-next-nvfp4.json --mtp 4` runs the MTP check from a prefilled prompt (without
+  `--mtp` the plan has no MTP kernels to check)
 - **THEN** each MTP boundary is within tolerance of the CPU reference and the draft token equals the reference's argmax
 
 ### Requirement: The accept kernel is checked exactly at temperature 0
@@ -53,7 +54,8 @@ plain steps from the same state, and the state selected after each accepted coun
 
 ### Requirement: Speculative throughput is measured on the fleet prompts
 
-`generate --mtp` SHALL be benchmarked on the fleet A/B prompts (four prompts, 256 tokens, temperature 0, thinking off)
+`generate --mtp` SHALL be benchmarked on the fleet A/B prompts (the eight prompts of SHA-884's `bench.py`, two each of
+code, math, prose and chat; 384 tokens, the baseline's `max_tokens`; temperature 0, thinking off)
 on spark-5 with the GPU otherwise idle, beside the same prompts without `--mtp`, and the run SHALL be saved with the
 command, host, CUDA version, commit, tok/s and acceptance.
 
