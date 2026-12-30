@@ -222,9 +222,11 @@ fn limit(floor: f64) -> f64 {
     }
 }
 
-/// The lowest passing top-1 agreement for a floor whose two runs agree on this fraction.
+/// The lowest passing top-1 agreement for a floor whose two runs agree on this fraction. An agreement of
+/// exactly the limit passes, so the limit sits 1e-12 low: more than its rounding error, and far less than
+/// one more mismatch (1 / positions).
 pub fn min_top1(floor_agreement: f64) -> f64 {
-    MIN_TOP1.min(1.0 - FLOOR_FACTOR * (1.0 - floor_agreement))
+    MIN_TOP1.min(1.0 - FLOOR_FACTOR * (1.0 - floor_agreement) - 1e-12)
 }
 
 impl Limits {

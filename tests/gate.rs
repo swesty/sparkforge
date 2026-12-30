@@ -397,12 +397,26 @@ fn a_negative_or_non_finite_floor_gives_no_limits() {
 fn the_top1_minimum_follows_a_floor_that_disagrees_more_than_the_band() {
     // Qwen3.8 Flash Next: Hugging Face in BF16 agrees with itself in float32 on 94.31% of the fixed set.
     let l = Limits::from_floor(&Metrics { top1_agreement: 0.9431, ..floor_of(0.01) }).unwrap();
-    assert!((l.min_top1 - 0.91465).abs() < 1e-12, "{}", l.min_top1);
+    assert!((l.min_top1 - 0.91465).abs() < 1e-9, "{}", l.min_top1);
     let pass = |top1| gate::judge(&metrics(top1, 0.0), &l, Scope::Full).unwrap().pass;
     assert!(pass(0.9438) && pass(0.9431) && !pass(0.9146));
     // A floor that agrees at least as well as the band's edge asks for changes nothing.
     for (floor, want) in [(1.0, 0.965), (0.98, 0.965), (0.97, 0.955)] {
-        assert!((gate::min_top1(floor) - want).abs() < 1e-12, "{floor}");
+        assert!((gate::min_top1(floor) - want).abs() < 1e-9, "{floor}");
+    }
+}
+
+#[test]
+fn the_top1_minimum_allows_exactly_one_and_a_half_times_the_floors_mismatches() {
+    // 18 of 20 in the floor allows 17 of 20. In f64, 1 - 1.5 (1 - 0.9) is just above 0.85.
+    let agreement = |misses: u32, n: u32| f64::from(n - misses) / f64::from(n);
+    for n in 1..=600 {
+        for floor in (0..n).take_while(|f| 3 * f < 2 * n) {
+            let most = (3 * floor / 2).max(35 * n / 1000);
+            let limit = gate::min_top1(agreement(floor, n));
+            assert!(agreement(most, n) >= limit, "{most} of {n} misses, floor {floor}");
+            assert!(agreement(most + 1, n) < limit, "{} of {n} misses, floor {floor}", most + 1);
+        }
     }
 }
 
