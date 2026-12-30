@@ -1,6 +1,6 @@
 # sparkforge performance: where it stands against vLLM
 
-Last updated 2026-12-29. Every number below comes from a merged PR body, a Linear ticket comment, or a
+Last updated 2026-12-30. Every number below comes from a merged PR body, a Linear ticket comment, or a
 saved run in the private `sparkforge-probes` repo (`runs/`, `SHA-<n>-*/`); the source is named next
 to each table. Nothing here was re-measured when this page was written.
 
@@ -11,7 +11,8 @@ to each table. Nothing here was re-measured when this page was written.
 **Conclusion.** On Qwen3.8 Flash Next at batch 1 and a 4K context, sparkforge decodes 11–12% faster than vLLM without
 speculation (31.5–31.8 tok/s against 28.33), and 26–27% slower than vLLM's production recipe, which uses speculative
 decoding (43.0). With its own MTP speculative decoding (SHA-775) sparkforge decodes the fleet's 8 A/B prompts at
-42.7 tok/s against vLLM's 51.6 with the same k=4, at the same acceptance. A cold 16K prompt reaches its first token in 2.76 s against vLLM's 4.70 s, 1.70× faster and 1.8 times
+49.5 tok/s against vLLM's 51.6 with the same k=4, at the same acceptance (SHA-1484, timed before SHA-1432's faster verify
+kernels merged). A cold 16K prompt reaches its first token in 2.76 s against vLLM's 4.70 s, 1.70× faster and 1.8 times
 the project's 1.5 s target.
 
 The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
@@ -112,29 +113,40 @@ A node-level trace of the prose prompt at `f0842da` (`ckpt-16k-prose-nsys`; one 
 
 Reproducing DGPP and SGLang on spark-5 with the same harness is the last item in SHA-914's work list.
 
-### Speculative decoding on the 8 fleet A/B prompts (SHA-775)
+### Speculative decoding on the 8 fleet A/B prompts (SHA-775, SHA-1484)
 
 `generate --mtp 4` (4 drafts from the checkpoint's MTP layer, checked in one 5-row verify pass, greedy) against vLLM's
-native MTP k=4 on the same 8 prompts, 384 output tokens each. sparkforge timed at `aa5fe9b` on spark-5 (driver
-580.178.04, CUDA 13.0.88), runs `runs/2026-12-29-SHA-775-fixed-*` in sparkforge-probes; vLLM from SHA-884's run.
+native MTP k=4 on the same 8 prompts, 384 output tokens each. sparkforge timed on spark-5 (driver 580.178.04, CUDA
+13.0.88) at `55547ff`, runs `runs/2026-12-30-SHA-1484-*` in sparkforge-probes, both draft heads in alternating order; plain
+decode at `aa5fe9b`, runs `runs/2026-12-29-SHA-775-fixed-*`; vLLM from SHA-884's run.
 
 | | tok/s, mean of 8 prompts | acceptance by draft position | source |
 |---|---|---|---|
 | vLLM + b12x, native MTP k=4 | 51.60 | 0.778 / 0.567 / 0.398 / 0.287 | SHA-884 run 1 (`mtp4-live`) |
-| sparkforge `--mtp 4`, prompt token by token | **42.68** (29.8 to 57.1 by prompt) | 0.761 / 0.562 / 0.409 / 0.281 | probes `SHA-775-mtp` lane stop 5 |
-| sparkforge `--mtp 4`, prompt in chunks (the default) | 42.46 | 0.787 / 0.572 / 0.411 / 0.281 | same |
-| sparkforge, no speculation, token by token | 31.32 | – | same |
+| sparkforge `--mtp 4`, drafts on the 4-bit `lm_head` copy (the default), prompt token by token | **49.52** (35.4 to 66.2 by prompt) | 0.762 / 0.563 / 0.404 / 0.281 | probes `SHA-1484-mtp-draft-head` |
+| the same, prompt in chunks (the default) | 48.48 | 0.760 / 0.541 / 0.372 / 0.258 | same |
+| the same build with `--mtp-draft-head off`, prompt token by token | 42.59 (29.7 to 56.9) | 0.758 / 0.559 / 0.408 / 0.279 | same |
+| sparkforge, no speculation, token by token | 31.32 | – | probes `SHA-775-mtp` lane stop 5 |
 
-- **Direct observation:** with `--token-by-token` the output ids of `--mtp 4` equal plain decode's on all 8 prompts,
-  and acceptance is within 0.02 of vLLM's at every draft position, so the 17% gap to vLLM is the cost of a round, not
-  the drafts' quality. In a round (an nsys trace of 16 rounds, shares only), the 5-row verify pass and accept take
-  62.7%, the four drafts' reads of the full `lm_head` 22.2% (SHA-781 adds a 4-bit copy for them), per-row verify
-  kernels 8.1% and `state_select` 1.4%.
+- **Direct observation:** with `--token-by-token` the output ids of `--mtp 4` equal plain decode's on all 8 prompts with
+  either draft head, and acceptance is within 0.02 of vLLM's at every draft position.
+- **Direct observation:** the 4-bit head takes 10.4 to 11.8 ms off a round on every prompt (pooled 75.3 to 64.6 ms) and tokens per
+  round stay the same (3.004 and 3.010). It costs 0.33 GiB, and the load takes no longer (medians 57.9 and 57.4 s). In a traced round (nsys, 16
+  rounds, shares only) the four draft reads of the head take 6.4 ms, against 16.3 in SHA-775's trace; the 5-row verify pass and accept
+  are 72.5% of the round, the drafts' heads 10.0%, per-row verify kernels 9.4%, the rest of the drafts 6.3% and `state_select` 1.6%.
+- **Conclusion:** the 4% gap to vLLM in these runs is the cost of a round, not the drafts' quality. vLLM's rounds average 62.0 ms over the 16
+  requests of its run (tokens per round over tok/s), sparkforge's 64.7 over the 8 prompts.
+- **What the runs' records say:** all 24 timed runs read `gpu_shared: no`. `cpu_shared` is `yes` in 7 of the 16 token-by-token runs and 3
+  of the 8 chunked ones, for one 5 s reading (three in one run) of 1.0 to 1.7 cores used by system daemons, each at least 30 s before
+  the run ended. Decode is the last 6 to 13 s, so no such reading overlaps a decode time above. On the three prompts where both token-by-token runs read `no`
+  (1, 2 and 3) the saving is 10.4 to 10.5 ms a round.
 - **Direct observation (SHA-1432, PR #235):** its faster 2-to-8-row kernels cut the 5-row verify pass inside a real round from 50.0 to 45.9 ms and
   the round from 73.2 to 68.7 ms, with the same output ids (medians of two traces a side on one prompt, `main` `dcf30e1` against `9e443b9`,
   probes `runs/2026-12-30-SHA-1432-round-*`). The traces read `cpu_shared: yes` from nsys itself, so they split a round's time and are not a
-  speed to quote; the table above predates the change.
-- **Direct observation:** on the two prose prompts (2.2 tokens a round) `--mtp 4` is 4–5% slower than plain decode (29.8 and 30.2 against 31.3 tok/s).
+  speed to quote; the table above predates the change, and the traces used the full head for drafts. Inference, not measured: the two savings touch
+  different kernels, so together a round would take about 60 to 61 ms and the 8 prompts about 53 tok/s.
+- **Direct observation:** on the two prose prompts (2.3 tokens a round) `--mtp 4` decodes at 36.2 and 35.4 tok/s, faster than plain decode (31.3).
+  With the full head it is slower (29.8 and 29.7).
 - **Caveat:** chunked prompts are not bit-repeatable (the MoE down adds rows with atomics), so chunked output can differ
   from plain decode's at near ties; the token-by-token rows are the exact ones.
 
@@ -369,7 +381,8 @@ over the layers that use them; section 1 has the measured prompt.
 | `moe_mixed_down` prefetch under PDL; faster `moe_router` top-k | SHA-995, SHA-942 | merged | PRs #126, #147 |
 | Lossless 12-bit storage, on by default (step below the 32 ms target) | SHA-916 | merged | PRs #151, #153, #157 |
 | Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979, SHA-1336 | merged; the MTP verify pass runs them | PRs #160, #205 |
-| MTP speculative decoding (`generate --mtp K`): 42.7 tok/s on the 8 A/B prompts | SHA-775 | merged with this change | sparkforge-probes `SHA-775-mtp` |
+| MTP speculative decoding (`generate --mtp K`): 42.7 tok/s on the 8 A/B prompts | SHA-775 | merged | sparkforge-probes `SHA-775-mtp` |
+| MTP drafts scored with the 4-bit `lm_head` copy: 42.6 → 49.5 tok/s on the same prompts | SHA-1484 | merged with this change | sparkforge-probes `SHA-1484-mtp-draft-head` |
 | The 2-to-8-row kernels made faster, and one launch for the recurrence: a chained pass without attention 48.5 → 42.5 ms at 5 tokens, 65.9 → 54.0 at 8 | SHA-1432 | merged; the verify pass runs the faster kernels, but not the one-launch recurrence yet | PR #235, [`gemv-m2-5.md`](../knowledge/playbooks/gemv-m2-5.md) |
 | `gemv_gdn_in_proj` in 960-thread, 15 KB blocks (close to the bandwidth probe's best, 1,024 threads and 16 KB) | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
 | MoE gate/up and down | SHA-804 | tried, kernels unchanged: no version made the layer or the step faster | [`moe-grouped-gemv.md`](../knowledge/playbooks/moe-grouped-gemv.md), "Tried" |

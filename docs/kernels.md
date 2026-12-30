@@ -28,7 +28,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
-| MTP draft layer (input fusion, `fc` GEMVs, QSA projections, HyperConnection mixers, F9 MoE), one row | `gemv_mtp_qsa_in_proj` 289.8 µs, 246 GB/s; `gemv_mtp_fc_embedding` 57.0 µs, 230; `mtp_moe_mixed_gate_up` 162.2 µs, 231; `gemv_mtp_hc_up` 29.9 µs | 225 GB/s | SHA-775 (`7851da7`, run `mtp-kernels-bench-3`) | SHA-781: the drafts' `lm_head` read (22% of a round) |
+| MTP draft layer (input fusion, `fc` GEMVs, QSA projections, HyperConnection mixers, F9 MoE), one row | `gemv_mtp_qsa_in_proj` 289.8 µs, 246 GB/s; `gemv_mtp_fc_embedding` 57.0 µs, 230; `mtp_moe_mixed_gate_up` 162.2 µs, 231; `gemv_mtp_hc_up` 29.9 µs | 225 GB/s | SHA-775 (`7851da7`, run `mtp-kernels-bench-3`) | the drafts' `lm_head` reads, 16.3 ms of a round, take 6.4 on the 4-bit copy (SHA-1484) |
 | Verify widths at M = 5 (the MTP verify pass) | `gemv_lm_head_m5` 4,032.0 µs, 237 GB/s; `gemv_gdn_in_proj_m5` 186.4 µs, 233; `moe_mixed_gate_up_m5` with down 401.7 µs, 240 (448.0 before SHA-1432 in the same session); `mtp_moe_mixed_gate_up_m8` with down 698.1 µs, 224 (751.9 before) | 225 GB/s | PRs #160, #205 (SHA-979, SHA-1336), SHA-1432; run by SHA-775 | `gdn_recurrence_m<M>` is not in the engine yet |
 | Speculation control: `argmax_rows`, `sample_rows_partials`, `accept_greedy`, `accept_sampled`, `state_select`, `qsa_draft_selection` | 20.6, 332.6, 4.1, 17.7, 1,066.2 (217 GB/s) and 4.1 µs | `state_select` under 2% of a round (D3): 1.4% measured | SHA-775 (`7851da7`) | none |
 | PDL on the decode graph | −0.56 ms per token at 4K | est. 0.24–0.76 ms | branch for SHA-948, not merged | two follow-up tests in the SHA-948 comment |
@@ -252,7 +252,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
 - `gemv_lm_head_draft` and, with `--verify-rows`, `gemv_lm_head_draft_m<M>` (only with `--draft-head`) — the dense NVFP4
   GEMV over a 4-bit copy of a BF16 `lm_head`, for a drafter. The loader makes the copy (`load_plan::quantize_nvfp4`): vLLM's
   global scale, and per 16 weights the E4M3 scale with the least squared error among the 8 around the block's largest value.
-  The decode program never binds it; the DFlash2 drafter does. On spark-5 it takes 1.491 ms at one row (240 GB/s) and 1.44 to
+  Only drafts read it: every MTP draft of `generate --mtp` by default (SHA-1484), and the DFlash2 drafter. In a traced MTP round a launch
+  takes 1.58 ms (median of 75, `runs/2026-12-30-SHA-1484-round-nsys`). Alone on spark-5 it takes 1.491 ms at one row (240 GB/s) and 1.44 to
   1.60 ms at 2 to 8 (sparkforge-probes `runs/2026-12-29-SHA-884-head4-pr-bench`), against 3.8 ms for the 12-bit head.
 - `hc_down_pre_m<M>`, then `gemv_hc_down_inject_m<M>` or `gemv_hc_down_final_m<M>` (M = 2..8, only with `--verify-rows`) —
   the HyperConnection down for the M tokens of a speculative verify pass, as two kernels. The first combines and

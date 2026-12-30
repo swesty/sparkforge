@@ -1,5 +1,6 @@
 //! Replace individual MXFP8 projections (BF16 in the MTP layer) with the row stacks read by the
-//! decode kernels, and a BF16 matrix bound in the 12-bit form with its packed rows and tables.
+//! decode kernels, and a BF16 matrix bound in the 12-bit form with its packed rows and tables; and
+//! add the 4-bit copy of a matrix bound as one beside it.
 use super::{binding::Buffer, program::{MtpPart, Stage}};
 use crate::bf12::Layout;
 use crate::load_plan::{self, LoadPlan, Piece};
@@ -50,6 +51,29 @@ pub fn assemble(
             ensure!(prev == layout, "{canonical} is bound in the 12-bit form both {} and {}", prev.name(), layout.name());
         }
     }
+    // A matrix bound as `<tensor>.nvfp4`, `.nvfp4_scale` and `.nvfp4_gscale` gets a 4-bit copy. The
+    // copy is lossy, so the matrix's own form (BF16 or 12-bit) stays for the kernels that read it.
+    // Its source is looked up before the 12-bit form takes the matrix's buffer.
+    let copied = |b: &Buffer| -> Option<String> {
+        let name = b.checkpoint_name()?;
+        [".nvfp4", ".nvfp4_scale", ".nvfp4_gscale"].iter().find_map(|s| name.strip_suffix(s)).map(String::from)
+    };
+    for canonical in packed.iter().filter_map(copied).collect::<BTreeSet<_>>() {
+        let input = by_name
+            .get(&canonical)
+            .and_then(|&i| source[i].as_ref())
+            .with_context(|| format!("missing matrix {canonical} for its 4-bit copy"))?;
+        let [Piece::Tensor(stored)] = input.pieces.as_slice() else {
+            anyhow::bail!("{canonical} must be one stored tensor");
+        };
+        let buffers = load_plan::nvfp4_buffers(ck, &canonical, stored, input.group)?;
+        ensure!(
+            buffers.iter().all(|b| !by_name.contains_key(&b.name)),
+            "the 4-bit copy of {canonical} conflicts with a stored tensor"
+        );
+        load.bytes += buffers.iter().map(|b| b.bytes).sum::<u64>();
+        load.buffers.extend(buffers);
+    }
     let mut in_12_bits = BTreeSet::new();
     let mut stacked = BTreeSet::new();
     for binding in &packed {
@@ -57,6 +81,9 @@ pub fn assemble(
             unreachable!()
         };
         let stage = *stage;
+        if copied(binding).is_some() {
+            continue;
+        }
         if let Some((canonical, _)) = twelve_bit(binding)? {
             if !in_12_bits.insert(canonical.clone()) {
                 continue;
@@ -78,7 +105,7 @@ pub fn assemble(
                 buffers.iter().all(|b| !by_name.contains_key(&b.name)),
                 "the 12-bit form of {canonical} conflicts with a stored tensor"
             );
-            // The one place the load's bytes change: by amounts the tensor's header fixes.
+            // Like a 4-bit copy's, a change to the load's bytes by amounts the tensor's header fixes.
             load.bytes = load.bytes - input.bytes + buffers.iter().map(|b| b.bytes).sum::<u64>();
             load.buffers.extend(buffers);
             continue;
