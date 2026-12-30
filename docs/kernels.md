@@ -38,7 +38,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 16.55 ms a layer for 16,384 tokens (`gate_up` 135 TFLOP/s, 27% of peak; `down` 66, 13%), from 17.18 in the same session | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759, SHA-1323 (two blocks per SM), SHA-1455 (`down` keeps its activations) | the gap to the floor, 3.6× here (every layer takes 16.2–17.3 ms at 16K): `gate_up`'s loads (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
 | MoE layer at prefill (router GEMM, top-k, device route table, MXFP8 shared expert, grouped routed experts), Flash Next | 945 ms per 16K prefill over 48 layers' real routes: routed 806, shared 84, router and top-k 51, route table 5 (SHA-1455, median of 3; its base read 972 in the same session, routed 831) | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323, SHA-1455; shared expert SHA-1349, folded into three kernels in SHA-1429 | the 16K prompt timed again; the routed experts, 85% of the layer (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
 | MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | `generate` on the chunk runner (SHA-1361), which calls it for GDN, QSA and the shared expert; cuDNN is 4–13% faster on three shapes at 4,096 |
-| HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96 | memory floor 5.80 ms a mixer, 0.56 s; vLLM 0.73–1.0 s | SHA-1360 | `--hc-one-pass` (SHA-1380, off by default): 7.0–7.3 ms a mixer against 8.6–8.7 in the same session, but it moves a BF16 rounding; a full accuracy benchmark decides (SHA-1430) |
+| HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 7.0–7.3 ms a mixer, 0.67–0.70 s over 96 | memory floor 4.52 ms a mixer, 0.43 s; vLLM 0.73–1.0 s | SHA-1360, SHA-1380, SHA-1430 | One pass over the streams, the default since it passed a full accuracy benchmark (SHA-1430). The exact kernels (`--hc-exact`) take 8.4–8.9 ms |
 | QSA at prefill (K/V and index prep, top-512 selection, gated attention), Flash Next | 16,384 tokens: 15.6 ms a layer, 0.187 s over 12 (prep 0.496, selection 2.15, attention 13.1) | attention's matrix work 5.5 ms a layer; vLLM's attention alone about 62 ms, 29.4 with the lab's fixes | SHA-757 | dependent instructions in the attention (`knowledge/playbooks/qsa-attention.md`, "Open questions") |
 | GDN at prefill (`gdn_prefill`: convolution, norms, gates, recurrence and gated norm), Flash Next | 16,384 tokens: 3.49–3.58 ms a layer, 126–129 ms over 36 | memory floor 2.85 ms a layer, 103 ms; vLLM's GDN core 308 ms over 36 | SHA-778 | a Flash Next `prefill_chunk` to call it |
 
@@ -326,14 +326,14 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   (`knowledge/playbooks/ple.md`).
   `engine::chunk::ChunkRunner` calls it.
 
-- `hc_prefill_combine`, `hc_prefill_down`, `hc_prefill_up`, `hc_prefill_unpack` — Flash Next's HyperConnection mixer over a
-  prompt chunk (SHA-1360), with decode's BF16 rounding points. `combine` adds the pending block output and writes one norm
+- `hc_prefill_combine_down`, `hc_prefill_up`, `hc_prefill_unpack`, and with `--hc-exact` `hc_prefill_combine` and `hc_prefill_down` in place of the first — Flash Next's HyperConnection mixer over a
+  prompt chunk (SHA-1360). The exact kernels have decode's BF16 rounding points: `combine` adds the pending block output and writes one norm
   factor per stream; `down` and `up` rebuild the normalized values from those, so the normalized streams are never written.
   A `down` block owns 128 tokens of one stream, and the last of a tile's four blocks adds their partial sums in stream
   order. With 12-bit down weights, `unpack` first rebuilds one mixer's BF16 weights in a buffer all mixers share.
-  `hc_prefill::HcPrefill` checks every buffer before launching. 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96
+  `hc_prefill::HcPrefill` checks every buffer before launching. 16,384 tokens, exact: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96
   (`knowledge/playbooks/hyperconnection.md`).
-  With `--hc-one-pass` (off by default, SHA-1380), `hc_prefill_combine_down` replaces `combine` and `down`: one read of the
+  By default (SHA-1380, SHA-1430) `hc_prefill_combine_down` replaces `combine` and `down`: one read of the
   streams, with each stream's norm factor applied to its sums at the end, after the BF16 rounding. 16,384 tokens: 4.70 ms
   against 3.41 + 2.82 ms.
   `engine::chunk::ChunkRunner` calls it.
@@ -343,17 +343,18 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   prompt's last chunk the final mixer and the head run on its last row with decode's kernels; every other stage has a chunk
   kernel. `generate` runs its prompt this way, in chunks of up to 16,384 tokens. Each chunk is captured as one CUDA graph at
   its own token count and launched once, while the host reads the next chunk's PLE rows. `--token-by-token` runs the prompt
-  through the decode graph instead, as before; it is the reference for decode's own arithmetic. **Two stages do not compute decode's function**, because a chunk's GEMMs round activations as the checkpoint was
+  through the decode graph instead, as before; it is the reference for decode's own arithmetic. **Three stages do not compute decode's function.** A chunk's GEMMs round activations as the checkpoint was
   quantized and decode's GEMVs keep them in BF16: GDN's and QSA's projections (FP8 against BF16) and the routed experts (FP4
-  against BF16). `tests/prefill_chunk.rs` therefore compares the runner, on a small random model with the routed experts zeroed,
-  with decode's kernels run token by token on projection inputs that host code rounded to FP8. On spark-5 layer 0's state agrees
-  within 0.0005 of its rms, and the logits at the last token and after 7 more within 0.021. Against decode as it runs, the
-  logits differ by up to 0.22, and rounding decode's own inputs gives the same 0.22. The routed experts are compared with a
+  against BF16). The one-pass mixer applies its norm factor after a BF16 rounding, and decode before it (SHA-1430). `tests/prefill_chunk.rs` therefore compares the runner, on a small random model with the routed experts zeroed,
+  with decode's kernels run token by token on projection inputs that host code rounded to FP8 and on the one pass's sums, also from host code. On spark-5 layer 0's state agrees
+  within 0.0005 of its rms, and the logits at the last token and after 7 more within 0.023. Against decode as it runs, the
+  logits differ by up to 0.27, and decode with those roundings by up to 0.26. The routed experts are compared with a
   **W4A4 reference**: decode's own MoE kernels with the experts' inputs rounded to FP4 by host code. Given the rows that a chunk's
-  MoE stages read, the reference is 0.019 to 0.021 of the output's rms from what the chunk wrote, in every layer, and decode's
+  MoE stages read, the reference is 0.021 to 0.023 of the output's rms from what the chunk wrote, in every layer, and decode's
   W4A16 is 0.10 to 0.11 from it. Whole prompts agree less, because a difference of under 1% in an expert layer's input can move FP4
-  codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by 0.14 to 0.20 of what the
-  experts add, against 0.32 for W4A16, and with experts in one later layer by 0.12 to 0.15. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
+  codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by a median of 0.20 of what the
+  experts add (12 prompts), and with experts in one layer by 0.03 to 0.11. Single prompts range further, with the exact mixer as much as
+  with the one pass, so the test judges medians. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
 
   **On the checkpoint** (spark-5, 2026-12-29, `68e7b0e`; 100 and 1,024 tokens at `3a4e7de`, whose Flash Next kernels are the same byte for
   byte; sparkforge-probes `SHA-1361-flash-next-prefill`, `checkpoint/layers-full.log` and `layers-main.log`): distances of a chunk's layers

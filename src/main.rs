@@ -242,11 +242,11 @@ enum Cmd {
         /// and not the same arithmetic: decode keeps activations in BF16 that chunks round to FP8 and FP4
         #[arg(long)]
         token_by_token: bool,
-        /// Flash Next: run the prompt's HyperConnection combine and down product in one pass over the
-        /// streams. Faster, but it applies the norm factor after a BF16 rounding, where decode applies
-        /// it before. Not the default: its effect on the model's answers is not proven yet
+        /// Flash Next: run the prompt's HyperConnection combine and down product in two kernels, which
+        /// round where decode does. The default does both in one pass over the streams: faster, with the
+        /// norm factor applied after a BF16 rounding
         #[arg(long, conflicts_with = "token_by_token")]
-        hc_one_pass: bool,
+        hc_exact: bool,
         #[arg(long, default_value = "/usr/local/cuda/include")]
         cuda_include: String,
         /// Also write the --bench-ctx timings (every step, median, tok/s, ceiling) and the
@@ -268,7 +268,7 @@ enum Cmd {
         /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
         /// on request, the residual stream at every layer boundary. Protocol: `sparkforge::serve`.
         /// Diagnostics go to stderr.
-        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_one_pass", "json", "no_pdl"])]
+        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_exact", "json", "no_pdl"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
         /// steps [default: 8192, or max_position_embeddings if smaller]
@@ -309,7 +309,7 @@ struct Sampling {
 #[allow(clippy::too_many_arguments)]
 fn generate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, bench_prefill: &[usize], token_by_token: bool, hc_one_pass: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    tokenizer: Option<&std::path::Path>, bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
 ) -> Result<()> {
     use sparkforge::engine::{binding::Buffer, chunk::ChunkRunner, graph::DecodeGraph, memory::DecodeMemory,
         ple::PleHash, prefill::{ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram};
@@ -323,7 +323,7 @@ fn generate_flash_next(
     let capacity = u32::try_from(bench_prefill.iter().copied().fold(positions, usize::max))?;
     anyhow::ensure!(capacity <= spec.max_pos, "{capacity} positions exceed max_position_embeddings {}", spec.max_pos);
     let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: capacity, verify_rows: vec![] }, storage)?;
-    let plan = if hc_one_pass { plan.with_hc_one_pass()? } else { plan };
+    let plan = if hc_exact { plan.with_hc_exact()? } else { plan };
     for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
     }
@@ -529,7 +529,7 @@ fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &st
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, hc_one_pass: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -544,11 +544,11 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or context sweeps");
         let open_secs = opened.elapsed().as_secs_f64();
-        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, hc_one_pass, cuda_include, sampling, pdl, storage);
+        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, hc_exact, cuda_include, sampling, pdl, storage);
     }
     anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
     anyhow::ensure!(!token_by_token, "--token-by-token applies to Flash Next prompts");
-    anyhow::ensure!(!hc_one_pass, "--hc-one-pass applies to Flash Next prompts");
+    anyhow::ensure!(!hc_exact, "--hc-exact applies to Flash Next prompts");
     // The dense runtime has no eligible linear: say so, as the plan does, and run as stored.
     for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
@@ -763,11 +763,11 @@ struct Common {
     /// kernel takes them (the same output bits, three quarters of the bytes read per token)
     #[arg(long, value_enum, default_value = "auto")]
     bf16_storage: Storage,
-    /// Flash Next: run the prompt's HyperConnection combine and down product in one pass over the
-    /// streams. Faster, but it applies the norm factor after a BF16 rounding, where decode applies it
-    /// before. Not the default: its effect on the model's answers is not proven yet
+    /// Flash Next: run the prompt's HyperConnection combine and down product in two kernels, which
+    /// round where decode does. The default does both in one pass over the streams: faster, with the
+    /// norm factor applied after a BF16 rounding
     #[arg(long)]
-    hc_one_pass: bool,
+    hc_exact: bool,
     /// Verify widths to plan, generate and check width variants for: comma-separated activation-row
     /// counts M in 2..8, the rows one speculative verify launch computes (k drafts + 1)
     #[arg(long, value_delimiter = ',')]
@@ -804,7 +804,7 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
         (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
     let p = plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone() }, c.bf16_storage.into())?;
-    let p = if c.hc_one_pass { p.with_hc_one_pass()? } else { p };
+    let p = if c.hc_exact { p.with_hc_exact()? } else { p };
     Ok((if c.draft_head { p.with_draft_head(&c.verify_rows)? } else { p }, allowed))
 }
 
@@ -1218,10 +1218,10 @@ fn main() -> Result<()> {
             serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_one_pass, cuda_include, json, no_pdl, capacity, bf16_storage, .. } => {
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_exact, cuda_include, json, no_pdl, capacity, bf16_storage, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_one_pass, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into())?;
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_exact, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into())?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes } => {

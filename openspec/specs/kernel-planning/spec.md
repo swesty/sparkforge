@@ -1114,22 +1114,6 @@ When the planned prefill tokens exceed the positions the caches hold, the plan S
 - **WHEN** a hybrid model with 16,384 positions is planned for 16,384 prefill tokens
 - **THEN** it gets a QSA prefill plan
 
-### Requirement: The one-pass mixer is an option of the prefill plan
-
-The mixer prefill plan SHALL use the one-pass combine and down kernel only when asked. Without the option the plan and every generated file SHALL stay byte-identical. With it, the down tile's shared memory SHALL also hold a norm factor per token and the sums of squares they come from. Asking for it SHALL fail, naming the reason, when the plan has no mixer prefill plan or a block lacks the memory.
-
-#### Scenario: Default
-- **WHEN** Flash Next is planned without the option
-- **THEN** plan.json does not name the one pass, and the combine and down kernels are generated
-
-#### Scenario: Option on Flash Next
-- **WHEN** Flash Next is planned for 16,384 prefill tokens with the option
-- **THEN** the down tile needs 90,128 bytes of shared memory and nothing else in the plan changes
-
-#### Scenario: Dense model
-- **WHEN** Llama 3.1 8B is planned with the option
-- **THEN** planning fails stating that the model has no HyperConnection mixers
-
 ### Requirement: The shared width must pair whole gate and up tiles
 
 A MoE-layer prefill plan SHALL need a shared expert whose width is a multiple of 64. Otherwise the plan SHALL carry a note naming the width, and hold no MoE-layer prefill plan.
@@ -1186,3 +1170,23 @@ The grouped plan SHALL record whether a `down` block keeps 64 rows' whole activa
 #### Scenario: Experts too wide
 - **WHEN** Inkling 2 mini (expert width 1,152) is planned for GB10 with 16,384 prompt tokens
 - **THEN** 62,208 bytes do not fit, so `down` streams its rows in 2 stages of BM = 128, 43,008 bytes, with one block per N-tile of its group of 3
+
+### Requirement: The one-pass mixer is the prefill plan's default
+
+The mixer prefill plan SHALL use the one-pass combine and down kernel when a block has the shared memory for it: the down tile's, plus a norm factor per token and the sums of squares they come from. Otherwise it SHALL use the exact combine and down kernels and carry a note with the bytes needed. With `--hc-exact` it SHALL use the exact kernels, and nothing else in the plan SHALL change. That option SHALL fail, naming the reason, when the plan has no mixer prefill plan.
+
+#### Scenario: Default
+- **WHEN** Flash Next is planned for 16,384 prefill tokens on GB10
+- **THEN** plan.json names the one pass, and its down tile needs 90,128 bytes of shared memory
+
+#### Scenario: Exact option
+- **WHEN** Flash Next is planned with `--hc-exact`
+- **THEN** the combine and down kernels are generated, and the down tile needs 87,568 bytes
+
+#### Scenario: Block too small for the one pass
+- **WHEN** a target's blocks have 87,568 bytes of shared memory
+- **THEN** the plan holds the exact kernels and a note says that `hc_prefill_combine_down` needs 90,128 bytes
+
+#### Scenario: Dense model
+- **WHEN** Llama 3.1 8B is planned with `--hc-exact`
+- **THEN** planning fails stating that the model has no HyperConnection mixers

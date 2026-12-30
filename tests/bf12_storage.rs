@@ -50,13 +50,14 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// kernel join both, by SHA-1407, which changes the source of `qsa_prefill_attention`, and by
 /// `run-shared-expert-mxfp8` (SHA-1349), which puts the MXFP8 GEMMs in the MoE-layer prefill plan and
 /// takes that layer's BF16 shared-expert kernels out of the source, and by `fold-shared-expert-steps`
-/// (SHA-1429), which adds the folded shared-expert kernels and takes its BF16 rows out of the plan's scratch, and by
-/// `keep-down-activations-stationary` (SHA-1455), which changes the routed experts' `down` prefill kernel and its plan.
+/// (SHA-1429), which adds the folded shared-expert kernels and takes its BF16 rows out of the plan's scratch, by
+/// `keep-down-activations-stationary` (SHA-1455), which changes the routed experts' `down` prefill kernel and its plan,
+/// and by `default-hc-one-pass` (SHA-1430), which plans and generates the one-pass mixer.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "53eb1343c2bb032f", "a3b9ee2ec683200c"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "237b5258d046a735", "07bfff07f6f0f23f"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
@@ -66,6 +67,8 @@ fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
         let digest: String = sha2::Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
         assert_eq!(digest, plan_digest, "{config}: plan.json");
     }
+    let exact = plan::build(&flash_next(), &GB10, &OPTS).with_hc_exact().unwrap();
+    assert_eq!(codegen::generate(&exact).cache_key, "53eb1343c2bb032f", "the exact mixer's source");
 }
 
 #[test]
