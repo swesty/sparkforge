@@ -1081,7 +1081,7 @@ The host calls SHALL refuse, before any launch and naming the buffer, a chunk ou
 
 ### Requirement: The mixer prefill kernels compute what decode computes
 
-For 1 to T tokens, the mixer prefill kernels SHALL combine the pending block output into the streams, normalize each stream, project down, activate, project up, gate and average with the BF16 rounding points of the decode kernels. Without a pending block output the state SHALL pass through bit for bit. The final mixer has no injection matrix: it SHALL write no injection values. Nothing past the chunk's last token MAY be written in any output.
+For 1 to T tokens, the mixer prefill kernels SHALL combine the pending block output into the streams, normalize each stream, project down, activate, project up, gate and average with decode's BF16 rounding points, but the one pass applies the norm factor after the down product. Without a pending block output the state SHALL pass through bit for bit. The final mixer has no injection matrix: it SHALL write no injection values. Nothing past the chunk's last token MAY be written in any output.
 
 #### Scenario: First mixer
 - **WHEN** a mixer has no pending block output and its state holds -0
@@ -1326,18 +1326,6 @@ At prefill the shared expert SHALL read the MXFP8 weight bytes that decode reads
 - **WHEN** Flash Next is generated with a MoE-layer prefill plan
 - **THEN** the manifest lists `quant_mx8_rows_gate`, `gemm_shared_act`, `gemm_shared_down_gated`, `gemm_shared_gate_up`, `gemm_shared_down` and `quant_mx8_rows` once each, and no BF16 GEMM of the shared expert and no kernel that copies its weights
 
-### Requirement: The one-pass down kernel applies the norm factor after the product
-
-With the one-pass option, `hc_prefill_combine_down` SHALL replace `hc_prefill_combine` and `hc_prefill_down`. It SHALL write the same combined state and norm factors as the combine. It SHALL multiply `bf16(c + c w)` by the down rows, `c` the combined stream and `w` the norm weight, and scale each stream's sum by that stream's factor. Every other rounding point SHALL be the down kernel's.
-
-#### Scenario: Source with the option
-- **WHEN** the source is generated with the option
-- **THEN** it has the one-pass, up and any unpack kernels, and neither the combine nor the down kernel
-
-#### Scenario: Two runs
-- **WHEN** the same chunk runs twice through the one pass
-- **THEN** the outputs are bitwise equal
-
 ### Requirement: The shared expert at prefill runs in three launches
 
 A layer call SHALL launch three kernels for the shared expert, in this order:
@@ -1382,6 +1370,18 @@ as without it.
 #### Scenario: Decode does not use the copy
 - **WHEN** the decode program is built from a plan with a draft head
 - **THEN** no command launches a `gemv_lm_head_draft` kernel or binds one of the copy's buffers
+
+### Requirement: The default mixer down kernel applies the norm factor after the product
+
+In a plan with the one pass, `hc_prefill_combine_down` SHALL replace `hc_prefill_combine` and `hc_prefill_down`. It SHALL write the same combined state and norm factors as the combine. It SHALL multiply `bf16(c + c w)` by the down rows, `c` the combined stream and `w` the norm weight, and scale each stream's sum by that stream's factor. Every other rounding point SHALL be the down kernel's.
+
+#### Scenario: Source of the default
+- **WHEN** Flash Next's source is generated without an option
+- **THEN** it has the one-pass, up and any unpack kernels, and neither the combine nor the down kernel
+
+#### Scenario: Two runs
+- **WHEN** the same chunk runs twice through the one pass
+- **THEN** the outputs are bitwise equal
 
 ### Requirement: The draft head's kernels can overlap the kernel before them
 
