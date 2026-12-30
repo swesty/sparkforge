@@ -34,7 +34,9 @@ selector. Means of 15 rounds (measured: probes:runs/2026-12-29-SHA-884-pass-pair
 
 Three `--bench` runs of the same build read 5.97 to 6.04 ms at 5 rows and 6.32 to 6.34 at 8, and an earlier build with the same
 speed (see "Tried") 5.89 and 6.29, so runs differ by about 0.1 ms (measured: probes:runs/2026-12-29-SHA-884-drafter-plain-inputs-bench-{1,2,3},
-`…-drafter-pr-bench`).
+`…-drafter-pr-bench`). A run the next day, with two one-comparison guards added, read 6.28 and 6.58: the large weight reads it
+did not change were slower too, the 4-bit head by 6% and `gate_up` by 4%, so compare builds only in alternating runs (measured:
+probes:runs/2026-12-30-SHA-884-drafter-review-1-bench).
 
 With the 12-bit head and the first shapes it took 8.33 to 9.36 ms (measured: probes:runs/2026-12-29-SHA-884-drafter-bench-3ctas).
 
@@ -79,8 +81,8 @@ probes:SHA-884-dflash2-reference/README.md).
   output by up to 0.044 of the row's largest value from the same input, and by 0.129 when the block runs through. It
   also changes a draft in 5 of the 16 blocks.
 - **sparkforge is as close as that.** Each layer alone is within 0.054 and the run-through block within 0.122. From the
-  recorded inputs all 88 drafts are equal. Run through, 5 of the 16 blocks change a draft (measured:
-  probes:runs/2026-12-29-SHA-884-drafter-plain-inputs-recorded).
+  recorded inputs all 88 drafts are equal. Run through, 10 of the 88 change, in 4 of the 16 blocks (measured:
+  probes:runs/2026-12-30-SHA-884-drafter-review-1-recorded).
 - **`torch.topk` has no tie rule.** Two tokens with equal logits at the 16th place can swap, and the selector can then
   choose the other one. sparkforge keeps the lower id.
 - **Rounding points that matter to copy** (code: `src/drafter/codegen.rs`, design D11 of `add-dflash2-drafter`): cosine
