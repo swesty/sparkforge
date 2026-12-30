@@ -55,7 +55,8 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// at prefill (SHA-778: Flash Next's `gdn_prefill` and its kernel; the other three are unchanged), and the MXFP8 shared expert in
 /// the MoE-layer prefill plan (SHA-1349: Flash Next loses three BF16 kernels, and Inkling's note that it has no such plan is
 /// reworded; the other two are unchanged). SHA-1407 changes only the source of `qsa_prefill_attention`. SHA-1429 adds
-/// Flash Next's folded shared-expert kernels and changes its layer plan's scratch. The digests are the
+/// Flash Next's folded shared-expert kernels and changes its layer plan's scratch. SHA-1430 plans
+/// and generates Flash Next's one-pass mixer. The digests are the
 /// first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
@@ -63,7 +64,7 @@ fn no_widths_plans_and_generates_what_main_did() {
         ("configs/inkling-2-mini.json", "70143d967806720d", "0a7819f2a6c209ff"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "10d7f09cc7537f1c", "176396f38e5ecb34"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "05a6746db3044159", "1b61c9ddbe3872cb"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();
