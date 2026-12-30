@@ -27,6 +27,46 @@ fn bind<'g>(program: &DecodeProgram<'_>, g: &'g Generated, rows: u32) -> BoundDe
     bound
 }
 
+/// With the 4-bit copy of `lm_head` planned, a draft and draft 1's own head score with it, reading
+/// its three buffers and no scratch. The step, the catch-up, the verify pass and all but the head of
+/// the MTP prefill bind what they bind without it, under both BF16 storages.
+#[test]
+fn drafts_score_with_the_4_bit_copy_when_the_plan_has_one() {
+    for storage in [Bf16Storage::Auto, Bf16Storage::Checkpoint] {
+        let full = flash_next(4, storage);
+        let copied = full.clone().with_draft_head(&[]).unwrap();
+        let (gf, gc) = (codegen::generate(&full), codegen::generate(&copied));
+        let (pf, pc) = (DecodeProgram::build(&full, 1).unwrap(), DecodeProgram::build(&copied, 1).unwrap());
+        let st = Stage::Mtp { part: MtpPart::Head, rows: 1 };
+        let token = Buffer::Output(st, "token");
+        for draft in [bind(&pc, &gc, 1), pc.bind_mtp_head(&gc, token).unwrap()] {
+            assert!(draft.missing.is_empty(), "{:?}", draft.missing);
+            assert_eq!(entries(&draft, MtpPart::Head, 1), ["gemv_lm_head_draft", "argmax_rows"]);
+            let head = draft.launches.iter().find(|l| l.kernel.entry == "gemv_lm_head_draft").unwrap();
+            assert_eq!(head.args, [
+                Buffer::Packed(st, "lm_head.weight.nvfp4"), Buffer::Packed(st, "lm_head.weight.nvfp4_scale"),
+                Buffer::Packed(st, "lm_head.weight.nvfp4_gscale"), Buffer::Null,
+                Buffer::Output(Stage::Mtp { part: MtpPart::MixFinal, rows: 1 }, "mixed"), Buffer::Output(st, "logits"),
+                Buffer::Null, Buffer::Null,
+            ]);
+            assert!(head.pdl, "the kernel waits for the mixer that writes its activations");
+        }
+        // Every launch as (stage, kernel, arguments, grid).
+        let list = |b: &BoundDecode<'_>| -> Vec<String> {
+            b.launches.iter().map(|l| format!("{:?} {} {:?} {:?} {}", l.stage, l.kernel.entry, l.args, l.grid, l.pdl)).collect()
+        };
+        assert_eq!(list(&pc.bind(&gc).unwrap()), list(&pf.bind(&gf).unwrap()), "the step");
+        assert_eq!(list(&bind(&pc, &gc, 5)), list(&bind(&pf, &gf, 5)), "the catch-up");
+        assert_eq!(list(&pc.bind_verify(&gc, 5).unwrap()), list(&pf.bind_verify(&gf, 5).unwrap()), "the verify pass");
+        for (c, f) in pc.bind_mtp_prefill(&gc).unwrap().iter().zip(&pf.bind_mtp_prefill(&gf).unwrap()) {
+            // Its one-row tail is a draft pass, head included.
+            let rest = |b| list(b).into_iter().filter(|l| !l.contains(" gemv_lm_head")).collect::<Vec<_>>();
+            assert_eq!(rest(c), rest(f), "the MTP prefill");
+            assert!(c.launches.iter().all(|l| l.kernel.entry != "gemv_lm_head"), "the MTP prefill's head");
+        }
+    }
+}
+
 /// A draft runs every MTP kernel at M = 1 and ends in the target's head and one argmax; the
 /// catch-up runs the width variants at drafts + 1 rows, fc_hidden over its 20 stream vectors as
 /// 8 + 8 + 4, and the sparse-attention kernels once per row: indexer prep and select row by row,

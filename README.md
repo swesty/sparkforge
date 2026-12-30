@@ -220,6 +220,9 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   - `--mtp-index-share on|off`: whether drafts after the first reuse the first draft's indexer selection. The default
     is the checkpoint's `index_share_for_mtp_iteration`, and on when the checkpoint does not set it, as vLLM serves the
     model.
+  - `--mtp-draft-head on|off`: whether drafts are scored with a 4-bit copy of `lm_head`, made while the model loads
+    (0.36 GB more GPU memory), instead of the full head. On by default. The full head still checks every draft, so
+    greedy output is the same either way. A model that cannot have the copy uses the full head and says why.
   - Speculation needs the PLE table resident in GPU memory (`--ple resident`, the default with `--mtp`). With
     `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
     105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so
