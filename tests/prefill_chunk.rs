@@ -286,9 +286,10 @@ mod device {
     use sparkforge::engine::{chunk::ChunkRunner, graph::DecodeGraph, memory::DeviceMemory, ple::PleHash};
     use sparkforge::moe_prefill::nvfp4_round_bf16;
     use sparkforge::mx8::{decode_rows, quantize_block, BLOCK};
-    use sparkforge::reference::bf2f;
+    use sparkforge::reference::{bf2f, f64_to_bf16};
     use sparkforge::runtime::Engine;
-    use std::collections::BTreeMap;
+    use sparkforge::weights::text_tensors;
+    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
     /// The GPU's memory: the small models share it, and a run of the real checkpoint needs all of it.
     static GPU: std::sync::RwLock<()> = std::sync::RwLock::new(());
@@ -363,12 +364,13 @@ mod device {
         Decode,
         /// Token by token with the inputs of GDN's and QSA's projections and of the shared expert's matrices
         /// rounded to FP8, which a chunk's GEMMs take and decode's GEMVs do not, and with `w4a4` the inputs of
-        /// the routed experts' matrices rounded to FP4 as well. Host code rounds them, so this shares none of
-        /// the chunk's. What follows an MoE stage that is in `moe` reads that stage's output rows there, not its own.
+        /// the routed experts' matrices rounded to FP4 as well. The mixers' down products round where the chunk's
+        /// one pass does. Host code does all of it, so this shares none of the chunk's. What follows an MoE stage that is in `moe` reads that stage's output rows there, not its own.
         Rounded { w4a4: bool, moe: Option<&'a MoeRows> },
     }
 
-    /// What a decode step launched kernel by kernel rounds, which its own kernels keep in BF16.
+    /// What a decode step launched kernel by kernel rounds, which its own kernels keep in BF16. Unless it is nothing, and
+    /// if the plan has the one-pass mixer, each layer's mixers also take [`one_pass_down`]'s sums.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Round {
         /// Nothing: decode as it runs.
@@ -408,6 +410,25 @@ mod device {
         lengths.iter().scan(0, |end, n| { *end += n; Some(*end - n..*end) }).collect()
     }
 
+    /// The down product of one token as the one-pass mixer defines it: the sum over streams of f (bf16(c + c w) . W), `c` the
+    /// combined stream, `w` its norm weight and f = 1 / sqrt(mean(c^2) + eps). Decode's kernel has f inside the rounding.
+    fn one_pass_down(state: &[u16], norm: &[f32], hidden: usize, eps: f64, weights: &[f32]) -> Vec<u16> {
+        let streams: Vec<(f64, Vec<f32>)> = state.chunks_exact(hidden).zip(norm.chunks_exact(hidden)).map(|(c, w)| {
+            let mean = c.iter().map(|&c| f64::from(bf2f(c)).powi(2)).sum::<f64>() / hidden as f64;
+            (1.0 / (mean + eps).sqrt(), c.iter().zip(w).map(|(&c, &w)| bf2f(f2bf(bf2f(c).mul_add(w, bf2f(c))))).collect())
+        }).collect();
+        weights.chunks_exact(state.len()).map(|row| {
+            let sum: f64 = streams.iter().zip(row.chunks_exact(hidden)).map(|((f, x), w)| {
+                let mut lanes = [0f64; 8];
+                for (x, w) in x.chunks_exact(8).zip(w.chunks_exact(8)) {
+                    lanes.iter_mut().zip(x).zip(w).for_each(|((sum, &x), &w)| *sum += f64::from(x) * f64::from(w));
+                }
+                f * lanes.iter().sum::<f64>()
+            }).sum();
+            f64_to_bf16(sum)
+        }).collect()
+    }
+
     struct Setup<'a> {
         dir: &'a std::path::Path,
         spec: &'a ModelSpec,
@@ -419,6 +440,8 @@ mod device {
         bound: &'a BoundDecode<'a>,
         memory: &'a DecodeMemory,
         chunk: &'a ChunkPlan,
+        /// The rows of the down and then the injection matrix of the mixers that [`Setup::down_rows`] has read.
+        down: RefCell<BTreeMap<Stage, Rc<Vec<f32>>>>,
     }
 
     impl Setup<'_> {
@@ -442,6 +465,18 @@ mod device {
             packed
         }
 
+        /// The down and then the injection rows of a layer's mixer, from the checkpoint: the plan may store them in 12 bits.
+        fn down_rows(&self, stage: Stage) -> Rc<Vec<f32>> {
+            self.down.borrow_mut().entry(stage).or_insert_with(|| {
+                // By whole name: the MTP layer's end in the first layer's.
+                let (tensors, mut bytes) = (text_tensors(self.ck).unwrap().by_name, vec![]);
+                Rc::new(["input_mix_weight_down.weight", "block_inject_weight.weight"].into_iter().flat_map(|name| {
+                    self.ck.read_into(tensors[Buffer::Weight(stage, name).checkpoint_name().unwrap().as_str()], &mut bytes).unwrap();
+                    bytes.chunks_exact(2).map(|c| bf2f(u16::from_le_bytes([c[0], c[1]]))).collect::<Vec<_>>()
+                }).collect())
+            }).clone()
+        }
+
         /// Launches one of decode's kernels on the memory that `at` gives its arguments, after `round`.
         ///
         /// # Safety
@@ -462,6 +497,12 @@ mod device {
                     upload(stream, arg("x"), &mxfp8_round(&read(stream, arg("x"), gemm.k as usize)));
                 }
                 run();
+                if round != Round::Nothing && kernel.entry == "gemv_hc_down_inject" && self.plan.hc_prefill.as_ref().unwrap().one_pass {
+                    let (hidden, rows) = (self.spec.hidden as usize, self.down_rows(launch.stage));
+                    let wide = self.plan.hc_prefill.as_ref().unwrap().streams as usize * hidden;
+                    let (state, norm): (Vec<u16>, Vec<f32>) = (read(stream, arg("state_out"), wide), read(stream, arg("norm_weight"), wide));
+                    upload(stream, arg("y"), &one_pass_down(&state, &norm, hidden, self.spec.rms_eps, &rows));
+                }
                 if round != Round::Nothing && kernel.entry == "moe_mixed_gate_up" {
                     // The launch above gave the shared expert's gate from `x` as it is, as the chunk's.
                     let moe = self.plan.moe_layer.as_ref().unwrap();
@@ -600,26 +641,28 @@ mod device {
 
     /// Loads the checkpoint `name` and hands `test` what a run needs, and a prompt of 300 tokens.
     fn with_setup<T>(name: &str, storage: Bf16Storage, experts: &[u32], test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
-        with_sizes(name, storage, experts, [CHUNK, CAPACITY], 300, test)
+        with_sizes(name, storage, false, experts, [CHUNK, CAPACITY], 300, test)
     }
 
-    /// [`with_setup`] for chunks and a capacity of `sizes` tokens and a prompt of `length`.
-    fn with_sizes<T>(name: &str, storage: Bf16Storage, experts: &[u32], sizes: [u32; 2], length: usize, test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
+    /// [`with_setup`] for chunks and a capacity of `sizes` tokens and a prompt of `length`, with the exact mixer if `hc_exact`.
+    fn with_sizes<T>(name: &str, storage: Bf16Storage, hc_exact: bool, experts: &[u32], sizes: [u32; 2], length: usize, test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
         // A failed test leaves nothing broken behind the lock.
         let _shared = GPU.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dir, spec, ck) = checkpoint(name, experts);
         let mut rng = Rng(7);
         // Token 0 ends a sequence for the n-gram hash, and some land on both sides of a chunk edge.
         let prompt: Vec<u32> = (0..length).map(|i| if i % 50 == 49 || i == 255 { 0 } else { 1 + (rng.next_u64() % 1023) as u32 }).collect();
-        let out = with_checkpoint(&dir, &spec, &ck, storage, sizes, |setup| test(setup, &prompt));
+        let out = with_checkpoint(&dir, &spec, &ck, storage, hc_exact, sizes, |setup| test(setup, &prompt));
         std::fs::remove_dir_all(dir).unwrap();
         out
     }
 
     /// What a run of the checkpoint `ck` in `dir` needs, for chunks and a capacity of `sizes` tokens.
-    fn with_checkpoint<T>(dir: &std::path::Path, spec: &ModelSpec, ck: &Checkpoint, storage: Bf16Storage, sizes: [u32; 2], test: impl FnOnce(&Setup<'_>) -> T) -> T {
+    fn with_checkpoint<T>(dir: &std::path::Path, spec: &ModelSpec, ck: &Checkpoint, storage: Bf16Storage, hc_exact: bool, sizes: [u32; 2], test: impl FnOnce(&Setup<'_>) -> T) -> T {
         let [longest, capacity] = sizes;
         let plan = plan::build_stored(spec, &GB10, &PlanOpts { prefill_tokens: longest, ctx: capacity, verify_rows: vec![], mtp: None }, storage).unwrap();
+        let plan = if hc_exact { plan.with_hc_exact().unwrap() } else { plan };
+        assert_eq!(plan.hc_prefill.as_ref().unwrap().one_pass, !hc_exact);
         let generated = codegen::generate(&plan);
         let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
         let bound = program.bind(&generated).unwrap();
@@ -629,7 +672,7 @@ mod device {
         // SAFETY: everything runs on the engine's one new stream.
         unsafe { engine.ctx().disable_event_tracking() };
         let engine = engine.on_new_stream().unwrap();
-        test(&Setup { dir, spec, ck, plan: &plan, engine: &engine, generated: &generated, program: &program, bound: &bound, memory: &memory, chunk })
+        test(&Setup { dir, spec, ck, plan: &plan, engine: &engine, generated: &generated, program: &program, bound: &bound, memory: &memory, chunk, down: RefCell::default() })
     }
 
     const LOGITS: Buffer = Buffer::Output(Stage::Head, "logits");
@@ -659,8 +702,8 @@ mod device {
     /// the same prompt token by token. That reference takes its MoE stages' outputs from the chunk, so that their
     /// rounding does not hide an error in another stage. `a_chunk_runs_each_layer_s_own_experts` checks
     /// those outputs, and the logits are also compared with a reference that takes nothing from the chunk.
-    fn compare(name: &str, storage: Bf16Storage) {
-        with_setup(name, storage, &[], |setup, prompt| for lengths in [vec![1], vec![100], vec![256], vec![256, 1], vec![3, 97, 156], vec![256, 44]] {
+    fn compare(name: &str, storage: Bf16Storage, hc_exact: bool) {
+        with_sizes(name, storage, hc_exact, &[], [CHUNK, CAPACITY], 300, |setup, prompt| for lengths in [vec![1], vec![100], vec![256], vec![256, 1], vec![3, 97, 156], vec![256, 44]] {
             let n = lengths.iter().sum();
             let run = |ingest| setup.run(&prompt[..n], ingest);
             let [got, watched] = [Ingest::Chunks(&lengths), Ingest::Watched(&lengths)].map(run);
@@ -673,7 +716,7 @@ mod device {
             let [logits, alone, chunk, fp8] = [apart(&got, &want), apart(&got, &free), apart(&got, &decode), apart(&free, &decode)];
             let floats = |rows: &[u16]| rows.iter().map(|&v| bf2f(v)).collect::<Vec<_>>();
             let inputs: Vec<f64> = watched.moe.iter().map(|(stage, [x, _])| part(&floats(x), &floats(&want.moe[stage][0]))).collect();
-            println!("{storage:?}, {lengths:?}: largest differences {first:.4?} and {later:.4?}; logits differ by {logits:.3?} of their rms, MoE inputs by {inputs:.4?}");
+            println!("{storage:?}, exact mixer {hc_exact}, {lengths:?}: largest differences {first:.4?} and {later:.4?}; logits differ by {logits:.3?} of their rms, MoE inputs by {inputs:.4?}");
             println!("  with the reference's own MoE outputs the logits differ by {alone:.3?}");
             println!("  against decode's BF16 inputs: a chunk's by {chunk:.3?}, FP8 inputs by {fp8:.3?}");
             assert!(first.0 < MAX_FIRST && later.0 < MAX_LATER, "{lengths:?}: the state differs by {first:?} and {later:?}");
@@ -686,12 +729,18 @@ mod device {
     // Separate tests, so that they run side by side.
     #[test]
     fn chunks_leave_the_state_that_token_by_token_ingestion_does() {
-        compare("chunk_run", Bf16Storage::Checkpoint);
+        compare("chunk_run", Bf16Storage::Checkpoint, false);
     }
 
     #[test]
     fn chunks_with_12_bit_down_weights_leave_the_state_that_token_by_token_ingestion_does() {
-        compare("chunk_run_bf12", Bf16Storage::Bf12);
+        compare("chunk_run_bf12", Bf16Storage::Bf12, false);
+    }
+
+    /// `--hc-exact`: the same limits, against a reference whose mixers are decode's own.
+    #[test]
+    fn chunks_with_the_exact_mixer_leave_the_state_that_token_by_token_ingestion_does() {
+        compare("chunk_run_exact", Bf16Storage::Checkpoint, true);
     }
 
     /// The most that a chunk's experts may differ from decode's kernels on inputs rounded to FP4: 0.024 was
@@ -763,9 +812,9 @@ mod device {
     }
 
     /// Largest difference of a GDN or QSA layer's output, as a part of its rms, and of any 128 values in a row of its
-    /// state, from what decode's kernels make of the same rows if they round their projections' inputs to FP8: 0.0063
-    /// and 0.0005 were measured. With BF16 inputs decode's differ by at least 0.064 and 0.032.
-    const MAX_ATTENTION: [f64; 2] = [0.02, 0.005];
+    /// state, from what decode's kernels make of the same rows if they round their projections' inputs to FP8: 0.0087
+    /// and 0.0005 were measured. With BF16 inputs decode's differ by at least 0.039 (on a chunk of one token) and 0.051.
+    const MAX_ATTENTION: [f64; 2] = [0.015, 0.005];
 
     /// How far a chunk's GDN or QSA stage is from decode's kernels on the rows that the stage read.
     struct Replayed {
@@ -938,42 +987,58 @@ mod device {
         }) }
     }
 
-    /// The same through to the logits at a prompt's last token, as a part of what the experts add to them:
-    /// 0.006 to 0.087 was measured by layer, and 0.04 to 0.16 for decode's experts on BF16 inputs. Later layers'
-    /// are larger, so no one limit tells the two apart. Within a layer the first was at most 0.61 of the second.
+    /// The same through to the logits at a prompt's last token, as a part of what the experts add to them: medians over
+    /// [`expert_prompts`]. At one position a single FP4 code or expert that a last-bit difference changes moves the logits as
+    /// much as rounding does: of 24 prompts, decode's own mixer took 5 over these limits and the one-pass mixer 5 (SHA-1430).
     const MAX_W4A4_LOGITS: f64 = 0.15;
     const MAX_W4A4_PART: f64 = 0.8;
 
-    /// Each layer's experts alone, in one chunk and in two, reach the logits as decode's kernels on inputs rounded to
+    /// Chunk lengths of prompts of 30 to 151 tokens, every other one in two chunks.
+    fn expert_prompts() -> Vec<Vec<usize>> {
+        (0..12).map(|i| (i, 30 + 11 * i)).map(|(i, n)| if i % 2 == 0 { vec![n] } else { vec![2 * n / 5, n - 2 * n / 5] }).collect()
+    }
+
+    fn median(mut values: Vec<f64>) -> f64 {
+        values.sort_by(f64::total_cmp);
+        (values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0
+    }
+
+    /// Each layer's experts alone reach the logits as decode's kernels on inputs rounded to
     /// FP4 make them. The reference takes the other layers' MoE outputs from the chunk, because their
     /// rounding would hide what this layer's experts do. With all four layers' experts and nothing from the
     /// chunk, inputs differ by enough to move FP4 codes and to pick another expert at a near tie, so there only the
     /// bulk of what they add must agree.
     #[test]
     fn logits_with_routed_experts_match_a_w4a4_reference() {
-        let with = |experts: &[u32], test: &dyn Fn(&dyn Fn(Ingest<'_>) -> After)| with_setup(&format!("chunk_logits_{experts:?}"), Bf16Storage::Checkpoint, experts, |setup, prompt| test(&|ingest| setup.run(&prompt[..100], ingest)));
+        let with = |experts: &[u32], test: &dyn Fn(&dyn Fn(&[usize], Ingest<'_>) -> After)| with_setup(&format!("chunk_logits_{experts:?}"), Bf16Storage::Checkpoint, experts, |setup, prompt| test(&|lengths, ingest| setup.run_then(&prompt[..lengths.iter().sum()], ingest, &[])));
+        let prompts = expert_prompts();
         let silent = std::cell::OnceCell::new();
-        with(&[], &|run| silent.set(run(Ingest::Rounded { w4a4: false, moe: None }).logits.swap_remove(0)).unwrap());
-        // `a` and `b` apart, as a part of what the experts add to `b`. Another layer's experts gave 0.97.
-        let apart = |a: &After, b: &After| rms(&a.logits[0], &b.logits[0]) / rms(&b.logits[0], silent.get().unwrap());
+        with(&[], &|run| silent.set(prompts.iter().map(|lengths| run(lengths, Ingest::Rounded { w4a4: false, moe: None }).logits.swap_remove(0)).collect::<Vec<_>>()).unwrap());
+        // `a` and `b` apart on prompt `i`, as a part of what the experts add to `b`. Another layer's experts gave 0.97.
+        let apart = |i: usize, a: &After, b: &After| rms(&a.logits[0], &b.logits[0]) / rms(&b.logits[0], &silent.get().unwrap()[i]);
         for layer in 0..4 {
-            with(&[layer], &|run| for lengths in [&[100][..], &[41, 59]] {
-                let mut chunk = run(Ingest::Watched(lengths));
-                chunk.moe.remove(&Stage::Moe { layer }).unwrap();
-                let [w4a4, w4a16] = [true, false].map(|w4a4| run(Ingest::Rounded { w4a4, moe: Some(&chunk.moe) }));
-                let [near, far] = [&chunk, &w4a16].map(|run| apart(run, &w4a4));
-                println!("experts in [{layer}], chunks of {lengths:?}: from W4A4 a chunk's logits differ by {near:.4} of what the experts add, W4A16 by {far:.4}");
-                assert!(near < MAX_W4A4_LOGITS, "experts in [{layer}], chunks of {lengths:?}: the logits differ by {near:.4}");
-                assert!(near < MAX_W4A4_PART * far, "experts in [{layer}], chunks of {lengths:?}: the logits differ by {near:.4} from W4A4 experts' and those by {far:.4} from W4A16's");
+            with(&[layer], &|run| {
+                let (near, part): (Vec<f64>, Vec<f64>) = prompts.iter().enumerate().map(|(i, lengths)| {
+                    let mut chunk = run(lengths, Ingest::Watched(lengths));
+                    chunk.moe.remove(&Stage::Moe { layer }).unwrap();
+                    let [w4a4, w4a16] = [true, false].map(|w4a4| run(lengths, Ingest::Rounded { w4a4, moe: Some(&chunk.moe) }));
+                    let [near, far] = [&chunk, &w4a16].map(|run| apart(i, run, &w4a4));
+                    println!("experts in [{layer}], chunks of {lengths:?}: from W4A4 a chunk's logits differ by {near:.4} of what the experts add, W4A16 by {far:.4}");
+                    (near, near / far)
+                }).unzip();
+                let [near, part] = [near, part].map(median);
+                println!("experts in [{layer}], medians: from W4A4 a chunk's logits differ by {near:.4}, {part:.4} of what W4A16's do");
+                assert!(near < MAX_W4A4_LOGITS && part < MAX_W4A4_PART, "experts in [{layer}]: from W4A4 the logits differ by {near:.4}, {part:.4} of what W4A16's do");
             });
         }
         with(&[0, 1, 2, 3], &|run| {
-            let w4a4 = run(Ingest::Rounded { w4a4: true, moe: None });
-            for lengths in [&[100][..], &[41, 59]] {
-                let near = apart(&run(Ingest::Chunks(lengths)), &w4a4);
+            let near = median(prompts.iter().enumerate().map(|(i, lengths)| {
+                let near = apart(i, &run(lengths, Ingest::Chunks(lengths)), &run(lengths, Ingest::Rounded { w4a4: true, moe: None }));
                 println!("experts in every layer, chunks of {lengths:?}: from W4A4 a chunk's logits differ by {near:.4} of what the experts add");
-                assert!(near < 0.3, "experts in every layer, chunks of {lengths:?}: the logits differ by {near:.4}");
-            }
+                near
+            }).collect());
+            println!("experts in every layer, median: from W4A4 a chunk's logits differ by {near:.4}");
+            assert!(near < 0.3, "experts in every layer: the logits differ by {near:.4}");
         });
     }
 
@@ -1057,7 +1122,7 @@ mod device {
         let (spec, ck) = (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap());
         let start = std::time::Instant::now();
         let say = |text: String| println!("[{:6.0} s] {text}", start.elapsed().as_secs_f64());
-        with_checkpoint(path, &spec, &ck, Bf16Storage::Auto, [sparkforge::engine::prefill::CHUNK_TOKENS, longest as u32 + 63], |setup| test(setup, &ids[..longest], &points, &say));
+        with_checkpoint(path, &spec, &ck, Bf16Storage::Auto, false, [sparkforge::engine::prefill::CHUNK_TOKENS, longest as u32 + 63], |setup| test(setup, &ids[..longest], &points, &say));
     }
 
     /// The lengths of the chunks that `generate` cuts `n` tokens into.
@@ -1292,7 +1357,7 @@ mod device {
     fn generate_runs_a_long_prompt_in_two_chunks() {
         let longest = sparkforge::engine::prefill::CHUNK_TOKENS;
         let length = longest as usize + 44;
-        with_sizes("chunk_generate_long", Bf16Storage::Checkpoint, &[], [longest, longest + 64], length, |setup, prompt| {
+        with_sizes("chunk_generate_long", Bf16Storage::Checkpoint, false, &[], [longest, longest + 64], length, |setup, prompt| {
             let chunks = [longest as usize, 44];
             // Another token's PLE rows change the first output token about once in 20 times, so look for a last token where they do.
             let told_apart = |&last: &u32| {
