@@ -84,12 +84,20 @@ probes:SHA-774-flash-next-runtime/context-sweep/analysis-sha915-n4096.txt).
 | `qsa_qk_norm_rope_kv_append` | 26 CTAs × 256 (24 q + 2 KV heads) | checked exactly, not timed | 3.0 µs, 0.035 ms | measured: same runs |
 | `qsa_sparse_attention`, original kernel (main up to `bcc88bb`, replaced by PR #82) | 24 CTAs × 256, one position at a time | 937 µs, K/V warm in L2 | 1,954 µs, 23.5 ms (sparkforge `d73117e`) | measured: probes:runs/2026-12-01-SHA-915-baseline-old-kernel, probes:SHA-774-flash-next-runtime/README.md §4 |
 | `qsa_sparse_attention`, PR #82 (on main since `71ae378`) | 24 CTAs × 256, 32 lane groups per CTA | 32.8 µs (65 GB/s of planned bytes, 25% of peak), K/V warm in L2; 33.2 µs at review cycle 2 | 42.0 µs median, p90 43.0, max 183.9 (42.6 µs mean), 0.50–0.51 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, probes:runs/2026-12-02-SHA-915-cycle2-verify-flash-next, trace |
+| `qsa_sparse_attention`, tensor cores (SHA-1315) | 17 splits of 128 slots × 2 KV heads × rows CTAs of 128 threads (4 warps); QK on BF16 and PV on FP16 `mma.sync`; the last CTA merges the splits in order | 14.4 µs, K/V warm in L2 | 32.6 and 33.3 µs added per launch (medians of 756, two quiet traces; spans 61.7 and 62.8 µs), 0.39 ms per step. Main's PR #82 kernel in the same session: 43.5 µs added (span 79.9 µs), 0.54 ms. Attention and `gemv_qsa_o_proj` together: 85.4–86.1 µs per layer against main's 102.0 µs. Whole step 31.44 against 31.56 ms (traced); untraced decode 31.11 / 31.72 against 31.27 / 31.22 tok/s, no change beyond run-to-run spread | measured: probes:runs/2026-12-30-SHA-1315-tc-verify-bench, probes:runs/2026-12-30-SHA-1315-nsys-decode-4k-{branch,base,s2-branch}, probes:runs/2026-12-30-SHA-1315-plain-4k-r{1,2}-{branch,base}, probes:SHA-1315-qsa-decode-tc/trace/added.py |
+| `qsa_sparse_attention_rows`, the MTP verify pass at M = 5 (SHA-1315) | as above with one grid row per verify row, at the verify pass's row strides | 31.4 µs for 5 rows, against 71.8 µs for 5 one-row launches; each row bit for bit as its one-row launch | 43.1 µs added per layer (median of 264; 42.2 in a CPU-shared repeat), against 178.1 µs for main's 5 one-row launches (median of 252), about 1.6 ms per round at 4K. Rounds on the A/B prompts (positions under 420) cost 0.2–0.5 ms less than main's | measured: probes:runs/2026-12-30-SHA-1315-tc-verify-bench, probes:runs/2026-12-30-SHA-1315-nsys-mtp4-4k-branch, probes:runs/2026-12-30-SHA-1315-nsys-mtp4-4k-s2-base, probes:runs/2026-12-30-SHA-1315-tbt-mtp4-p{0..3}-{branch,base}, probes:SHA-1315-qsa-decode-tc/trace/verify_attn.py |
 | All four QSA kernels, 48 launches | – | – | 0.84 ms of a 34.3 ms step (2.5%) | measured: budget |
+
+**"In graph" under PDL (SHA-1315, 2026-12-30).** With programmatic edges a kernel starts before its predecessor ends,
+so its span includes the wait. The SHA-1315 rows give the time a launch adds to the step: its end minus the later of
+its start and the previous kernel's end on the stream (`trace/added.py` in probes:SHA-1315-qsa-decode-tc). Overlap with
+the next kernel still moves time between neighbours, so compare a kernel together with the one after it.
 
 **Stale context (2026-12-30):** the kernel body is unchanged since `71ae378` apart from its list length, now a template
 parameter so the MTP layer's `qsa_sparse_attention_shared` can hold a longer list (code: `QSA_SPARSE_ATTENTION` in
 `src/codegen.rs`, `cbbde90`). The step around it has changed since the 2026-12-01 trace (PDL, the one-pass mixer and
-others), so re-measure the 42.0 µs graph time before citing it as today's.
+others), so re-measure the 42.0 µs graph time before citing it as today's. Re-measured 2026-12-30 under PDL (SHA-1315's base
+traces, main `660cca7`): 43.5 µs added per launch, span 79.9 µs.
 
 Main runs PR #82's `qsa_sparse_attention` (SHA-915), merged on 2026-12-02 as `71ae378` (code: `HYBRID_ATTENTION` in
 `src/codegen.rs`); the page was written at `bcc88bb`, before the merge, when main still ran the original kernel. Its
@@ -205,6 +213,9 @@ first token, still token by token: 140 s at 4K and 1,129 s at 32K with the new k
 | …warp merge as a register exchange in the mma fragment layout, in place of a read-modify-write of `[G][D]` floats in smem | `qsa_tc` | the warp merge went from 12.6 to 1.7 µs: the RMW form put the 8 `g` lanes on one bank (stride 256 floats) and serialised each RMW on the last; kernel span 24.2 µs | measured: probes:SHA-1315-qsa-decode-tc/out-r4.txt |
 | …gate lines prefetched into L2 by every CTA (only the last CTA reads the gate) | `qsa_tc` | the merge's summation step 6.4 → 5.4 µs cold. Step-like (K/V cold, activations in L2): one row 23.9 µs, five rows in one launch 43.0 µs, against 45.1 and 194.6 for main's kernel (graph times, 2.3 µs of it the launch) | measured: probes:SHA-1315-qsa-decode-tc/out-r5.txt |
 | 64-slot splits (33 per row) in place of 128 | `qsa_tc` | slower at both row counts: one tile per warp shortens the gathers, but the last CTA merges twice the splits (8.4 against 6.4 µs) | measured: probes:SHA-1315-qsa-decode-tc/out-r4.txt, out-r5.txt |
+| Tensor-core kernel in the decode graph (SHA-1315, `pdl_entry()` at entry) | `qsa_sparse_attention` | 32.6–33.3 µs added per launch, not the step-like probe's 23.9 µs; decode tok/s unchanged within spread (the trace's 0.12 ms per step is 0.4%) | measured: see Current best |
+| …the dependents launched after the key loop (`pdl_wait()` at entry, `pdl_launch_dependents()` after it), so `gemv_qsa_o_proj` does not share the SMs with the loop | `qsa_sparse_attention` | worse: attention 36.5 against 33.3 µs added, o_proj 63.4 against 52.1, the pair 99.9 against 85.4 µs per layer (variant trace CPU-shared); in the verify pass 113.5 against 109.6 µs (both CPU-shared). Sharing the SMs with o_proj is not what holds attention above 23.9 µs; o_proj loses its head start | measured: probes:runs/2026-12-30-SHA-1315-nsys-decode-4k-s2-{branch,late}, probes:runs/2026-12-30-SHA-1315-nsys-mtp4-4k-s2-{branch,late}, variant `0517f01` (not merged) |
+| Verify pass attention in one launch of 5 rows (SHA-1315) | `qsa_sparse_attention_rows` | 43.1 against 178.1 µs per layer; with `--token-by-token` ingest, `--mtp 4` output equals plain decode on A/B prompts 0–3 (384 tokens each) | measured: probes:runs/2026-12-30-SHA-1315-tbt-*, probes:SHA-1315-qsa-decode-tc/trace/tbt_eq.py |
 
 ### vLLM's b12x selected-position kernel on GB10 (gb10-kernel-lab)
 
@@ -319,6 +330,12 @@ with no GB10 timing published.
 | SM121 Qwen3.8 sparse decode dispatch widened to TP4/TP8: one CTA per (sequence, KV head), the KV head's query rows on a 16-row tile, the rest masked | SGLang PR #56782, Apache-2.0, merged 2026-12-22; read 2026-12-30 | No timings; GB10 accuracy matched the sparse reference at TP1–TP8 | Confirms heads on a 16-row MMA tile as the SM121 layout (12 of 16 rows used at TP1). No speed number to compare |
 
 ## Open questions
+
+- **Why does the tensor-core attention take 33 µs in the decode graph but 23.9 µs in the step-like probe?** Not o_proj
+  sharing the SMs (the late-launch variant was slower). Candidates (unverified): K/V lines and the selection list colder
+  in the real step than in the probe, and the split merge's last CTA. Decision experiment: the probe's `%globaltimer`
+  phase stamps compiled into the generated kernel, read from a 4K decode run. The phase that grows against the probe
+  says where to work: the gathers (K/V residency) or the merge.
 
 - **How much does one launch over the verify rows save, at 4K and 32K?** Today a 5-row verify makes 5 one-row launches
   per layer (item 11). A kernel whose grid also covers the row, with each row computed exactly as the one-row launch
