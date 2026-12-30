@@ -31,8 +31,13 @@ mod qsa_prefill;
 mod accept;
 mod mtp_input;
 mod draft_selection;
+mod mtp_prefill;
+mod round_graph;
+mod shared_drafts;
+mod mtp_layer;
 mod ple_rows;
 mod state_select;
+mod verify_pass;
 mod verify_rows;
 
 /// Layers of random weights the decode-step check runs.
@@ -43,6 +48,11 @@ fn gcd(a: usize, b: usize) -> usize {
 }
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
+pub use mtp_layer::mtp_layer;
+pub use mtp_prefill::mtp_prefill;
+pub use round_graph::round_graph;
+pub use shared_drafts::shared_drafts;
+pub use verify_pass::verify_pass;
 
 pub struct Opts {
     pub bench: bool,

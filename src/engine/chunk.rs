@@ -227,6 +227,43 @@ impl<'a> ChunkBuffers<'a> {
     }
 }
 
+/// Where [`ChunkRunner::final_streams`] writes a prompt's final streams for the MTP prefill (task 5.5;
+/// design D7), and its scratch. Every part is BF16.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamsOut {
+    /// `[positions][streams][hidden]`: each prompt position's combined state, as decode's final
+    /// mixer writes it to `Output(MixFinal, "wide")`.
+    pub streams: Span,
+    /// `[chunk tokens][YS]`: the chunk's injections at the stride `hc_down_pre_m8` reads.
+    pub injections: Span,
+    /// `[8][streams][hidden]`: the pre-pass's normalized streams, which nothing reads.
+    pub normalized: Span,
+}
+
+/// Rows of `hc_down_pre_m8`, the pre-pass [`ChunkRunner::final_streams`] runs.
+pub const STREAM_ROWS: u32 = 8;
+
+impl StreamsOut {
+    /// One token's final streams and one token's injections at YS, in bytes.
+    fn row_bytes(program: &DecodeProgram<'_>) -> Result<(u64, u64)> {
+        let m = &program.plan.model;
+        let h = m.hybrid.as_ref().context("the final streams need a hybrid model")?;
+        Ok((u64::from(h.hc.streams) * u64::from(m.hidden) * 2, u64::from(crate::codegen::hc_down_stride(program.plan)) * 2))
+    }
+
+    /// The three parts' bytes for a prompt of `prompt` tokens in chunks of `chunk`: the streams,
+    /// the injections and the normalized scratch.
+    pub fn sizes(program: &DecodeProgram<'_>, chunk: &ChunkPlan, prompt: u32) -> Result<[u64; 3]> {
+        let (row, ys) = Self::row_bytes(program)?;
+        Ok([u64::from(prompt) * row, u64::from(chunk.tokens()) * ys, u64::from(STREAM_ROWS) * row])
+    }
+
+    /// The bytes [`Self::sizes`] adds up to.
+    pub fn bytes(program: &DecodeProgram<'_>, chunk: &ChunkPlan, prompt: u32) -> Result<u64> {
+        Self::sizes(program, chunk, prompt)?.into_iter().try_fold(0u64, |a, b| a.checked_add(b)).context("the final streams' bytes overflow")
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub use device::ChunkRunner;
 
@@ -291,6 +328,8 @@ mod device {
         experts: Vec<(GroupedLayer<'a, CudaSlice<u8>>, [&'a CudaSlice<u8>; 2], SharedWeights<'a>)>,
         scratch: MoePrefillScratch,
         rows: CudaSlice<u8>,
+        /// `hc_down_pre_m8`'s grid and block, when the plan has it (speculation, task 5.5).
+        pre: Option<([u32; 3], u32)>,
         /// The memory `buffers` points into.
         _values: CudaSlice<u8>,
     }
@@ -350,7 +389,9 @@ mod device {
             let mut scratch = MoePrefillScratch::new(s, layer, grouped, false)?;
             // The first layer call would allocate it, inside a capture.
             scratch.routes = Some(DeviceRoutes::empty(s, layer, grouped)?);
-            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, rows, _values: values })
+            let pre_entry = crate::codegen::hc_down_pre_entry(STREAM_ROWS);
+            let pre = generated.kernels.iter().find(|k| k.entry == pre_entry && k.status == "generated").map(|k| (k.grid, k.block));
+            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, rows, pre, _values: values })
         }
 
         /// Zeroes the decode memory's state: no position is ingested, and every header field is zero.
@@ -391,7 +432,33 @@ mod device {
         /// # Safety
         ///
         /// As for [`ChunkRunner::run`] with a `start` of 0.
-        pub unsafe fn ingest(&mut self, prompt: &[u32], mut gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>) -> Result<()> {
+        pub unsafe fn ingest(&mut self, prompt: &[u32], gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>) -> Result<()> {
+            // SAFETY: the caller's.
+            unsafe { self.ingest_with(prompt, gather, |_, _| Ok(())) }
+        }
+
+        /// [`ChunkRunner::ingest`], also queuing every position's final streams into `out` after its
+        /// chunk ([`ChunkRunner::final_streams`]), for the MTP prefill (task 5.5).
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::ingest`], and `out` as for [`ChunkRunner::final_streams`] with a
+        /// prompt of `prompt.len()` tokens.
+        pub unsafe fn ingest_streams(&mut self, prompt: &[u32], gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>, out: &StreamsOut) -> Result<()> {
+            // SAFETY: the caller's; `after` runs before the next chunk overwrites the values.
+            unsafe { self.ingest_with(prompt, gather, |runner, chunk| runner.final_streams(u32::try_from(chunk.start)?, u32::try_from(chunk.len())?, out)) }
+        }
+
+        /// [`ChunkRunner::ingest`], calling `after` with each chunk's positions once the chunk is
+        /// queued and before the next one is.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::ingest`], and `after` must not write memory that the chunks use.
+        pub unsafe fn ingest_with(
+            &mut self, prompt: &[u32], mut gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>,
+            mut after: impl FnMut(&Self, Range<usize>) -> Result<()>,
+        ) -> Result<()> {
             let chunks = chunks(prompt.len(), self.buffers.chunk.tokens() as usize)?;
             let row = packed_row_bytes(self.buffers.program)?;
             let mut rows = vec![0; chunks[0].len() * row];
@@ -400,6 +467,7 @@ mod device {
                 gather(chunk.clone(), rows)?;
                 // SAFETY: the caller's, and the chunks before this one left the state of `chunk.start` positions.
                 unsafe { self.run(&prompt[chunk.clone()], u32::try_from(chunk.start)?, rows, chunk.end == prompt.len())? };
+                after(self, chunk)?;
             }
             Ok(())
         }
@@ -451,6 +519,108 @@ mod device {
                 self.upload_chunk(tokens, rows)?;
                 self.stages(start, count, last, after)
             }
+        }
+
+        /// After the chunk of `count` tokens at positions `start..` ([`ChunkRunner::run`]), queues each
+        /// row's final streams into `out.streams` at its position (task 5.5; design D7): the
+        /// combined state that decode's final mixer writes as `state_out`, from `hc_down_pre_m8` over
+        /// groups of 8 rows (the last group ends at the chunk's last row, so rows may be written twice
+        /// with the same bits) after one 2D copy that puts the chunk's `[tokens][streams]` injections
+        /// at stride YS. A chunk of fewer than 8 rows runs [`ChunkRunner::final_streams_by_row`].
+        ///
+        /// # Safety
+        ///
+        /// The chunk's values must still hold that chunk (no later chunk has run), and `out` must be
+        /// live device memory of [`StreamsOut::sizes`] for a prompt of at least `start + count` tokens.
+        pub unsafe fn final_streams(&self, start: u32, count: u32, out: &StreamsOut) -> Result<()> {
+            if count < STREAM_ROWS {
+                return unsafe { self.final_streams_by_row(start, count, out) };
+            }
+            let (grid, block) = self.pre.with_context(|| format!("the plan has no {}", crate::codegen::hc_down_pre_entry(STREAM_ROWS)))?;
+            let (launch, at) = self.final_down()?;
+            let (row, ys) = StreamsOut::row_bytes(self.buffers.program)?;
+            let m = &self.buffers.program.plan.model;
+            let streams = u64::from(m.hybrid.as_ref().context("a hybrid model")?.hc.streams);
+            let [first, second] = [0, 1].map(|r| self.buffers.decode_args(launch, r));
+            let (first, second) = (first?, second?);
+            // Rows of the state, the block output and the injections lie at the strides the pre-pass reads.
+            for (name, stride) in [("state", row), ("block_output", u64::from(m.hidden) * 2), ("injection", streams * 2)] {
+                let i = at(name)?;
+                ensure!(first[i] != 0 && second[i] - first[i] == stride, "the chunk's {name} rows are not {stride} bytes apart");
+            }
+            ensure!(out.streams.bytes >= u64::from(start + count) * row && out.injections.bytes >= u64::from(count) * ys
+                && out.normalized.bytes >= u64::from(STREAM_ROWS) * row, "the final streams' buffers are too small for {} positions", start + count);
+            let s = self.engine.stream();
+            // Every field is named: `CUmemorytype` has no zero variant, so an all-zero descriptor
+            // (`..std::mem::zeroed()`) is invalid and Rust aborts on building it.
+            let copy = sys::CUDA_MEMCPY2D {
+                srcXInBytes: 0,
+                srcY: 0,
+                srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                srcHost: std::ptr::null(),
+                srcDevice: first[at("injection")?],
+                srcArray: std::ptr::null_mut(),
+                srcPitch: usize::try_from(streams * 2)?,
+                dstXInBytes: 0,
+                dstY: 0,
+                dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                dstHost: std::ptr::null_mut(),
+                dstDevice: out.injections.ptr,
+                dstArray: std::ptr::null_mut(),
+                dstPitch: usize::try_from(ys)?,
+                WidthInBytes: usize::try_from(streams * 2)?,
+                Height: count as usize,
+            };
+            // SAFETY: both ranges are live and hold `count` rows (checked above and in `decode_args`).
+            unsafe { sys::cuMemcpy2DAsync_v2(&copy, s.cu_stream()) }.result().context("restriding the chunk's injections")?;
+            let function = self.engine.func(&crate::codegen::hc_down_pre_entry(STREAM_ROWS)).context("hc_down_pre_m8 is not loaded")?;
+            let config = LaunchConfig { grid_dim: grid.into(), block_dim: (block, 1, 1), shared_mem_bytes: 0 };
+            let norm = first[at("norm_weight")?];
+            let mut r0 = 0;
+            while r0 < count {
+                let r = r0.min(count - STREAM_ROWS);
+                let r64 = u64::from(r);
+                let args = [first[at("state")?] + r64 * row, first[at("block_output")?] + r64 * u64::from(m.hidden) * 2,
+                    out.injections.ptr + r64 * ys, norm, out.streams.ptr + u64::from(start + r) * row, out.normalized.ptr];
+                let mut b = s.launch_builder(function);
+                for a in &args {
+                    b.arg(a);
+                }
+                // SAFETY: rows r..r + 8 lie in the chunk's values and in `out` (checked above).
+                unsafe { b.launch(config) }.with_context(|| format!("hc_down_pre_m8 on rows {r}.."))?;
+                r0 += STREAM_ROWS;
+            }
+            Ok(())
+        }
+
+        /// [`ChunkRunner::final_streams`] by decode's final mixer, row after row, each row's
+        /// `state_out` copied to its position: the reference, and the path for a chunk of fewer than
+        /// 8 rows. Decode's final-mixer outputs are left holding the last row's.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::final_streams`].
+        pub unsafe fn final_streams_by_row(&self, start: u32, count: u32, out: &StreamsOut) -> Result<()> {
+            let (launch, at) = self.final_down()?;
+            let (row, _) = StreamsOut::row_bytes(self.buffers.program)?;
+            ensure!(out.streams.bytes >= u64::from(start + count) * row, "the final streams' buffer is too small for {} positions", start + count);
+            let s = self.engine.stream();
+            for r in 0..count {
+                unsafe { self.decode_stage(Stage::MixFinal, r)? };
+                let from = self.buffers.decode_args(launch, r)?[at("state_out")?];
+                // SAFETY: both ranges hold one row (checked above and in `decode_args`).
+                unsafe { sys::cuMemcpyDtoDAsync_v2(out.streams.ptr + u64::from(start + r) * row, from, usize::try_from(row)?, s.cu_stream()) }
+                    .result().with_context(|| format!("copying row {r}'s final streams"))?;
+            }
+            Ok(())
+        }
+
+        /// Decode's final-mixer down launch, and the position of each of its arguments by name.
+        fn final_down(&self) -> Result<(&Launch<'_>, impl Fn(&str) -> Result<usize> + '_)> {
+            let launch = self.buffers.bound.launches.iter().find(|l| l.stage == Stage::MixFinal && l.kernel.entry.starts_with("gemv_hc_down_final"))
+                .context("the decode program has no final-mixer down")?;
+            let at = move |name: &str| launch.kernel.args.iter().position(|&a| a == name).with_context(|| format!("{} has no argument {name}", launch.kernel.entry));
+            Ok((launch, at))
         }
 
         /// The number of `tokens`, if they and their packed PLE `rows` can be a chunk.
@@ -537,6 +707,8 @@ mod device {
                         }
                     }
                     Stage::Moe { layer } => unsafe { self.moe(stage, layer as usize, count)? },
+                    // The MTP layer's stages are bound by `bind_mtp`, never listed in the target's program.
+                    Stage::Mtp { .. } => anyhow::bail!("a prompt chunk has no MTP stage to run: {stage:?}"),
                 }
                 after(stage, &self.buffers)?;
             }

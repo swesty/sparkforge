@@ -617,8 +617,8 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
     let out = Arg::Output(Stage::Head, "logits");
     let bound = BoundDecode {
         launches: vec![
-            Launch { stage, kernel: &generated.kernels[0], args: vec![pos], pdl: false },
-            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out], pdl: true },
+            Launch { stage, kernel: &generated.kernels[0], args: vec![pos], grid: [1, 1, 1], pdl: false },
+            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out], grid: [1, 1, 1], pdl: true },
         ],
         ..Default::default()
     };
