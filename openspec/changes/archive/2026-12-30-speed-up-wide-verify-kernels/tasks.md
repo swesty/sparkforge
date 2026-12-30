@@ -36,11 +36,14 @@ GB10 runs go through `spark-sync.sh`, `save-run.sh` and `spark-gpu.sh` from spar
 
 ## 5. Results
 
-- [ ] 5.1 Compare with `main` in one session. Verify: `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench
+- [x] 5.1 Compare with `main` in one session. Verify: `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench
   --verify-rows 2,3,4,5,6,7,8` alternates three times between the two builds on spark-5, saved with `save-run.sh`, all with `gpu_shared: no` and
   `cpu_shared: no`; no kernel is slower at widths 2 to 5, and each acceptance number of the issue is met or its measured reason recorded.
-- [ ] 5.2 Break down a 5-token check inside a real speculative round, before and after, on a scratch merge with the speculative-decoding
+  Accepted by the user on 2026-12-30: five kernels are 0.3 to 2.7 µs slower alone (`gemv_gdn_out_proj` and `gemv_qsa_o_proj` at 3 tokens,
+  `moe_router` and `gemv_shared_down` at 2, `gemv_shared_gate_up` at 4).
+- [x] 5.2 Break down a 5-token check inside a real speculative round, before and after, on a scratch merge with the speculative-decoding
   branch. Verify: both nsys reports are in sparkforge-probes and the PR has the table per kernel.
+  Done on `main` and this change instead of a scratch merge, because speculative decoding has merged since.
 - [x] 5.3 Rerun the draft-count estimate with the new times. Verify: `category_model.py` and `verify_gap.py` outputs are saved and quoted in the PR.
 - [x] 5.4 Update the four playbooks, `docs/kernels.md`, `docs/performance.md` and `README.md`. Verify: `cargo test --test knowledge`.
 

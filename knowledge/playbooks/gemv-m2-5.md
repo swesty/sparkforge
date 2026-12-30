@@ -554,6 +554,14 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   5.96 ms (8.1%), the rest of the drafts and the catch-up 4.06 ms (5.5%), `state_select` 1.02 ms (1.4%). Against the
   model above: a draft costs about 5.1 ms (16.28 + 4.06 over 4; modelled 4.9), the per-row rest about 1.2 ms a row
   (modelled 2.0), and the in-graph width-5 verify about 46 ms with `lm_head_m5` (modelled 48.76 as an isolated sum).
+
+  **The same round with SHA-1432's kernels (2026-12-30).** Two traces a side on one prompt, 64 greedy steps, `main` `dcf30e1` against `9e443b9`,
+  same output ids (measured: probes:runs/2026-12-30-SHA-1432-round-before-1, -before-2, -after-1 and -after-2, table in
+  probes:SHA-1432-verify-width/results/round-table-2026-12-30.md; `cpu_shared: yes` from nsys itself, so planning only). The median pass
+  went from 50.0 to 45.9 ms and the round from 73.2 to 68.7 ms. In mean exclusive ms a round: MoE gate/up 13.90 to 12.95, MoE down 6.75 to 6.11,
+  `gdn_in_proj` 7.69 to 7.21, `gdn_out_proj` 3.04 to 2.67, `hc_up` 3.17 to 2.92, `qsa_o_proj` 1.02 to 0.85, the router 1.43 to 1.27. The
+  one-token `gdn_recurrence`, unchanged and still launched five times a layer, went from 4.22 to 3.70: exclusive time gives an overlap to the
+  kernel that started first, so part of a neighbour's saving shows up there (inference).
   AL(4) on our drafts is 3.00, within 1% of vLLM's 3.03 (sampler.md). The draft `lm_head` is the largest single cut
   (SHA-781); the model's k = 2 question stays open until widths 3 and 4 are traced in the graph.
 
