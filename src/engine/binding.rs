@@ -424,10 +424,15 @@ impl DecodeProgram<'_> {
                             ("weights", output("expert_weights")),
                         ],
                     )?;
+                    // A BF16 shared expert has no scales: its F9 kernels take no `Ss` (design D10).
+                    let shared_bf16 = self.plan.moe_layer.as_ref().is_some_and(|l| l.shared_bf16);
+                    let shared_format = |args: &[(&'static str, Buffer)]| -> Vec<(&'static str, Buffer)> {
+                        args.iter().copied().filter(|&(name, _)| !(shared_bf16 && name == "Ss")).collect()
+                    };
                     add(
                         stage,
                         "moe_mixed_gate_up",
-                        &[
+                        &shared_format(&[
                             ("W", weight("experts.gate_up.weight")),
                             ("SF", weight("experts.gate_up.scale")),
                             ("gscale", weight("experts.weight_scale_2")),
@@ -440,13 +445,13 @@ impl DecodeProgram<'_> {
                             ("sg", output("shared_gate")),
                             ("partial", Scratch("moe_gate_up_partials")),
                             ("count", Scratch("moe_gate_up_counters")),
-                        ],
+                        ]),
                     )?;
                     block = output("block");
                     add(
                         stage,
                         "moe_mixed_down",
-                        &[
+                        &shared_format(&[
                             ("W", weight("experts.down.weight")),
                             ("SF", weight("experts.down.scale")),
                             ("gscale", weight("experts.weight_scale_2")),
@@ -459,7 +464,7 @@ impl DecodeProgram<'_> {
                             ("out", block),
                             ("partial", Scratch("moe_down_partials")),
                             ("count", Scratch("moe_down_counters")),
-                        ],
+                        ]),
                     )?;
                 }
                 Stage::Head => {
