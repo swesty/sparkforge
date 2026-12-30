@@ -35,6 +35,7 @@ mod draft_selection;
 mod mtp_prefill;
 mod round_graph;
 mod shared_drafts;
+mod speculate;
 mod mtp_layer;
 mod ple_rows;
 mod state_select;
@@ -53,6 +54,7 @@ pub use mtp_layer::mtp_layer;
 pub use mtp_prefill::mtp_prefill;
 pub use round_graph::round_graph;
 pub use shared_drafts::shared_drafts;
+pub use speculate::speculate;
 pub use verify_pass::verify_pass;
 
 pub struct Opts {
