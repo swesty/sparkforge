@@ -283,7 +283,7 @@ impl DecodeProgram<'_> {
         let attention = if share { "qsa_sparse_attention_shared" } else { "qsa_sparse_attention" };
         let selected = |i| if share { out(Qsa, "shared_selected") } else { row_view(Qsa, "selected", rb.selected, i) };
         for i in 0..rows {
-            b.add(st(Qsa), attention, &[
+            b.add_qsa_attention(st(Qsa), attention, &[
                 ("q", row_view(Qsa, "queries", rb.queries, i)),
                 ("projection", projection(i)),
                 ("selected", selected(i)),

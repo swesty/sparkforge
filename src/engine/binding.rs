@@ -119,7 +119,9 @@ impl DecodeProgram<'_> {
         temperature_sampling: bool,
     ) -> Result<BoundDecode<'a>> {
         let mut binder = Binder::new(generated, self.plan.target.arch)?;
-        let mut add = |stage, entry: &str, args: &[(&str, Buffer)]| binder.add(stage, entry, args);
+        let mut add = |stage, entry: &str, args: &[(&str, Buffer)]| {
+            if entry == "qsa_sparse_attention" { binder.add_qsa_attention(stage, entry, args) } else { binder.add(stage, entry, args) }
+        };
 
         use Buffer::{Header, Layer, Null, Output, Packed, Scratch, View, Weight};
         let mut state = Output(Stage::Embed, "wide");
@@ -565,6 +567,33 @@ impl<'g> Binder<'g> {
             );
         }
         Ok(Self { generated, entries, bound: BoundDecode::default() })
+    }
+
+    /// Bind a QSA sparse attention entry. The tensor-core form (SHA-1315) takes its split partials
+    /// and arrival counters after the per-head form's arguments.
+    pub(super) fn add_qsa_attention(&mut self, stage: Stage, entry: &str, args: &[(&str, Buffer)]) -> Result<()> {
+        self.add_qsa_attention_grid(stage, entry, args, |grid| grid)
+    }
+
+    /// [`Self::add_qsa_attention`] with the launch grid derived from the manifest's.
+    pub(super) fn add_qsa_attention_grid(
+        &mut self,
+        stage: Stage,
+        entry: &str,
+        args: &[(&str, Buffer)],
+        grid: impl FnOnce([u32; 3]) -> [u32; 3],
+    ) -> Result<()> {
+        let tc = self.entries.get(entry).is_some_and(|k| k.args == crate::codegen::QSA_TC_ARGS);
+        let mut all = args.to_vec();
+        if tc {
+            all.extend([("partials", Buffer::Scratch("qsa_attn_partials")), ("counter", Buffer::Scratch("qsa_attn_counter"))]);
+        }
+        self.add_grid(stage, entry, &all, grid)
+    }
+
+    /// The manifest entry `entry`, when it is generated.
+    pub(super) fn generated(&self, entry: &str) -> Option<&'g KernelEntry> {
+        self.entries.get(entry).copied().filter(|k| k.status == "generated")
     }
 
     /// Bind `entry` at its manifest grid, or record it as missing when it is not generated.

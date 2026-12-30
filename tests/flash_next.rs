@@ -1815,10 +1815,17 @@ fn flash_next_attention_reads_selected_fp8_rows_on_gb10() {
     let selected = stream.memcpy_stod(&selected).unwrap();
     let mut attention = stream.alloc_zeros::<u16>(q_heads * d).unwrap();
     let (attend, attend_cfg) = launch("qsa_sparse_attention");
-    unsafe {
-        stream.launch_builder(attend).arg(&queries).arg(&proj).arg(&selected).arg(&position)
-            .arg(&keys).arg(&values).arg(&mut attention).launch(attend_cfg)
-    }.unwrap();
+    // The tensor-core form (SHA-1315) also takes its split partials and counters.
+    let entry = generated.kernels.iter().find(|k| k.entry == "qsa_sparse_attention").unwrap();
+    let width = plan.qsa_indexer.as_ref().unwrap().width;
+    let part_bytes = codegen::qsa_tc_partial_bytes(1, spec.kv_heads, spec.heads, spec.head_dim, width) as usize;
+    let (mut partials, mut counter) = (stream.alloc_zeros::<u8>(part_bytes).unwrap(), stream.alloc_zeros::<u32>(kv_heads).unwrap());
+    let mut b = stream.launch_builder(attend);
+    b.arg(&queries).arg(&proj).arg(&selected).arg(&position).arg(&keys).arg(&values).arg(&mut attention);
+    if entry.args == codegen::QSA_TC_ARGS {
+        b.arg(&mut partials).arg(&mut counter);
+    }
+    unsafe { b.launch(attend_cfg) }.unwrap();
     let got = stream.memcpy_dtov(&attention).unwrap();
     for (head, row) in got.chunks_exact(d).enumerate() {
         // Equal selected scores give a mean of 4 or 6 by KV head. The zero gate halves it.
