@@ -6255,7 +6255,7 @@ pub const HC_PREFILL_UP_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_
 /// first when the plan stores down weights in 12 bits.
 pub const HC_PREFILL_KERNELS: [&str; 3] = ["hc_prefill_combine", "hc_prefill_down", "hc_prefill_up"];
 pub const HC_PREFILL_UNPACK_KERNEL: &str = "hc_prefill_unpack";
-/// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`.
+/// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`, the default.
 pub const HC_PREFILL_ONE_PASS_KERNEL: &str = "hc_prefill_combine_down";
 pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "block", "pending_injection", "norm_weight", "W_down", "W_inject", "state_out", "factors", "partials", "activated", "injection", "tokens"];
 

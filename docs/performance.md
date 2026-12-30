@@ -80,6 +80,8 @@ the GPU or CPU; sparkforge-probes `runs/`, names after the date and ticket):
 vLLM's figure is one run, from another session. The harness prompt warm takes 2,854 and 2,859 ms at `86e892a` (means of 3); 2,048 tokens
 took 624 ms at `f0842da`. The prose has no undisturbed timing since `f0842da`: one run at `3a4e7de` took 3,070 ms, but another program
 used up to 2.0 CPU cores during it (`ckpt-16k-main-prose-1`). PR #223 emits the same prompt kernels, byte for byte.
+The one-pass mixer has become the default since (SHA-1430). It made the whole prefill 136 ms faster (median of 10 pairs, SHA-1380); the
+prompt has not been timed again with it.
 
 A node-level trace of the prose prompt at `f0842da` (`ckpt-16k-prose-nsys`; one brief CPU reading above the limit, so read the shares, not the last digit):
 
@@ -342,7 +344,7 @@ over the layers that use them; section 1 has the measured prompt.
 | MXFP8 waves | SHA-943 | open | |
 | Prompt: MoE layer, 991 ms at 16K (routed experts 853, shared expert 84) | SHA-759, SHA-777, SHA-1323, SHA-1349, SHA-1429 | merged | PRs #155, #163, #170, #214; shared expert in three kernels, SHA-1429 |
 | Prompt: MXFP8 projections, 163–179 TFLOP/s at 16K (`shared_down` 112) | SHA-776, SHA-1352 | merged | PRs #173, #178 |
-| Prompt: HyperConnection mixers, 0.80–0.85 s at 16K | SHA-1360 | merged | PR #194 |
+| Prompt: HyperConnection mixers, 0.67–0.70 s at 16K in one pass (exact kernels 0.80–0.85) | SHA-1360, SHA-1380, SHA-1430 | merged; one pass the default after a full accuracy benchmark | PRs #194, #217, #220; SHA-1430 |
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |
 | Prompt: QSA sparse attention, 187 ms at 16K | SHA-757 | merged | PR #200 (`14d9722`) |
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
