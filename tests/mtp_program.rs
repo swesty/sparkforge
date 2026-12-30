@@ -58,12 +58,17 @@ fn drafts_score_with_the_4_bit_copy_when_the_plan_has_one() {
         assert_eq!(list(&pc.bind(&gc).unwrap()), list(&pf.bind(&gf).unwrap()), "the step");
         assert_eq!(list(&bind(&pc, &gc, 5)), list(&bind(&pf, &gf, 5)), "the catch-up");
         assert_eq!(list(&pc.bind_verify(&gc, 5).unwrap()), list(&pf.bind_verify(&gf, 5).unwrap()), "the verify pass");
-        for (c, f) in pc.bind_mtp_prefill(&gc).unwrap().iter().zip(&pf.bind_mtp_prefill(&gf).unwrap()) {
-            // Its one-row tail is a draft pass, head included.
+        let (prefill, full_prefill) = (pc.bind_mtp_prefill(&gc).unwrap(), pf.bind_mtp_prefill(&gf).unwrap());
+        for (c, f) in prefill.iter().zip(&full_prefill) {
+            // Its one-row tail is a draft pass: the copy's launch takes the full head's place, and nothing else moves.
+            let names = |b: &BoundDecode<'_>| b.launches.iter().map(|l| l.kernel.entry.clone()).collect::<Vec<_>>();
+            let want: Vec<_> = names(f).into_iter().map(|n| if n == "gemv_lm_head" { "gemv_lm_head_draft".into() } else { n }).collect();
+            assert_eq!(names(c), want, "the MTP prefill's kernels");
             let rest = |b| list(b).into_iter().filter(|l| !l.contains(" gemv_lm_head")).collect::<Vec<_>>();
             assert_eq!(rest(c), rest(f), "the MTP prefill");
-            assert!(c.launches.iter().all(|l| l.kernel.entry != "gemv_lm_head"), "the MTP prefill's head");
         }
+        let heads = prefill.iter().flat_map(|b| &b.launches).filter(|l| l.kernel.entry == "gemv_lm_head_draft").count();
+        assert_eq!(heads, 1, "only the MTP prefill's last pass scores a token");
     }
 }
 
