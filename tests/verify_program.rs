@@ -391,6 +391,9 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         let ys = u64::from(codegen::hc_down_stride(&round_plan)) * 2;
         assert_eq!(StreamsOut::sizes(&pr, &chunk, prompt).unwrap(), [100 * row, u64::from(chunk.tokens()) * ys, 8 * row]);
         let extra = chunk.bytes().unwrap() + gather_bytes(&round.weights().ple_table, Some(&chunk)).unwrap() + StreamsOut::bytes(&pr, &chunk, prompt).unwrap();
+        // The MTP prefill's blocks fit in the memory the chunk frees before they run.
+        let blocks = sparkforge::engine::mtp_blocks::block_bytes(&round_plan, prompt).unwrap();
+        assert!(blocks > 64 * 2 * row && blocks <= chunk.bytes().unwrap(), "{blocks} bytes of blocks");
         let chunked = DecodeMemory::prepare_round_chunked(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity, chunk, prompt).unwrap();
         assert_eq!(chunked.total_bytes(), round.total_bytes() + extra);
         assert_eq!((chunked.weights().bytes, chunked.arena().bytes()), (round.weights().bytes, round.arena().bytes()));
@@ -631,9 +634,43 @@ fn a_speculative_run_matches_plain_decode_on_gb10() {
     for r in &rows {
         println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
     }
-    // Four token-by-token runs, then the prompt chunks' final streams and greedy run.
-    assert_eq!(rows.len(), 6);
+    // Four token-by-token runs, then the prompt chunks' final streams, MTP prefill in groups and in blocks (caches, acceptance), and greedy run.
+    assert_eq!(rows.len(), 10);
+    assert!(rows.iter().any(|r| r.case.contains("in blocks of 64 against one row at a time")));
     assert!(rows.iter().all(|r| !r.skipped), "the tiny checkpoint's prompt runs in chunks");
     assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The MTP prefill on the real checkpoint (SHA-1433): `verify::mtp_prefill` (its own lists against
+/// the whole layer one token at a time, bit for bit) over the prompt's first 40 tokens, then
+/// `verify::speculate_chunked` (blocks and groups of 8 against single rows) over the whole prompt. It takes all of a
+/// GB10's memory, so it runs only if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` names the checkpoint's
+/// directory and `SPARKFORGE_FLASH_NEXT_MTP_PROMPT` a file with a JSON array of token ids.
+#[cfg(feature = "cuda")]
+#[test]
+fn the_checkpoint_s_mtp_prefill_matches_on_gb10() {
+    let [Some(dir), Some(ids)] = ["CHECKPOINT", "MTP_PROMPT"].map(|name| std::env::var_os(format!("SPARKFORGE_FLASH_NEXT_{name}"))) else {
+        return println!("skipped: SPARKFORGE_FLASH_NEXT_CHECKPOINT and SPARKFORGE_FLASH_NEXT_MTP_PROMPT are not both set");
+    };
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    let prompt: Vec<u32> = serde_json::from_slice(&std::fs::read(ids).unwrap()).unwrap();
+    let resolved = resolve_checkpoint_dir(std::path::Path::new(&dir)).unwrap();
+    let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
+    let ck = Checkpoint::open_dir(&resolved).unwrap();
+    // Room for the 1,024 greedy tokens that the acceptance is counted over.
+    let ctx = prompt.len() as u32 + 1024 + 64;
+    let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: sparkforge::engine::prefill::CHUNK_TOKENS, ctx, verify_rows: vec![], mtp: Some(4) });
+    let g = codegen::generate(&plan);
+    let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+    // Prompt chunks are captured graphs: the engine's own stream, and no cudarc events inside them.
+    unsafe { e.ctx().disable_event_tracking() };
+    let e = e.on_new_stream().unwrap();
+    let mut rows = sparkforge::verify::mtp_prefill(&plan, &g, &e, &ck, &prompt[..40]).unwrap();
+    rows.extend(sparkforge::verify::speculate_chunked(&plan, &g, &e, &ck, &prompt).unwrap());
+    for r in &rows {
+        println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
+    }
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().all(|r| r.err == 0.0 && !r.skipped), "{:#?}", rows.iter().filter(|r| r.err != 0.0).map(|r| &r.case).collect::<Vec<_>>());
 }

@@ -171,3 +171,47 @@ fn flash_next_generates_the_mtp_f9_with_its_bf16_shared_expert() {
     // The main layers' F9 keeps its MXFP8 shared expert.
     assert!(src[..src.find("namespace mtp_moe_mixed_ns {").unwrap()].contains("mx8_dot<2, H>(w, sr, xs, lane, d);"));
 }
+
+/// The MTP prefill's blocks (SHA-1433): one GEMM for both hidden x hidden products, planned for a
+/// block's four streams a position, and one for the stacked attention input, whose rows are what the
+/// target's cache writes read. Everything else a block runs is the target's.
+#[test]
+fn flash_next_generates_the_mtp_prefill_s_gemms() {
+    let p = build(&[], Some(4), Bf16Storage::Auto);
+    let x = p.mtp.as_ref().unwrap().prefill.as_ref().expect("Flash Next's MTP prefill runs in blocks");
+    assert_eq!(x.tokens, plan::MTP_PREFILL_BLOCK);
+    assert_eq!((x.fc.m, x.fc.n, x.fc.k), (4 * 2048, 2560, 2560));
+    assert_eq!((x.qsa_in_proj.m, x.qsa_in_proj.n, x.qsa_in_proj.k), (2048, p.qsa_prefill.as_ref().unwrap().projection_width, 2560));
+    let g = codegen::generate(&p);
+    for (t, name) in [(&x.fc, "gemm_mtp_fc"), (&x.qsa_in_proj, "gemm_mtp_qsa_in_proj")] {
+        let k = entry(&g, name);
+        assert_eq!((k.status, k.grid, k.args.as_slice()), ("generated", [t.grid(t.m), 1, 1], ["A", "W", "C", "M"].as_slice()));
+        assert_eq!(t.n % t.bn, 0);
+        assert!(source(&g).contains(&format!("{name}(")));
+    }
+    assert_eq!(p.bf16_gemms().map(|t| t.linear.as_str()).collect::<Vec<_>>(), ["mtp_fc", "mtp_qsa_in_proj"]);
+    // A chunk smaller than a block bounds it.
+    let spec = ModelSpec::from_json(&std::fs::read_to_string(FLASH_NEXT).unwrap(), None).unwrap();
+    let small = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 512, ctx: 4096, verify_rows: vec![], mtp: Some(4) });
+    assert_eq!(small.mtp.unwrap().prefill.unwrap().tokens, 512);
+}
+
+/// A block's scratch: parts in order, each aligned, none overlapping, within the bytes admission counts.
+#[test]
+fn a_block_s_scratch_parts_do_not_overlap() {
+    use sparkforge::engine::mtp_blocks::{block_bytes, BlockScratch};
+    let p = build(&[], Some(4), Bf16Storage::Auto);
+    let layout = BlockScratch::new(&p, 2048).unwrap();
+    let mut end = 0;
+    for name in ["a", "b", "embedding", "e", "factors", "partials", "activated", "mixed", "projection", "index_queries", "rope"] {
+        let s = layout.span(0, name).unwrap();
+        assert!(s.ptr >= end && s.ptr % 16 == 0 && s.bytes > 0, "{name}");
+        end = s.ptr + s.bytes;
+    }
+    assert!(end <= layout.bytes() && layout.bytes() < 200 << 20);
+    assert_eq!(layout.span(0, "b").unwrap().bytes, 2048 * 4 * 2560 * 2);
+    // A long prompt needs one block's scratch; a one-token prompt has no MTP position.
+    assert_eq!(block_bytes(&p, 16_384).unwrap(), layout.bytes() + 16_384 * 4);
+    assert_eq!(block_bytes(&p, 1).unwrap(), 0);
+    assert_eq!(block_bytes(&build(&[], None, Bf16Storage::Auto), 16_384).unwrap(), 0);
+}

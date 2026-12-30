@@ -2621,6 +2621,11 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
         kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
             status: if generated { "generated" } else { "planned" }, args: if generated { vec!["W", "x", "y"] } else { vec![] } });
     }
+    // The block prefill's own two products (SHA-1433).
+    for t in mt.prefill.iter().flat_map(|x| [&x.fc, &x.qsa_in_proj]) {
+        *src += &gemm_source(t, GemmOut::Bf16);
+        kernels.push(bf16_gemm_entry(t));
+    }
 }
 
 const SILU_MUL: &str = r#"
@@ -8437,6 +8442,14 @@ ple_prefill_commit(const bf16* __restrict__ tail, int start, bf16* __restrict__ 
 }
 "#;
 
+/// The manifest entry of a generated BF16 prefill GEMM ([`gemm_source`]).
+fn bf16_gemm_entry(t: &crate::plan::GemmTile) -> KernelEntry {
+    KernelEntry {
+        entry: format!("gemm_{}", t.linear), file: "model.cu".into(), grid: [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1],
+        block: t.warps * 32, dyn_smem: t.smem_bytes, status: "generated", args: vec!["A", "W", "C", "M"],
+    }
+}
+
 /// The input prefill kernels' source for `i`.
 pub fn input_prefill_source(i: &crate::plan::InputPrefillPlan, eps: f64) -> String {
     gemm_source(&i.key, GemmOut::Bf16) + &gemm_source(&i.value, GemmOut::Bf16) + &fill(INPUT_PREFILL, &[
@@ -8451,12 +8464,11 @@ pub fn input_prefill_entries(i: &crate::plan::InputPrefillPlan) -> Vec<KernelEnt
     let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
     };
-    let gemm = |t: &crate::plan::GemmTile| e(&format!("gemm_{}", t.linear), [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1], t.warps * 32, t.smem_bytes, &["A", "W", "C", "M"]);
     vec![
         e("embed_prefill", [i.row_blocks, 1, 1], i.hidden / 8, 0, EMBED_PREFILL_ARGS),
         e("ple_prefill_gather", [i.row_blocks, 1, 1], i.embed / 8, 0, PLE_PREFILL_GATHER_ARGS),
-        gemm(&i.key),
-        gemm(&i.value),
+        bf16_gemm_entry(&i.key),
+        bf16_gemm_entry(&i.value),
         e("ple_prefill_apply", [i.apply_blocks, 1, 1], i.hidden / 8, 0, PLE_PREFILL_APPLY_ARGS),
         e("ple_prefill_commit", [(i.streams * i.hidden / 8).div_ceil(256), i.history(), 1], 256, 0, PLE_PREFILL_COMMIT_ARGS),
     ]

@@ -9,6 +9,7 @@ pub mod mtp;
 pub mod ple;
 pub mod prefill;
 pub mod program;
+pub mod mtp_blocks;
 pub mod mtp_prefill;
 pub mod round;
 #[cfg(feature = "cuda")]

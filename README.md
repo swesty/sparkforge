@@ -217,7 +217,7 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
     `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
     105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so
     nothing else large fits beside it.
-  - The prompt goes in as chunks, then the MTP layer runs over it in groups of 8 positions; `--token-by-token` runs
+  - The prompt goes in as chunks, then the MTP layer's caches are filled in blocks of 2,048 positions; `--token-by-token` runs
     both one position at a time. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
   - It prints the time to first token and the MTP prefill's part of it, decode tok/s over the tokens after the first,
     rounds and replays, mean tokens emitted per round, the acceptance rate at each draft position, and the output ids.

@@ -645,7 +645,7 @@ impl Ctx<'_> {
         let ev = self.ev()?;
         // SAFETY: the ranges are `dev`'s live allocations, checked above.
         let stage = time_us_cold(&s, ev, || unsafe { run.attention(&w, &k, &c, 0, tokens) })?;
-        let prep = time_us_cold(&s, ev, || unsafe { run.prep(&w, &k, &c, 0, tokens) })?;
+        let prep = time_us_cold(&s, ev, || unsafe { run.prep(&w, &k, &c.appended(), 0, tokens) })?;
         let select = time_us_cold(&s, ev, || unsafe { run.select(&k, &c, 0, tokens) })?;
         let attend = time_us_cold(&s, ev, || unsafe { run.attend(&w, &k, &c, 0, tokens) })?;
         let t = tokens as usize;
