@@ -1445,6 +1445,13 @@ mod device {
                 graph.write_ple_rows(&setup.gather(&forced[..=i], i..i + 1)).unwrap();
                 // SAFETY: one replay per position, within the capacity.
                 unsafe { graph.replay() }.unwrap();
+                if i == prompt.len() - 1 {
+                    let logits: Vec<f32> = graph.read(LOGITS).unwrap().as_chunks::<2>().0.iter().map(|&b| bf2f(u16::from_le_bytes(b))).collect();
+                    let sum: f64 = logits.iter().map(|&v| f64::from(v).exp()).sum();
+                    let want = f64::from(logits[ids[0] as usize]) - sum.ln();
+                    let got = score["logprob"].as_f64().expect("the score has a logprob");
+                    assert!(want < -1e-6 && (got - want).abs() < 1e-6, "logprob {got}, {want} from this process's logits");
+                }
             }
             let mut values = |b: Buffer, n: usize| graph.read(b).unwrap().as_chunks::<2>().0[..n].iter().map(|&b| u16::from_le_bytes(b)).collect::<Vec<_>>();
             let hidden = setup.spec.hidden as usize;
@@ -1473,6 +1480,35 @@ mod device {
                 assert!(answers[last]["activations"]["hidden"][i] == sparkforge::serve::base64(&bytes).as_str(), "boundary {i}");
                 assert!(i == 0 || answers[last]["activations"]["hidden"][i] != answers[last]["activations"]["hidden"][i - 1], "boundary {i} repeats the one before");
             }
+        });
+    }
+
+    /// A table read that fails before the step runs leaves the sequence where it was: the same decode then
+    /// gives what an uninterrupted sequence gives. The engine's capacity is its memory's.
+    #[test]
+    fn a_failed_table_read_does_not_advance_the_step_engine() {
+        use sparkforge::{engine::steps::FlashNextSteps, load_plan::PleReader, serve::StepEngine};
+        with_setup("serve_steps_read", Bf16Storage::Auto, &[0, 1, 2, 3], |setup, prompt| {
+            let stream = setup.engine.stream().clone();
+            let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            // SAFETY: the engine compiled this program, whose memory `device` is.
+            let graph = unsafe { DecodeGraph::capture(setup.engine, stream, setup.bound, setup.memory, device, true) }.unwrap();
+            let mut steps = FlashNextSteps::new(graph, setup.bound, setup.spec, setup.ck, PleReader::with_threads(PleReader::MAX_DEPTH, 1).unwrap()).unwrap();
+            assert_eq!(steps.capacity(), CAPACITY as usize);
+            assert!(steps.prefill(&vec![1; CAPACITY as usize + 1]).unwrap_err().to_string().contains("no position left"));
+
+            let (first, token) = (&prompt[..20], prompt[20]);
+            steps.prefill(first).unwrap();
+            let want = (steps.decode(20, token, true).unwrap(), steps.logits().unwrap());
+            steps.prefill(first).unwrap();
+            // This test's own checkpoint, emptied and then written back.
+            let files: Vec<_> = std::fs::read_dir(setup.dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+                .map(|p| (std::fs::read(&p).unwrap(), p)).collect();
+            files.iter().for_each(|(_, p)| std::fs::write(p, []).unwrap());
+            assert!(steps.decode(20, token, true).is_err(), "the table could not be read");
+            files.iter().for_each(|(bytes, p)| std::fs::write(p, bytes).unwrap());
+            let got = (steps.decode(20, token, true).unwrap(), steps.logits().unwrap());
+            assert!(got == want, "the retried step differs from an uninterrupted one");
         });
     }
 }

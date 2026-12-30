@@ -714,7 +714,7 @@ fn serve_flash_next_steps(
     let graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device, true)? };
     eprintln!("serve-steps: {}, {} layers, weights copied in {load_secs:.1} s; {capacity} positions, PDL on {} of {} launches; reading requests on stdin",
         spec.arch, spec.layers, graph.programmatic_edges(), bound.launches.len());
-    let steps = FlashNextSteps::new(graph, &bound, spec, checkpoint, &memory.weights().ple_table, reader, capacity)?;
+    let steps = FlashNextSteps::new(graph, &bound, spec, checkpoint, reader)?;
     sparkforge::serve::serve(steps, std::io::stdin().lock(), std::io::stdout().lock())
 }
 
