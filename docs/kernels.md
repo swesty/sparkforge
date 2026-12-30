@@ -259,7 +259,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   normalizes each token's 4 streams once, one CTA per token and stream. The second runs one CTA per output row, which
   loads its weights once and takes their dot product with every token's normalized streams. Each token gets the M = 1
   kernel's bits. Buffers the previous kernel writes are not declared `__restrict__`: `ptxas` 13.0.88 moved loads of such
-  a parameter above the PDL wait. Both launches together, inject, 12-bit weights: 31.5 µs at M = 5 and 36.7 µs at M = 8,
+  a parameter above the PDL wait. Since SHA-1466 no waiting kernel declares step data that way or reads it with
+  `__ldg`, because the promise of constant data is false while the kernel before still runs (`tests/pdl_inputs.rs`). Both launches together, inject, 12-bit weights: 31.5 µs at M = 5 and 36.7 µs at M = 8,
   where the single kernel before took 52.6 and 77.0 (spark-5, CUDA 13.0.88, isolated plain launches, SHA-1336). SHA-1432 sums all
   tokens and streams together, here and in `gemv_hc_up_m<M>`: 28.7 and 32.4 µs for the down pair, 30.4 and 31.8 for the up.
 - `gemv_<linear>_m<M>`, `moe_router_m<M>`, `moe_mixed_gate_up_m<M>` and `moe_mixed_down_m<M>` (M = 2..8, only with `--verify-rows`) — the

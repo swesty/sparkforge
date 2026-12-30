@@ -16,7 +16,8 @@ HyperConnection down and a few newer kernels. At `dcf30e1`, 88 parameters of wai
 - The templates of the waiting kernels follow it. Weights, and tables written before the graph is launched, keep both.
 - `tests/pdl_inputs.rs` checks it on the bound launch lists.
 
-No output changes are expected, and no speed gain. The target is no loss in `verify --bench` or in decode.
+No output changes are expected, and no speed gain. The target was no loss in `verify --bench` or in decode. Measured: the MoE
+layer may cost about 1.8 µs more when chained, and the 4K decode step read 0.17% slower on average, within noise.
 
 ## Non-goals
 
