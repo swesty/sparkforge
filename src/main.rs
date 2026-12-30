@@ -54,7 +54,7 @@ fn open_checkpoint(dir: &std::path::Path) -> Result<(ModelSpec, sparkforge::weig
 }
 
 fn checkpoint_plan(spec: &ModelSpec) -> plan::Plan {
-    plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] })
+    plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None })
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -215,7 +215,7 @@ enum Cmd {
         moe_routes: Option<PathBuf>,
         /// Check the DFlash2 drafter of this config.json beside the model, instead of the model's own
         /// kernels: every drafter kernel at every block size, and with --bench whole draft passes
-        #[arg(long, conflicts_with_all = ["allow_gaps", "moe_routes", "width_staging", "verify_rows"])]
+        #[arg(long, conflicts_with_all = ["allow_gaps", "moe_routes", "width_staging", "verify_rows", "mtp"])]
         drafter: Option<PathBuf>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
@@ -333,7 +333,7 @@ fn generate_flash_next(
     let positions = prompt.len().checked_add(steps - 1).ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?;
     let capacity = u32::try_from(bench_prefill.iter().copied().fold(positions, usize::max))?;
     anyhow::ensure!(capacity <= spec.max_pos, "{capacity} positions exceed max_position_embeddings {}", spec.max_pos);
-    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: capacity, verify_rows: vec![] }, storage)?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: capacity, verify_rows: vec![], mtp: None }, storage)?;
     let plan = if hc_exact { plan.with_hc_exact()? } else { plan };
     for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
@@ -561,7 +561,7 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     anyhow::ensure!(!token_by_token, "--token-by-token applies to Flash Next prompts");
     anyhow::ensure!(!hc_exact, "--hc-exact applies to Flash Next prompts");
     // The dense runtime has no eligible linear: say so, as the plan does, and run as stored.
-    for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
+    for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
     }
     anyhow::ensure!(sampling.temperature == 0.0, "temperature sampling requires a Flash Next checkpoint");
@@ -783,6 +783,10 @@ struct Common {
     /// counts M in 2..8, the rows one speculative verify launch computes (k drafts + 1)
     #[arg(long, value_delimiter = ',')]
     verify_rows: Vec<u32>,
+    /// Plan the model's MTP layer for K drafts per speculative round (1..4): its decode ops, its
+    /// widths, and the verify width K + 1, so `emit` and `verify` generate and check its kernels
+    #[arg(long, value_name = "K")]
+    mtp: Option<u32>,
     /// Also plan a 4-bit (NVFP4) copy of lm_head for draft kernels, at one row and at each
     /// --verify-rows width. The full lm_head still scores every emitted token
     #[arg(long)]
@@ -814,7 +818,7 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
         }
         (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
-    let p = plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone() }, c.bf16_storage.into())?;
+    let p = plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone(), mtp: c.mtp }, c.bf16_storage.into())?;
     let p = if c.hc_exact { p.with_hc_exact()? } else { p };
     Ok((if c.draft_head { p.with_draft_head(&c.verify_rows)? } else { p }, allowed))
 }
@@ -1370,7 +1374,7 @@ fn verify_drafter_weights(dir: &Path, drafter: &Path, recording: &Path, cuda_inc
     let (spec, big) = open_checkpoint(dir)?;
     let ck = d::weights::DrafterCheckpoint::open(drafter)?;
     let rec = d::recorded::Recording::open(recording, &ck.spec)?;
-    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=d::MAX_DRAFTS).collect() };
+    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=d::MAX_DRAFTS).collect(), mtp: None };
     let target = plan::build_stored(&spec, &GB10, &opts, plan::Bf16Storage::Auto)?;
     let plan = d::plan::DrafterPlan::new(&ck.spec, &target)?;
     let runs = recorded(&plan, &d::codegen::generate(&plan, &GB10), &target, &codegen::generate(&target), &ck, &big, &rec, cuda_include)?;

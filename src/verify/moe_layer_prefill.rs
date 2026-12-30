@@ -225,7 +225,7 @@ impl Ctx<'_> {
         if own {
             return Ok(());
         }
-        let op = crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: self.p.budget.ctx, verify_rows: vec![] });
+        let op = crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: self.p.budget.ctx, verify_rows: vec![], mtp: None });
         let (Some(l), Some(g)) = (op.moe_layer_prefill.clone(), op.moe_prefill.clone()) else {
             for k in MOE_LAYER_PREFILL_KERNELS.iter().filter(|k| **k != "silu_mul") {
                 self.rows.push(Row { kernel: (*k).into(), case: format!("no MoE-layer prefill plan at {PLAN_TOKENS} tokens"), err: f64::INFINITY,

@@ -18,7 +18,7 @@ fn spec() -> DrafterSpec { DrafterSpec::from_json(&config().to_string()).unwrap(
 
 fn target(path: &str, storage: Bf16Storage) -> Plan {
     let m = ModelSpec::from_json(&std::fs::read_to_string(path).unwrap(), None).unwrap();
-    plan::build_stored(&m, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=8).collect() }, storage).unwrap()
+    plan::build_stored(&m, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=8).collect(), mtp: None }, storage).unwrap()
 }
 
 /// The error of the checkpoint's config with the value at `path` (keys joined by '/') replaced.

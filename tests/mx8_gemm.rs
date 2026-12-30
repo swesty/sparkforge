@@ -6,7 +6,7 @@ use sparkforge::{codegen, fp4, mx8, reference::f2bf};
 
 fn flash_next(tokens: u32) -> Plan {
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
-    plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![] })
+    plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![], mtp: None })
 }
 
 fn linear(p: &Plan, name: &str) -> Linear {
@@ -85,7 +85,7 @@ fn a_model_whose_mxfp8_linear_has_no_tile_says_so() {
     assert!(!p.notes.iter().any(|n| n.starts_with("MXFP8 prefill GEMM for")), "{:?}", p.notes);
     let mut t = GB10.clone();
     t.smem_per_block_optin = 20_000;
-    let p = plan::build(&p.model, &t, &plan::PlanOpts { prefill_tokens: 2_048, ctx: 4096, verify_rows: vec![] });
+    let p = plan::build(&p.model, &t, &plan::PlanOpts { prefill_tokens: 2_048, ctx: 4096, verify_rows: vec![], mtp: None });
     assert!(p.mx8_gemm.is_empty());
     assert!(p.notes.iter().any(|n| n.starts_with("MXFP8 prefill GEMM for gdn_in_proj is not planned")), "{:?}", p.notes);
 }
@@ -138,7 +138,7 @@ fn the_plain_gemms_do_not_depend_on_the_folded_ones() {
 #[test]
 fn a_model_without_mxfp8_linears_generates_neither_kernel() {
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
-    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2_048, ctx: 4096, verify_rows: vec![] });
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2_048, ctx: 4096, verify_rows: vec![], mtp: None });
     assert!(p.mx8_gemm.is_empty() && !serde_json::to_string(&p).unwrap().contains("mx8_gemm"));
     assert!(!codegen::generate(&p).files[0].1.contains("mxf8f6f4"));
 }
