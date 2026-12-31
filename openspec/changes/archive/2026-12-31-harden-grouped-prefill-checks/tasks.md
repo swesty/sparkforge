@@ -25,5 +25,5 @@
 
 ## 6. Verification
 
-- [ ] 6.1 `cargo test`, `cargo check --features cuda` and `openspec validate --all --strict`
-- [ ] 6.2 `verify configs/qwen3.8-flash-next-nvfp4.json --moe-routes <routes> --bench` passes on spark-5
+- [x] 6.1 `cargo test`, `cargo check --features cuda` and `openspec validate --all --strict`
+- [x] 6.2 `verify configs/qwen3.8-flash-next-nvfp4.json --moe-routes <routes> --bench` passes on spark-5
