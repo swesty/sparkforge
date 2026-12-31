@@ -99,6 +99,20 @@ impl DecodeProgram<'_> {
         }
         // 5. Verify, 6. accept, 7. select.
         round.extend(self.bind_verify_with(generated, rows, true)?);
+        round.extend(self.bind_accept(generated, rows, sample, next)?);
+        round.extend(self.bind_state_select(generated)?);
+        ensure!(
+            !index_share || k == 1 || round.launches.iter().any(|l| l.kernel.entry == "qsa_draft_selection"),
+            "the shared drafts' selection kernel is not generated"
+        );
+        round.require_complete()?;
+        Ok(round)
+    }
+
+    /// Accept over the verify pass's `rows` rows (design D4), greedy or sampled. `next` takes the committed
+    /// tokens after the round's first position, `rows` of them.
+    pub(super) fn bind_accept<'a>(&self, generated: &'a Generated, rows: u32, sample: bool, next: Buffer) -> Result<BoundDecode<'a>> {
+        use Buffer::{Header, Scratch, Wide};
         let drafts = Wide(Stage::Embed, "drafts", rows);
         let state = [
             ("stop_tokens", Scratch("stop_tokens")),
@@ -114,7 +128,7 @@ impl DecodeProgram<'_> {
             ("rounds", Scratch("rounds")),
             ("next", next),
         ];
-        let mut b = Binder::new(generated, arch)?;
+        let mut b = Binder::new(generated, self.plan.target.arch)?;
         if sample {
             let sampler = [("temperature", Header("temperature")), ("seed", Header("seed")), ("rng_offset", Header("rng_offset"))];
             b.add(Stage::Head, "sample_rows_partials", &[
@@ -130,14 +144,7 @@ impl DecodeProgram<'_> {
         } else {
             b.add(Stage::Head, "accept_greedy", &[&[("drafts", drafts), ("argmax", Wide(Stage::Head, "argmax", rows))][..], &state].concat())?;
         }
-        round.extend(b.bound);
-        round.extend(self.bind_state_select(generated)?);
-        ensure!(
-            !index_share || k == 1 || round.launches.iter().any(|l| l.kernel.entry == "qsa_draft_selection"),
-            "the shared drafts' selection kernel is not generated"
-        );
-        round.require_complete()?;
-        Ok(round)
+        Ok(b.bound)
     }
 
     /// Everything speculative decode runs over one arena, for its memory
@@ -189,19 +196,22 @@ pub fn write_round_tables(
     stop_tokens: &[u32],
 ) -> Result<()> {
     use Buffer::{RowView, Scratch};
-    let k = program.plan.mtp.as_ref().context("the round needs the MTP layer planned (--mtp)")?.drafts;
+    let k = program.plan.round_drafts().context("the round needs a drafter planned (--mtp or --drafter)")?;
     ensure!(stop_tokens.len() <= STOP_TOKEN_SLOTS as usize, "{} stop tokens, more than the round's {STOP_TOKEN_SLOTS} slots", stop_tokens.len());
     let base = graph.arena_address();
     let table = |copies: Vec<SelectCopy>| -> (Vec<u8>, Vec<u8>) {
         (copies.iter().flat_map(|c| c.to_le_bytes()).collect(), (copies.len() as i32).to_le_bytes().to_vec())
     };
     let (select, select_count) = table(program.select_copies(memory.arena(), base)?);
-    let (rows, rows_count) = table(program.row_copies(memory.arena(), base)?);
     graph.write(Scratch("select_copies"), &select)?;
     graph.write(Scratch("select_copy_count"), &select_count)?;
     graph.write(Scratch("gdn_accepted"), &DecodeProgram::accepted_counts())?;
-    graph.write(Scratch("row_copies"), &rows)?;
-    graph.write(Scratch("row_copy_count"), &rows_count)?;
+    // Only the MTP layer reads its own last pass.
+    if program.plan.mtp.is_some() {
+        let (rows, rows_count) = table(program.row_copies(memory.arena(), base)?);
+        graph.write(Scratch("row_copies"), &rows)?;
+        graph.write(Scratch("row_copy_count"), &rows_count)?;
+    }
     let stops: Vec<u8> = (0..STOP_TOKEN_SLOTS as usize)
         .flat_map(|i| stop_tokens.get(i).map_or(-1, |&t| t as i32).to_le_bytes())
         .collect();

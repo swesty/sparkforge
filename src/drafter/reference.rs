@@ -147,9 +147,11 @@ fn ranked(s: &DrafterSpec, row: &[(u32, f32)], hidden: &[u16], predecessors: &[u
 }
 
 /// The first of the drafts `got` that no selector whose scores are within `tol` of these could have chosen, each
-/// scored after the draft that `got` holds before it. A candidate never beats a lower id with exactly its score.
+/// scored after the draft that `got` holds before it. A candidate never beats a lower id with exactly its score. A missing
+/// or extra draft is one too. `hidden` must hold a row for each candidate row.
 #[allow(clippy::too_many_arguments)]
 pub fn misselected(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32], tol: f64) -> Option<usize> {
+    assert_eq!(hidden.len(), candidates.len() * s.selector_rank as usize, "the selector's hidden states are not one row per candidate row");
     let mut before = anchor;
     candidates.iter().zip(hidden.chunks(s.selector_rank as usize)).enumerate().find_map(|(d, (row, h))| {
         let scored = ranked(s, row, h, predecessors, successors, before);
@@ -158,7 +160,7 @@ pub fn misselected(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u1
             .is_some_and(|&(id, v)| id == best || (top - v <= tol && scored.iter().all(|c| c.1 != v || c.0 >= id)));
         before = *got.get(d)?;
         (!fits).then_some(d)
-    }).or_else(|| (got.len() < candidates.len()).then_some(got.len()))
+    }).or_else(|| (got.len() != candidates.len()).then_some(got.len().min(candidates.len())))
 }
 
 /// The drafter's packed weights as BF16 bits, by the names of `weights::layout`.

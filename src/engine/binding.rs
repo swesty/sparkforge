@@ -85,6 +85,8 @@ pub struct Launch<'a> {
 pub struct BoundDecode<'a> {
     pub launches: Vec<Launch<'a>>,
     pub missing: BTreeSet<String>,
+    /// Weights that launches outside this list read, for a memory planned from it (a block drafter's head).
+    pub reads: Vec<Buffer>,
 }
 
 impl<'a> BoundDecode<'a> {
@@ -93,6 +95,7 @@ impl<'a> BoundDecode<'a> {
     pub fn extend(&mut self, other: BoundDecode<'a>) {
         self.launches.extend(other.launches);
         self.missing.extend(other.missing);
+        self.reads.extend(other.reads);
     }
 
     pub fn require_complete(&self) -> Result<()> {

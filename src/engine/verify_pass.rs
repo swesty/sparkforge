@@ -516,7 +516,7 @@ impl DecodeProgram<'_> {
         };
         let mixed = |rows: u32| p.moe_mixed_widths.iter().find(|w| w.rows == rows)
             .with_context(|| format!("the MoE layer has no width-{rows} plan"));
-        let drafts = || p.mtp.as_ref().map(|m| m.drafts).context("the round needs the MTP layer planned (--mtp)");
+        let drafts = || p.round_drafts().context("the round needs a drafter planned (--mtp or --drafter)");
         let ple = || p.model.hybrid.as_ref().map(|h| &h.ple).context("the PLE tables need a hybrid plan");
         Ok(Some(match arg {
             Wide(Stage::Moe { .. }, "groups", rows) => {
@@ -524,6 +524,8 @@ impl DecodeProgram<'_> {
                     .with_context(|| format!("the MoE router has no width-{rows} plan"))?;
                 u(w.groups_len) * 4
             }
+            // A block drafter writes its drafts here (`super::block_drafter`), and its buffer holds the longest block's.
+            Wide(Stage::Embed, "drafts", _) if p.block_drafts.is_some() => u(crate::plan::MAX_VERIFY_ROWS) * 4,
             Wide(stage, name, rows) => u(rows) * u128::from(self.verify_row_bytes(stage, name)?),
             Scratch("router_logits") if rows > 1 => {
                 u(rows) * u(p.moe_router.as_ref().context("MoE router is not planned")?.experts) * 4
@@ -547,6 +549,7 @@ impl DecodeProgram<'_> {
             Scratch("result_ring") => u(super::round::ROUND_BATCH) * (u(drafts()?) + 2) * 4,
             Scratch("accept_counters") => u(drafts()?) * 8,
             Scratch("rounds") => 8,
+            Scratch("round_next") => (u(drafts()?) + 1) * 4,
             Scratch("row_partials") => u(launch.grid[0]) * u(launch.grid[1]) * crate::codegen::ROW_PARTIAL_BYTES as u128,
             Scratch("ple_multipliers") => u(ple()?.ngram_size) * 8,
             Scratch("ple_sizes" | "ple_offsets") => u(ple()?.heads()) * 8,
