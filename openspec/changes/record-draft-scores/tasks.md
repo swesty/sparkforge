@@ -13,10 +13,12 @@
 
 ## 3. Measurement on spark-5, in one lane stop
 
-- [ ] 3.1 Record the 14 fleet prompts (8 short, 6 of 4K and 16K tokens) at 7 drafts from a block of 8; verify that every output equals plain decode's and that the accepted counts equal those of task 3.2's 7-draft rounds at shared positions
+- [x] 3.1 Record the 14 fleet prompts (8 short, 6 of 4K and 16K tokens) at 7 drafts from a block of 8; verify that every output equals plain decode's and that the accepted counts equal those of task 3.2's 7-draft rounds at shared positions
 - [ ] 3.2 Run rounds of 1, 2 and 7 drafts from a block of 8 on the 8 short prompts with the existing comparison; verify that the log says `gpu_shared: no` and `cpu_shared: no`
+  - Not met for 1 and 7 drafts: all three ran and every output is plain decode's, but those two logs say `cpu_shared: yes` (1 of 61 and 2 of 56 readings). Their
+    times are not cited, and moving both by 5% either way leaves the decision as it is. The change that builds the rule times them again.
 
 ## 4. Decision
 
-- [ ] 4.1 Replay a score rule and the recent-acceptance rule on the records, each fitted without the prompt it runs on, with the cost of drafting 7 and of a host read a round; verify that the replay reproduces the measured fixed counts within 1%, and post the result on the issue
-- [ ] 4.2 Write what was learned to `knowledge/playbooks/dflash2-drafter.md`; verify with `cargo test --test knowledge`
+- [x] 4.1 Replay a score rule and the recent-acceptance rule on the records, each fitted without the prompt it runs on, with the cost of drafting 7 and of a host read a round; verify that the replay reproduces the measured fixed counts within 1%, and post the result on the issue
+- [x] 4.2 Write what was learned to `knowledge/playbooks/dflash2-drafter.md`; verify with `cargo test --test knowledge`
