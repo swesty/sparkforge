@@ -494,9 +494,11 @@ const OTHER_LINEARS: [&str; 19] = ["gate_up_proj", "down_proj", "lm_head", "rout
     "gdn_in_proj_b", "gdn_out_proj", "ple_key_proj", "ple_value_proj"];
 /// The attention-block kernels that aren't linear layers: dense RoPE-and-cache-append, decode and
 /// prefill attention (`v_nonfinite` scans V for prefill), and Flash Next's QSA attention and indexer.
-const ATTENTION_KERNELS: [&str; 12] = ["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite",
-    "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention", "qsa_prefill_prep", "qsa_prefill_select", "qsa_prefill_attention"];
-const APPLIES_ROPE: [&str; 5] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_prefill_prep", "qsa_prefill_attention"];
+const ATTENTION_KERNELS: [&str; 13] = ["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite",
+    "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention", "qsa_prefill_prep", "qsa_prefill_select", "qsa_prefill_attention",
+    "qsa_prefill_attention_mx8"];
+const APPLIES_ROPE: [&str; 6] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_prefill_prep", "qsa_prefill_attention",
+    "qsa_prefill_attention_mx8"];
 
 /// Every kernel entry the generator can name, classified, or None for one this table doesn't know.
 /// A removal rule replaces an unclassified kernel ([`PlainForm::replaces`]), so a kernel added to
@@ -509,15 +511,15 @@ pub fn facets(entry: &str) -> Option<Facets> {
         // The grouped NVFP4 prefill experts, and the activation quantizers of the NVFP4 and MXFP8
         // prefill GEMMs (they exist only because of the quantization).
         "gemm_moe_gate_up_fp4" | "gemm_moe_down_fp4" | "gemm_moe_down_fp4_ordered" | "quant_fp4_rows" | "quant_mx8_rows" => Weights::Matrix,
-        // The shared expert at prefill, folded: x's quantizer with the gate's weight row, and its two GEMMs.
-        "quant_mx8_rows_gate" | "gemm_shared_act" | "gemm_shared_down_gated" => Weights::Matrix,
+        // The shared expert at prefill, folded: x's quantizer (both formats) with the gate's weight row, and its two GEMMs.
+        "quant_mx8_fp4_rows_gate" | "gemm_shared_act" | "gemm_shared_down_gated" => Weights::Matrix,
         // The MoE layer at prefill: the router GEMM and the shared combine (it reads the gate's weight row).
         "gemm_moe_router" | "moe_prefill_shared_combine" => Weights::Matrix,
         // The mixers at prefill: the down (and its 12-bit unpack) and up products.
-        "hc_prefill_unpack" | "hc_prefill_down" | "hc_prefill_combine_down" | "hc_prefill_up" => Weights::Matrix,
+        "hc_prefill_unpack" | "hc_prefill_down" | "hc_prefill_combine_down" | "hc_prefill_up" | "hc_prefill_up_mx8" => Weights::Matrix,
         "embed_gather" | "ple_ngram_gather" | "embed_prefill" | "ple_prefill_gather" => Weights::Table,
-        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "qsa_prefill_prep" | "qsa_prefill_attention" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
-        "gdn_conv1d" | "gdn_prefill" | "ple_conv_norm_apply" | "ple_prefill_apply" => Weights::Filter,
+        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "qsa_prefill_prep" | "qsa_prefill_attention" | "qsa_prefill_attention_mx8" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
+        "gdn_conv1d" | "gdn_prefill" | "gdn_prefill_mx8" | "ple_conv_norm_apply" | "ple_prefill_apply" => Weights::Filter,
         "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select" | "qsa_prefill_select"
         | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
         | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine"
