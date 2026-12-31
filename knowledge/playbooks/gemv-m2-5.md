@@ -5,6 +5,7 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
+Tensor-core MXFP8 GEMVs re-timed at every width and in the chained pass 2026-12-31 (SHA-1313, sparkforge `d6eb91f`; no new search of published work).
 MTP at 2, 3 and 4 drafts added 2026-12-30 from SHA-884's runs (sparkforge `f9eb3e1`; no new search of published work).
 MTP rounds with the 4-bit draft head added 2026-12-30 from SHA-1484's runs (sparkforge `55547ff`; no new search of published work).
 MTP round rows added 2026-12-29 from SHA-775's runs (sparkforge `410a89b` and `510ed78`; no new search of published work).
@@ -443,12 +444,30 @@ three runs with the GPU to themselves (measured: probes:SHA-1313-mxfp8-tc-gemv/R
   The 0.16 and 3.4 ms include `gdn_in_proj`, whose tensor-core side leaves out the conv1d, so they are too high by that
   unmeasured cost.
   The decode step launches neither shared-expert GEMV (the fused MoE kernels compute them), so their gains do not
-  count. Adopting it would change the M = 1 bits and the spec's f32 sum over K. Take it up again for an M = 8 verify.
+  count. Adopting it would change the M = 1 bits and the spec's f32 sum over K. **The 3.4 ms is out of date:** SHA-1432
+  has since made the CUDA-core kernels faster at M = 8. The next item has today's numbers.
+- **Re-timed 2026-12-31 against sparkforge `d6eb91f`: still not built, because the gain in the pass is at M = 8, not at M = 6**, which
+  DFlash2's default of 5 drafts verifies (measured, spark-5, CUDA 13.0.88, driver 580.178.04, synthetic weights, GPU and CPU not shared;
+  probes:SHA-1313-mxfp8-tc-gemv/README.md, stages 2 and 3). Alone, medians of three runs in µs, and in a captured pass of 48 layers without
+  attention, ms saved, paired mean ± one standard error of 40 repeats:
+
+  | linear | alone, M = 1 | M = 6 | M = 8 | pass, M = 5 | M = 6 | M = 8 |
+  |---|---|---|---|---|---|---|
+  | `gdn_out_proj` | 64.6 → 64.3 | 70.7 → 64.5 | 72.5 → 64.5 | 0.11 ± 0.07 | 0.15 ± 0.08 | 1.10 ± 0.09 |
+  | `gdn_in_proj` (alone without, in the pass with its conv1d) | 163.9 → 160.8 | 172.1 → 166.8 | 169.3 → 162.2 | 0.02 ± 0.09 | -0.06 ± 0.09 | 0.38 ± 0.09 |
+  | `qsa_in_proj` | 139.0 → 143.0 | 145.2 → 137.6 | 143.2 → 142.2 | not timed | not timed | not timed |
+
+  The rule, written before the run, asked for more than two standard errors at M = 6. Identical kernels put back in the same run read up to
+  0.26 ± 0.12 ms, so 0.15 ms may be chance. A 9% gain alone was 0.15 ms in the pass, where 48 launches × 6.2 µs would be 0.30. Why the gain appears
+  between 6 and 8 rows is not known. The two M = 8 gains were not timed together, nor was the one-token pass.
+- **Whether to prefetch depends on the linear** (same run): prefetching a block's weights before the wait made `gdn_out_proj` 0.36 to 0.68 ms a pass
+  faster, and `gdn_in_proj` 0.57 to 1.79 ms slower, on tensor cores with 16 and 20 warps a block.
+- **Take it up again if rounds often verify 7 or 8 rows** (SHA-1545 chooses the draft count while generating). First time M = 1 and M = 7 in the chain.
 - **Shape that won: many warps, short streams, no split-K** (measured). 20 warps × 128 columns, every load in flight at
   once, for `gdn_in_proj` and `qsa_in_proj`; 10 × 256 for `shared_gate_up` and 16 × 384 for K = 6,144, each with two
   128-column steps in flight. At K = 2,560, 4 or 5 warps were 4–6% slower at M = 1.
-- **Not measured:** real weights, scales above 2^7 (the BF16 factor overflows there), PDL, M = 3, 4, 6 and 7, and
-  `gdn_in_proj`'s conv1d epilogue on tensor cores (the CUDA-core times above include it).
+- **Not measured:** real weights, scales above 2^7 (the BF16 factor overflows there), and the one-token pass with PDL.
+  `gdn_in_proj`'s conv1d on tensor cores was timed only in the 2026-12-31 pass.
 - **CUDA 13.0.88's `ptxas` rejects `cvt.rn.bf16x2.e4m3x2`** for `sm_121a`, so the probe places the bits and folds the
   exponent bias into the scale multiply (measured: compile).
 
