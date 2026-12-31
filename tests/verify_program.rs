@@ -669,8 +669,10 @@ fn a_repeatable_run_leaves_the_same_bits_on_gb10() {
         .args(["--tokens", &prompt.iter().map(u32::to_string).collect::<Vec<_>>().join(","), "--steps", "24", "--repeatable"]).args(options).output().unwrap();
     let drafter = common::random_drafter("repeatable_drafter", &common::tiny_drafter_config());
     let drafter = drafter.to_str().unwrap();
+    // The 4-bit draft head would have 8 splits on this small model, and the drafter takes one.
+    let block = ["--drafter", drafter, "--drafts", "4", "--mtp-draft-head", "off"];
     let sampled = ["--temperature", "0.7", "--seed", "7"];
-    for options in [&[][..], &["--mtp", "4"], &["--drafter", drafter, "--drafts", "4"], &sampled, &[&["--drafter", drafter, "--drafts", "4"], &sampled[..]].concat()] {
+    for options in [&[][..], &["--mtp", "4"], &block, &sampled, &[&block[..], &sampled].concat()] {
         let ids: Vec<String> = (0..3).map(|_| {
             let out = run(options);
             let text = String::from_utf8_lossy(&out.stdout);
