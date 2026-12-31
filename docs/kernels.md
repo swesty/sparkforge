@@ -233,11 +233,12 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   records the token and advances the device-side position, so one captured graph replays every step.
 - `dflash_attn_m<rows>` + `dflash_attn_merge` — the drafter's windowed attention: every block row attends to the last
   2,048 positions and to the whole block. One block per (KV head, split) serves all 4 × rows query rows. From 7 rows it
-  runs on the tensor cores (`mma.sync`). After vLLM's
-  `dflash_attn.cu`.
+  runs on the tensor cores (`mma.sync`). It returns at once if the position on the device is not one of the model's. After
+  vLLM's `dflash_attn.cu`.
 - `dflash_conv_in`, `dflash_conv_out`, `dflash_block_append`, `dflash_context_append`, `dflash_rotary`, `dflash_topk`,
   `dflash_topk_merge`, `dflash_select` — the drafter's convolutions with their norms, its ring cache and its candidate
-  selector, with vLLM's BF16 rounding points.
+  selector, with vLLM's BF16 rounding points. `dflash_embed` and `dflash_select` take an anchor outside the vocabulary as a
+  row of zeros (SHA-1483: these checks cost the pass nothing measurable).
 - `gemv_<linear>` — one kernel per projection with its own N, K, rows-per-warp, and grid; weights streamed with evict-first loads.
 - `gemv_<linear>` for NVFP4 weights — BF16 activations against 4-bit weights (W4A16), reading the weight loader's
   tile layout (FlashInfer's `GemvBf16Fp4Sm12x` design, re-derived for GB10): one `cvt.rn.f16x2.e2m1x2` per weight

@@ -151,8 +151,8 @@ fn buffers(s: &DrafterSpec, ring: u32, attn: &DrafterAttnPlan) -> Vec<Buffer> {
         bf16("context", w, s.hidden),
         bf16("context_normed", w, s.hidden),
         bf16("context_kv", w, 2 * s.kv_dim() * s.layers),
-        // Cosines and sines of the rows being appended: a context's, or a block's, which may be longer than the window.
-        bf16("rotary", w.max(r), s.head_dim),
+        // Cosines and sines of the rows being appended: a context's, or a block's.
+        bf16("rotary", w, s.head_dim),
         bf16("residual", r, s.hidden),
         bf16("normed", r, s.hidden),
         bf16("deltas", r, s.conv_deltas()),
@@ -178,6 +178,14 @@ fn buffers(s: &DrafterSpec, ring: u32, attn: &DrafterAttnPlan) -> Vec<Buffer> {
 }
 
 impl DrafterPlan {
+    /// The most positions one context appends.
+    pub fn longest_context(&self) -> u32 { self.spec.window.min(self.max_pos) }
+
+    /// Where a check starts that uses `rows` positions from there on: past the first wrap of the ring with a whole
+    /// window before it, or as close to that as the model's positions allow. With two blocks of positions, a block
+    /// has room for as many rows before it.
+    pub fn check_start(&self, rows: u32) -> u32 { (2 * self.ring).max(5000).min(self.max_pos - rows) }
+
     /// Plans `spec` for the target model planned in `target`, on the same GPU.
     pub fn new(spec: &DrafterSpec, target: &Plan) -> Result<Self> {
         spec.check_target(&target.model)?;
