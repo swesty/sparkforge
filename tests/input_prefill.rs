@@ -192,3 +192,18 @@ fn a_row_copy_with_a_short_misaligned_or_shared_buffer_is_refused() {
     // The copy may not write over the ids it hashes.
     assert_eq!(refused(shape, &x, Span { ptr: x.history.ptr, ..rows }), "the packed rows is written and overlaps the token history");
 }
+
+/// `verify`'s synthetic PLE tables always split into the config's shards (codex-review fp:7786926473ce on #259): with
+/// padding to 128 rows, and with none, where the head sizes alone must sum to a multiple of the shard count.
+#[test]
+fn synthetic_ple_tables_split_into_their_shards() {
+    use sparkforge::engine::ple::synthetic_head_sizes;
+    for (heads, mult, parts) in [(16, 128, 128), (16, 1, 128), (16, 1, 1), (4, 3, 10), (1, 7, 128)] {
+        let sizes = synthetic_head_sizes(heads, mult, parts).unwrap();
+        assert_eq!(sizes.len(), heads);
+        assert!(sizes.windows(2).all(|w| w[0] != w[1]), "{sizes:?}");
+        assert!((sizes.iter().sum::<u64>().div_ceil(mult) * mult).is_multiple_of(parts), "{heads} {mult} {parts}: {sizes:?}");
+    }
+    assert_eq!(synthetic_head_sizes(16, 128, 128).unwrap(), (0..16).map(|i| 211 + 37 * i).collect::<Vec<u64>>(), "Flash Next's sizes are unchanged");
+    assert!(synthetic_head_sizes(16, 0, 128).is_err());
+}

@@ -42,7 +42,7 @@ impl Ctx<'_> {
         let eos = ple.eos_token.context("ple_prefill_rows needs an EOS")?;
         let (mult, parts) = (u64::from(ple.vocab_multiple.unwrap_or(1)), u64::from(ple.split_parts.context("ple_prefill_rows needs split_ngram_parts")?));
 
-        let sizes: Vec<u64> = (0..heads as u64).map(|i| 211 + 37 * i).collect();
+        let sizes = crate::engine::ple::synthetic_head_sizes(heads, mult, parts)?;
         let offsets: Vec<u64> = sizes.iter().scan(0, |acc, &n| { let o = *acc; *acc += n; Some(o) }).collect();
         let padded = sizes.iter().sum::<u64>().div_ceil(mult) * mult;
         anyhow::ensure!(padded % parts == 0, "the synthetic PLE table's {padded} rows do not split into {parts} shards");
@@ -92,7 +92,9 @@ impl Ctx<'_> {
             }
             Ok(out)
         };
-        let mut dout = s.alloc_zeros::<u8>(chunk * heads * (rbw + rbs))?;
+        // Room for the longest launch: the planned chunk, or the recorded history when the plan's chunk is shorter.
+        let most = LAUNCHES.iter().map(|&(_, t)| t).chain([chunk]).max().expect("launches");
+        let mut dout = s.alloc_zeros::<u8>(most * heads * (rbw + rbs))?;
         let launch = |dout: &mut cudarc::driver::CudaSlice<u8>, start: usize, tokens: usize| -> Result<()> {
             let (start, tokens) = (i32::try_from(start)?, i32::try_from(tokens)?);
             unsafe {

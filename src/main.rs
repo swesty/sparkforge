@@ -595,7 +595,12 @@ fn generate_flash_next(
             sparkforge::weights::mem_available().map_or("unknown".into(), |a| format!("{:.1} GiB", gib(a))));
         // What the PLE part of a time to first token is.
         let on_device = runner.rows_on_device();
-        let rows_from = if on_device { "copying PLE rows on the GPU from the resident table, in the chunk times" } else { "reading PLE rows" };
+        // Resident, the rows are copied on the GPU inside the chunks, so no separate time is measured for them.
+        let rows_part = |read: f64, cache: &str| if on_device {
+            "PLE rows copied on the GPU inside the chunk time".to_string()
+        } else {
+            format!("{:.1} ms reading PLE rows{cache}", read * 1e3)
+        };
         let mut ids = Vec::new();
         // One prompt from an empty state: its first output token, the time to it and the part of that
         // spent reading PLE rows. The reads of chunks after the first run beside the GPU.
@@ -622,8 +627,8 @@ fn generate_flash_next(
         let tokens = chunk.tokens();
         // Before the benchmark, so that this read of its PLE rows is as cold as the page cache is.
         let mut result = ingest(prompt)?;
-        println!("Flash Next: {:.1} ms to first token ({} prompt tokens in chunks of up to {tokens}, {:.0} tok/s; PLE table {where_ple}; {:.1} ms {rows_from})",
-            result.1 * 1e3, prompt.len(), prompt.len() as f64 / result.1, result.2 * 1e3);
+        println!("Flash Next: {:.1} ms to first token ({} prompt tokens in chunks of up to {tokens}, {:.0} tok/s; PLE table {where_ple}; {})",
+            result.1 * 1e3, prompt.len(), prompt.len() as f64 / result.1, rows_part(result.2, ""));
         for &l in bench_prefill {
             let repeated: Vec<u32> = prompt.iter().copied().cycle().take(l).collect();
             ingest(&repeated)?;
@@ -632,8 +637,8 @@ fn generate_flash_next(
                 let (_, s, r) = ingest(&repeated)?;
                 (secs, read) = (secs + s / BENCH_PREFILLS as f64, read + r / BENCH_PREFILLS as f64);
             }
-            println!("prefill {l} tokens: {:.1} ms to the first token, {:.0} tok/s (PLE table {where_ple}; {:.1} ms {rows_from}{}; chunks of up to {tokens}, mean of {BENCH_PREFILLS} after a warm-up)",
-                secs * 1e3, l as f64 / secs, read * 1e3, if on_device { "" } else { " from the page cache" });
+            println!("prefill {l} tokens: {:.1} ms to the first token, {:.0} tok/s (PLE table {where_ple}; {}; chunks of up to {tokens}, mean of {BENCH_PREFILLS} after a warm-up)",
+                secs * 1e3, l as f64 / secs, rows_part(read, " from the page cache"));
         }
         if !bench_prefill.is_empty() {
             // Decode continues from the prompt's own state.
