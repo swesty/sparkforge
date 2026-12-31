@@ -24,18 +24,21 @@ fn without_mtp_the_plan_has_no_mtp_section() {
     assert!(!text.contains("\"mtp\"") && !text.contains("shared_bf16"), "plan.json names nothing of the MTP plan");
 }
 
-/// Turning MTP on adds the `mtp` section, its notes and the verify width drafts + 1, and nothing
-/// else: the rest of the plan equals the plan built with that width and no MTP.
+/// Turning MTP on adds the `mtp` section, its notes, the verify width drafts + 1 and the exact mixer
+/// its blocks run, and nothing else: the rest of the plan equals the plan built with that width and no MTP.
 #[test]
 fn mtp_adds_only_its_section_and_the_verify_width() {
     for k in 1..=plan::MAX_MTP_DRAFTS {
         let on = build(FLASH_NEXT, &[], Some(k)).unwrap();
         let off = build(FLASH_NEXT, &[k + 1], None).unwrap();
         assert_eq!(on.verify_rows, vec![k + 1]);
+        let exact_too = |p: &Plan| p.hc_prefill.as_ref().unwrap().exact_too;
+        assert!(exact_too(&on) && !exact_too(&off), "k = {k}");
         let strip = |p: &Plan| {
             let mut v = serde_json::to_value(p).unwrap();
             let o = v.as_object_mut().unwrap();
             o.remove("mtp");
+            o["hc_prefill"].as_object_mut().unwrap().remove("exact_too");
             let notes: Vec<_> = o["notes"].as_array().unwrap().iter().filter(|n| !n.as_str().unwrap().starts_with("MTP layer: ")).cloned().collect();
             o.insert("notes".into(), notes.into());
             v

@@ -66,6 +66,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   and 51.6 with its native MTP k=4, each at best over its sessions. Its rate includes HTTP streaming and sparkforge's does not, and the two engines ran on
   different days. The gain over MTP is on code and arithmetic; on prose and chat the two are about level
   ([docs/performance.md](docs/performance.md), section 1).
+- **First token with `--mtp 4`** (SHA-1433): 2.80 s for a 16K prompt and 0.93 s for 4K, 2.5–2.7% later than without
+  speculation (at most 4.2–5.5% if both kept the PLE table in memory). Timed at `2f4c448`, before SHA-1457 made the 16K prompt about 0.1 s faster. The draft layer now computes only its caches, 2,048 positions at a time; before, it took 4.5 s and 1.1 s.
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and
   speculative decoding with the MTP layer (SHA-775) and with DFlash2 (SHA-884).
@@ -249,8 +251,8 @@ numbers recorded in the PR. CI has no GPU: it runs only
     `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
     105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so
     nothing else large fits beside it.
-  - The prompt goes in as chunks, then the MTP layer runs over it in groups of 8 positions; `--token-by-token` runs
-    both one position at a time. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
+  - The prompt goes in as chunks, then the MTP layer's caches are filled in blocks of 2,048 positions; with `--token-by-token`
+    the prompt goes in one position at a time and the MTP layer's caches are filled in groups of 8, then singly for what is left over. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
   - It prints the time to first token and the MTP prefill's part of it, decode tok/s over the tokens after the first,
     rounds and replays, mean tokens emitted per round, the acceptance rate at each draft position, and the output ids.
     `--json` writes the same fields: `ttft_ms`, `mtp_prefill_ms`, `decode_tokens`, `decode_secs`, `decode_tok_s`,

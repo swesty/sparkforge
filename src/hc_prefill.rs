@@ -130,21 +130,38 @@ mod device {
     pub struct HcPrefill<'a> {
         pub(crate) plan: &'a HcPrefillPlan,
         engine: &'a Engine,
-        /// The plan's: the exact combine and down, or the one pass, then the up, its MXFP8 form and any unpack.
+        /// Whether a mixer runs `hc_prefill_combine_down`, else the exact combine and down.
+        pub(crate) one_pass: bool,
+        /// That mixer's, in launch order, then the MXFP8 form of its up and any unpack.
         kernels: Vec<Kernel<'a>>,
     }
 
     impl<'a> HcPrefill<'a> {
-        /// Fails unless `g` is what `p` generates, `e` compiled it, and `p` plans the mixers.
+        /// The target's mixer. Fails unless `g` is what `p` generates, `e` compiled it, and `p` plans the mixers.
         pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine) -> Result<Self> {
+            Self::with(p, g, e, p.hc_prefill.as_ref().is_some_and(|x| x.one_pass))
+        }
+
+        /// As [`Self::new`], with the kernels that round where decode does, which the plan must have.
+        pub fn exact(p: &'a Plan, g: &'a Generated, e: &'a Engine) -> Result<Self> {
+            Self::with(p, g, e, false)
+        }
+
+        fn with(p: &'a Plan, g: &'a Generated, e: &'a Engine, one_pass: bool) -> Result<Self> {
             crate::prefill::check_origin(p, g, e)?;
             let plan = p.hc_prefill.as_ref().context("the plan has no mixer prefill")?;
             let find = |name: &str| {
                 let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
                 anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
             };
-            let kernels = hc_prefill_launches(plan).into_iter().chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).map(find).collect::<Result<_>>()?;
-            Ok(Self { plan, engine: e, kernels })
+            let mixer = if one_pass { hc_prefill_launches(plan) } else { HC_PREFILL_KERNELS.to_vec() };
+            let kernels = mixer.into_iter().chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).map(find).collect::<Result<_>>()?;
+            Ok(Self { plan, engine: e, one_pass, kernels })
+        }
+
+        /// The names of the kernels a mixer with a BF16 output launches.
+        pub(crate) fn names(&self) -> Vec<&'a str> {
+            self.kernels.iter().map(|(k, _)| k.entry.as_str()).filter(|&k| k != HC_PREFILL_UP_MX8_KERNEL).collect()
         }
 
         fn kernel(&self, name: &str) -> Result<Kernel<'a>> {
@@ -161,7 +178,7 @@ mod device {
             check_mixer(self.plan, w, x, tokens)?;
             unsafe {
                 self.unpack(w)?;
-                if self.plan.one_pass {
+                if self.one_pass {
                     self.combine_down(w, x, tokens)?;
                 } else {
                     self.combine(x, tokens)?;
