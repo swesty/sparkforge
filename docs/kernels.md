@@ -453,7 +453,9 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The cause is `gemm_moe_down_fp4`,
   which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`), rounding at each add (SHA-1477, `1f3d365`).
   At 100, 1,024 and 4,096 tokens, in 3 processes, all 81 repeats differed from their process's first run with atomic adds, and none of 81 with
-  `Combine::Ordered`, which changes nothing else in the chunk. In all 36 atomic repeats that were read layer by layer the first difference was
+  `Combine::Ordered`, which sums a token's rows in f32 in slot order and rounds once, and changes nothing else in the chunk. That puts the
+  difference in `down`'s adds. That their order is what varies is an inference from the kernel: on equal inputs nothing else in an atomic add
+  can change between runs. A fixed order that rounds at each add, as the atomics do, was not run. In all 36 atomic repeats that were read layer by layer the first difference was
   layer 0's MoE output, on equal inputs. The real checkpoint does the same at 100, 1,024 and 16,384 tokens (`60dba44`): 27 of 27 repeats differ with
   atomics, 0 of 27 with a fixed order (`repeats-checkpoint.txt`, in the same directory). The small model's runs are in sparkforge-probes
   `SHA-1477-fixed-order-down/repeats.txt` (the test is

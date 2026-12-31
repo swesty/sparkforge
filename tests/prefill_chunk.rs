@@ -988,8 +988,8 @@ mod device {
         }) }
     }
 
-    /// Runs the first `n` tokens of `prompt`, for each of `lengths`, [`REPEATS`] times as `generate` does and as often stopping
-    /// after every stage, and says for each way of adding the experts' rows how many runs left other bits than the first (logits,
+    /// Runs the first `n` tokens of `prompt`, for each of `lengths`, [`REPEATS`] times stage by stage and as often as a graph, as
+    /// `generate` does, and says for each way of adding the experts' rows which runs left other bits than the first (logits,
     /// state, position and history), and the first MoE stage whose input or output rows did. Gives the lengths at which a
     /// fixed order did not repeat.
     fn repeats(setup: &Setup<'_>, prompt: &[u32], lengths: &[usize], say: &dyn Fn(String)) -> Vec<String> {
@@ -1000,46 +1000,58 @@ mod device {
         let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
         let at = setup.addresses(&stream, &device);
         let left: Vec<Buffer> = [LOGITS, Buffer::Header("position"), Buffer::Scratch("token_history")].into_iter().chain(state_buffers(setup.bound)).collect();
+        // Every MoE stage's input and output rows of the longest prompt.
+        let stages = layers_of(setup, |s| matches!(s, Stage::Moe { .. })).len();
+        let rows = stream.alloc_zeros::<u8>(2 * stages * lengths.iter().max().unwrap() * setup.spec.hidden as usize * 2).unwrap();
         let mut wrong = vec![];
         for (mode, &n) in [Combine::Atomic, Combine::Ordered].iter().flat_map(|mode| lengths.iter().map(move |n| (*mode, n))) {
             runner.set_combine(mode).unwrap();
             let (prompt, width) = (&prompt[..n], setup.spec.hidden as usize * 2);
-            let mut run = |watched: bool| {
-                let mut moe: Vec<(Stage, [u64; 2])> = vec![];
-                // SAFETY: nothing else uses the memory, which holds the state of the positions before each chunk, and each
-                // read waits for the work before it.
+            let mut run = |graph: bool| {
+                let mut seen: Vec<(Stage, u64, usize)> = vec![];
+                // SAFETY: nothing else uses the memory, which holds the state of the positions before each chunk, `rows` has
+                // room for every MoE stage's input and output rows, and each read waits for the work before it.
                 unsafe {
                     runner.clear().unwrap();
+                    let mut end = rows.device_ptr(&stream).0;
                     for range in ranges(&planned(setup, n)) {
-                        let (tokens, start, rows, last) = (&prompt[range.clone()], range.start as u32, setup.gather(prompt, range.clone()), range.end == n);
-                        if !watched {
-                            runner.run(tokens, start, &rows, last).unwrap();
-                            continue;
-                        }
-                        runner.run_watched(tokens, start, &rows, last, |stage, buffers| {
+                        let (tokens, start, packed, last) = (&prompt[range.clone()], range.start as u32, setup.gather(prompt, range.clone()), range.end == n);
+                        let copy = |stage: Stage, buffers: &ChunkBuffers<'_>| {
                             if let Stage::Moe { .. } = stage {
                                 let (x, out) = buffers.moe(stage)?;
-                                moe.push((stage, [x, out].map(|span| hash(&read::<u8>(&stream, span.ptr, range.len() * width)))));
+                                let bytes = range.len() * width;
+                                for span in [x, out] {
+                                    result::memcpy_dtod_async(end, span.ptr, bytes, stream.cu_stream())?;
+                                    seen.push((stage, end, bytes));
+                                    end += bytes as u64;
+                                }
                             }
                             Ok(())
-                        }).unwrap();
+                        };
+                        if graph { runner.run_with(tokens, start, &packed, last, copy) } else { runner.run_watched(tokens, start, &packed, last, copy) }.unwrap();
                     }
                     let state: Vec<u64> = left.iter().map(|&b| {
                         let range = setup.memory.arena().range(b).unwrap();
                         hash(&read::<u8>(&stream, at(b), (range.end - range.start) as usize))
                     }).collect();
+                    let moe: Vec<(Stage, u64)> = seen.iter().map(|&(stage, ptr, bytes)| (stage, hash(&read::<u8>(&stream, ptr, bytes)))).collect();
                     (state, moe)
                 }
             };
-            let first = run(true);
+            let first = run(false);
             assert!(!first.1.is_empty(), "no MoE stage ran");
-            let again: Vec<_> = (1..2 * REPEATS).map(|i| run(i < REPEATS)).collect();
-            let other = again.iter().filter(|r| r.0 != first.0).count();
-            // The first stage of each watched run whose rows differ, and whether its input already did.
-            let begins: Vec<String> = again.iter().filter_map(|r| r.1.iter().zip(&first.1).find(|(a, b)| a != b))
-                .map(|((stage, a), (_, b))| format!("{stage:?} {}", if a[0] == b[0] { "on equal inputs" } else { "with other inputs" })).collect();
-            say(format!("{mode:?}, {n} tokens: {other} of {} runs left other bits than the first; first different MoE rows: {begins:?}", again.len()));
-            if mode == Combine::Ordered && (other > 0 || !begins.is_empty()) {
+            // Each run that differs, with the first MoE rows that do: a stage's input comes before its output.
+            let differ: Vec<String> = (1..2 * REPEATS).filter_map(|i| {
+                let graph = i >= REPEATS;
+                let (state, moe) = run(graph);
+                let begins = moe.iter().zip(&first.1).position(|(a, b)| a != b);
+                (state != first.0 || begins.is_some()).then(|| {
+                    let place = begins.map_or("no MoE rows".into(), |i| format!("{:?} {}", moe[i].0, if i % 2 == 0 { "input" } else { "output on equal inputs" }));
+                    format!("run {i}{}: {place}", if graph { " (graph)" } else { "" })
+                })
+            }).collect();
+            say(format!("{mode:?}, {n} tokens: {} of {} runs left other bits than the first; first different rows: {differ:?}", differ.len(), 2 * REPEATS - 1));
+            if mode == Combine::Ordered && !differ.is_empty() {
                 wrong.push(format!("{n} tokens"));
             }
         }
@@ -1049,8 +1061,8 @@ mod device {
     /// Runs of each kind that [`repeats`] makes.
     const REPEATS: usize = 5;
 
-    /// The order in which the routed experts' rows are added is all that differs between two runs of a prompt chunk: with a
-    /// fixed one every run leaves the same bits. The default adds them in the order they finish in, and mostly does not.
+    /// The adds of the routed experts' rows are all that differs between two runs of a prompt chunk: summed in a fixed order,
+    /// every run leaves the same bits. The default adds them in the order they finish in, and mostly does not.
     #[test]
     fn a_chunk_repeats_exactly_if_the_experts_rows_are_added_in_a_fixed_order() {
         with_sizes("chunk_repeats", Bf16Storage::Checkpoint, false, &[0, 1, 2, 3], [4096, 4160], 4096, |setup, prompt| {

@@ -397,11 +397,16 @@ mod device {
 
         /// Chooses how the chunks after this call add the routed experts' rows: [`Combine::Atomic`] unless it is called.
         /// [`Combine::Ordered`] adds them in the same order in every run, and holds one F32 row per routed row
-        /// (1.68 GB for Flash Next at 16K).
+        /// (1.68 GB for Flash Next at 16K). If it fails, the runner keeps a mode that it has the memory for.
         pub fn set_combine(&mut self, mode: Combine) -> Result<()> {
+            if mode == self.combine {
+                return Ok(());
+            }
             let s = self.engine.stream();
             // A queued chunk may still use the rows that this frees.
             s.synchronize()?;
+            // Atomic needs no rows, so it holds until they are there.
+            self.combine = Combine::Atomic;
             self.scratch.down_rows = None;
             if mode == Combine::Ordered {
                 let l = self.buffers.program.plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
@@ -504,6 +509,19 @@ mod device {
         /// After an error the decode memory may hold part of the chunk's state, so it must be cleared
         /// ([`ChunkRunner::clear`]) before another chunk or decode step.
         pub unsafe fn run(&mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool) -> Result<()> {
+            // SAFETY: the caller's.
+            unsafe { self.run_with(tokens, start, rows, last, |_, _| Ok(())) }
+        }
+
+        /// [`ChunkRunner::run`], calling `after` once each stage's kernels are recorded. What `after` queues on the engine's
+        /// stream is recorded behind them, so a check can copy the stage's buffers, which later stages reuse, within the graph.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::run`], and `after` must not wait for the stream or write memory that the chunk uses.
+        pub unsafe fn run_with(
+            &mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool, after: impl FnMut(Stage, &ChunkBuffers<'_>) -> Result<()>,
+        ) -> Result<()> {
             let count = self.check(tokens, rows)?;
             let s = self.engine.stream().clone();
             // The capture comes before the wait for the uploads, beside the chunk that still runs.
@@ -511,7 +529,7 @@ mod device {
             // thread-local capture allows, as `tests/prefill_graph_gpu.rs` shows for the MoE layer.
             s.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).context("begin prompt chunk graph capture")?;
             // SAFETY: the caller's; the launches are recorded, not run.
-            let queued = unsafe { self.stages(start, count, last, |_, _| Ok(())) };
+            let queued = unsafe { self.stages(start, count, last, after) };
             let graph = s.end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
             queued?;
             let graph = graph.context("end prompt chunk graph capture")?.context("the prompt chunk recorded no work")?;
