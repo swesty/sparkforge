@@ -44,6 +44,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | `generate` on the chunk runner (SHA-1361), which calls it for GDN, QSA and the shared expert; cuDNN is 4–13% faster on three shapes at 4,096 |
 | HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 7.0–7.3 ms a mixer, 0.67–0.70 s over 96 | memory floor 4.52 ms a mixer, 0.43 s; vLLM 0.73–1.0 s | SHA-1360, SHA-1380, SHA-1430 | One pass over the streams, the default since it passed a full accuracy benchmark (SHA-1430). The exact kernels (`--hc-exact`) take 8.4–8.9 ms |
 | QSA at prefill (K/V and index prep, top-512 selection, gated attention), Flash Next | 16,384 tokens: 15.6 ms a layer, 0.187 s over 12 (prep 0.496, selection 2.15, attention 13.1) | attention's matrix work 5.5 ms a layer; vLLM's attention alone about 62 ms, 29.4 with the lab's fixes | SHA-757 | dependent instructions in the attention (`knowledge/playbooks/qsa-attention.md`, "Open questions") |
+| MTP layer's caches after a prompt (`gemm_mtp_fc`, `gemm_mtp_qsa_in_proj`, the exact mixer, `qsa_prefill_prep`), Flash Next | 53.7–54.1 ms for 16,383 positions, 13.5–14.3 for 4,095; `gemm_mtp_fc` 68 TFLOP/s, `gemm_mtp_qsa_in_proj` 62 | 4,522.7 and 1,120.0 ms with the whole layer, 8 positions at a time | SHA-1433 | none open |
 | GDN at prefill (`gdn_prefill`: convolution, norms, gates, recurrence and gated norm), Flash Next | 16,384 tokens: 3.49–3.58 ms a layer, 126–129 ms over 36 | memory floor 2.85 ms a layer, 103 ms; vLLM's GDN core 308 ms over 36 | SHA-778 | a Flash Next `prefill_chunk` to call it |
 
 ### Loader, reference and harness
@@ -405,7 +406,14 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   against 3.41 + 2.82 ms.
   The attention mixer's `up` runs as `hc_prefill_up_mx8` (SHA-1457), which writes the MXFP8 rows that GDN's or QSA's input
   projection reads instead of BF16. The MoE mixer's stays `hc_prefill_up`: the router and the shared expert's gate need the BF16 rows.
-  `engine::chunk::ChunkRunner` calls it.
+  `engine::chunk::ChunkRunner` calls it. With `--mtp` the plan holds the exact kernels too, for the MTP layer's blocks (below).
+
+- `gemm_mtp_fc`, `gemm_mtp_qsa_in_proj` — the BF16 products of Flash Next's MTP layer over a block of up to 2,048 prompt
+  positions (SHA-1433). `gemm_mtp_fc` serves both input projections: `fc_embedding` at one row a position and `fc_hidden` at four.
+  `engine::mtp_blocks` runs them after the prompt's last chunk: `mtp_input_norm`, the two projections, `mtp_input_add`, the exact
+  mixer, the attention input projection, then `qsa_prefill_prep` writes the layer's keys, values and index. Nothing after the last
+  cache write runs. At a block's size, 8,192 × 2,560 × 2,560 takes 1.57 ms (68.4 TFLOP/s) and 2,048 × 13,952 × 2,560 takes 2.34 ms
+  (62.4) (`verify --mtp 4 --bench` at `a3f66e7`, probes `runs/2026-12-29-SHA-1433-kernels-bench`).
 
 - `engine::chunk::ChunkRunner` — not a kernel: it runs a Flash Next prompt chunk through every stage in decode order
   (SHA-1361), writing decode's own caches, recurrent states and histories, so decode continues from them. After the

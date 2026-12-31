@@ -43,17 +43,48 @@ pub struct QsaChunk {
     pub out: Rows,
 }
 
+/// The buffers of a chunk's cache writes alone ([`QsaPrefill::append`]), sized as [`QsaChunk`]'s.
+#[derive(Debug, Clone, Copy)]
+pub struct QsaAppend {
+    pub projection: Span,
+    /// Scratch.
+    pub index_queries: Span,
+    pub rope: Span,
+}
+
+impl QsaChunk {
+    pub(crate) fn appended(&self) -> QsaAppend {
+        QsaAppend { projection: self.projection, index_queries: self.index_queries, rope: self.rope }
+    }
+}
+
 /// Fails unless every buffer holds `tokens` tokens from position `start`, is aligned for the kernels,
 /// no written buffer overlaps another, and the chunk ends within the model's positions. `ring` is the
 /// raw key ring's slot count the kernels were generated for (`codegen::qsa_prefill_ring`).
 pub fn check_qsa(plan: &QsaPrefillPlan, ring: u32, w: &QsaWeights, caches: &QsaCaches, x: &QsaChunk, start: u32, tokens: u32) -> Result<()> {
+    let [_, _, list, counts] = plan.scratch(tokens.min(plan.tokens)).map(|(_, bytes)| bytes);
+    let mut rest = vec![
+        Use("the group lists", x.list, list, 16, true),
+        Use("the group counts", x.counts, counts, 4, true),
+    ];
+    rest.extend(x.out.uses(u64::from(tokens) * u64::from(plan.heads * plan.head_dim)));
+    check_uses(plan, ring, w, caches, &x.appended(), start, tokens, rest)
+}
+
+/// [`check_qsa`] for the cache writes alone.
+pub fn check_append(plan: &QsaPrefillPlan, ring: u32, w: &QsaWeights, caches: &QsaCaches, x: &QsaAppend, start: u32, tokens: u32) -> Result<()> {
+    check_uses(plan, ring, w, caches, x, start, tokens, vec![])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_uses(plan: &QsaPrefillPlan, ring: u32, w: &QsaWeights, caches: &QsaCaches, x: &QsaAppend, start: u32, tokens: u32, rest: Vec<Use>) -> Result<()> {
     let u = u64::from;
     let (t, end) = (u(tokens), u(start) + u(tokens));
     ensure!(ring >= plan.compress_ratio, "a raw key ring of {ring} slots holds less than a group of {}", plan.compress_ratio);
     ensure!(end <= u(plan.positions()), "{tokens} tokens from position {start} pass the model's {} positions", plan.positions());
     let (d, id) = (u(plan.head_dim), u(plan.index_head_dim));
     // Scratch sizes are of a chunk within the plan; `check` refuses the others.
-    let [queries, rope, list, counts] = plan.scratch(tokens.min(plan.tokens)).map(|(_, bytes)| bytes);
+    let [queries, rope, ..] = plan.scratch(tokens.min(plan.tokens)).map(|(_, bytes)| bytes);
     let cache = end * u(plan.kv_heads) * d;
     // A chunk that ends before the first group is complete uses no compressed key.
     let compressed = (end / u(plan.compress_ratio)).max(1) * id * 2;
@@ -69,10 +100,8 @@ pub fn check_qsa(plan: &QsaPrefillPlan, ring: u32, w: &QsaWeights, caches: &QsaC
         Use("the value cache", caches.values, cache, 16, true),
         Use("the index queries", x.index_queries, queries, 16, true),
         Use("the rotary table", x.rope, rope, 16, true),
-        Use("the group lists", x.list, list, 16, true),
-        Use("the group counts", x.counts, counts, 4, true),
     ];
-    uses.extend(x.out.uses(t * u(plan.heads) * d));
+    uses.extend(rest);
     check(tokens, start, plan.tokens, &uses)
 }
 
@@ -132,19 +161,29 @@ mod device {
         pub unsafe fn attention(&self, w: &QsaWeights, caches: &QsaCaches, x: &QsaChunk, start: u32, tokens: u32) -> Result<()> {
             check_qsa(self.plan, self.ring, w, caches, x, start, tokens)?;
             unsafe {
-                self.prep(w, caches, x, start, tokens)?;
+                self.prep(w, caches, &x.appended(), start, tokens)?;
                 self.select(caches, x, start, tokens)?;
                 self.attend(w, caches, x, start, tokens)
             }
         }
 
-        // The launches, for `verify` to run one by one. Each relies on `check_qsa`.
+        /// The cache writes of [`QsaPrefill::attention`] alone: K/V, the raw key ring and the compressed keys.
+        ///
+        /// # Safety
+        ///
+        /// As for [`QsaPrefill::attention`].
+        pub unsafe fn append(&self, w: &QsaWeights, caches: &QsaCaches, x: &QsaAppend, start: u32, tokens: u32) -> Result<()> {
+            check_append(self.plan, self.ring, w, caches, x, start, tokens)?;
+            unsafe { self.prep(w, caches, x, start, tokens) }
+        }
+
+        // The launches, for `verify` to run one by one. Each relies on `check_qsa` or `check_append`.
 
         fn config(k: &KernelEntry, grid: [u32; 3]) -> LaunchConfig {
             LaunchConfig { grid_dim: grid.into(), block_dim: (k.block, 1, 1), shared_mem_bytes: k.dyn_smem }
         }
 
-        pub(crate) unsafe fn prep(&self, w: &QsaWeights, caches: &QsaCaches, x: &QsaChunk, start: u32, tokens: u32) -> Result<()> {
+        pub(crate) unsafe fn prep(&self, w: &QsaWeights, caches: &QsaCaches, x: &QsaAppend, start: u32, tokens: u32) -> Result<()> {
             let (k, f) = self.kernels[0];
             let (first, count) = (start as i32, tokens as i32);
             unsafe {

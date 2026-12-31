@@ -3101,6 +3101,11 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
         kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
             status: if generated { "generated" } else { "planned" }, args: if generated { vec!["W", "x", "y"] } else { vec![] } });
     }
+    // The block prefill's own two products (SHA-1433).
+    for t in mt.prefill.iter().flat_map(|x| [&x.fc, &x.qsa_in_proj]) {
+        *src += &gemm_source(t, GemmOut::Bf16);
+        kernels.push(bf16_gemm_entry(t));
+    }
 }
 
 pub(crate) const SILU_MUL: &str = r#"
@@ -8616,7 +8621,7 @@ hc_prefill_unpack(const unsigned char* __restrict__ P_down, const unsigned* __re
 }
 "#;
 
-/// The kernels one mixer of `x` launches, in order, after any unpack.
+/// The kernels one mixer of the target launches, in order, after any unpack.
 pub fn hc_prefill_launches(x: &crate::plan::HcPrefillPlan) -> Vec<&'static str> {
     if x.one_pass { vec![HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_KERNELS[2]] } else { HC_PREFILL_KERNELS.to_vec() }
 }
@@ -8626,7 +8631,9 @@ pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     let shape = [("H", x.hidden.to_string()), ("S", x.streams.to_string()), ("L", x.lowrank.to_string())];
     let (d, u) = (&x.down, &x.up);
     let up = |name: &str, out: &str, epilogue: &str| fill(HC_PREFILL_UP, &[("NAME", name.into()), ("OUT", out.into()), ("EPILOGUE", epilogue.into())]);
-    let mut kernels = [HC_PREFILL_SHARED, if x.one_pass { HC_PREFILL_ONE_PASS } else { HC_PREFILL_EXACT }].concat() + &up(HC_PREFILL_KERNELS[2], "bf16* out", HC_PREFILL_UP_BF16);
+    let exact = if !x.one_pass || x.exact_too { HC_PREFILL_EXACT } else { "" };
+    let one_pass = if x.one_pass { HC_PREFILL_ONE_PASS } else { "" };
+    let mut kernels = [HC_PREFILL_SHARED, exact, one_pass].concat() + &up(HC_PREFILL_KERNELS[2], "bf16* out", HC_PREFILL_UP_BF16);
     if x.quantize {
         kernels += "// The same with `out` in MXFP8, for the projection that reads it.";
         kernels += &up(HC_PREFILL_UP_MX8_KERNEL, "uint2* out_q, unsigned char* out_s", HC_PREFILL_UP_MX8);
@@ -8643,18 +8650,22 @@ pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     src
 }
 
-/// The mixer prefill kernels' manifest entries: [`hc_prefill_launches`], then the MXFP8 form of the last and
-/// the unpack kernel when the plan has them. The products' grids are for the planned tokens; a shorter chunk launches fewer.
+/// The mixer prefill kernels' manifest entries: [`hc_prefill_launches`], with the exact two before them if
+/// the MTP layer needs those beside the one pass (`HcPrefillPlan::exact_too`), then the MXFP8 form of the last
+/// and the unpack kernel when the plan has them. The products' grids are for the planned tokens; a shorter chunk launches fewer.
 pub fn hc_prefill_entries(x: &crate::plan::HcPrefillPlan) -> Vec<KernelEntry> {
     let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
     };
-    let down = |entry, args| e(entry, [x.tokens.div_ceil(x.down.tokens) * x.streams, 1, 1], x.down.threads, x.down.smem_bytes, args);
-    let mut entries = if x.one_pass {
-        vec![down(HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_ARGS)]
-    } else {
-        vec![e(HC_PREFILL_KERNELS[0], [x.combine_blocks, 1, 1], x.hidden / 8, 0, HC_PREFILL_COMBINE_ARGS), down(HC_PREFILL_KERNELS[1], HC_PREFILL_DOWN_ARGS)]
-    };
+    let down = |entry, smem, args| e(entry, [x.tokens.div_ceil(x.down.tokens) * x.streams, 1, 1], x.down.threads, smem, args);
+    let mut entries = vec![];
+    if !x.one_pass || x.exact_too {
+        entries.extend([e(HC_PREFILL_KERNELS[0], [x.combine_blocks, 1, 1], x.hidden / 8, 0, HC_PREFILL_COMBINE_ARGS),
+            down(HC_PREFILL_KERNELS[1], x.exact_down_smem(), HC_PREFILL_DOWN_ARGS)]);
+    }
+    if x.one_pass {
+        entries.push(down(HC_PREFILL_ONE_PASS_KERNEL, x.down.smem_bytes, HC_PREFILL_ONE_PASS_ARGS));
+    }
     for (entry, args) in [(HC_PREFILL_KERNELS[2], HC_PREFILL_UP_ARGS)].into_iter().chain(x.quantize.then_some((HC_PREFILL_UP_MX8_KERNEL, HC_PREFILL_UP_MX8_ARGS))) {
         entries.push(e(entry, [x.hidden / crate::plan::HC_PREFILL_UP_COLUMNS, x.tokens.div_ceil(x.up.tokens), 1], x.up.threads, x.up.smem_bytes, args));
     }
@@ -9485,6 +9496,14 @@ ple_prefill_commit(const bf16* __restrict__ tail, int start, bf16* __restrict__ 
 }
 "#;
 
+/// The manifest entry of a generated BF16 prefill GEMM ([`gemm_source`]).
+fn bf16_gemm_entry(t: &crate::plan::GemmTile) -> KernelEntry {
+    KernelEntry {
+        entry: format!("gemm_{}", t.linear), file: "model.cu".into(), grid: [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1],
+        block: t.warps * 32, dyn_smem: t.smem_bytes, status: "generated", args: vec!["A", "W", "C", "M"],
+    }
+}
+
 /// The input prefill kernels' source for `i`.
 pub fn input_prefill_source(i: &crate::plan::InputPrefillPlan, eps: f64) -> String {
     gemm_source(&i.key, GemmOut::Bf16) + &gemm_source(&i.value, GemmOut::Bf16) + &fill(INPUT_PREFILL, &[
@@ -9499,12 +9518,11 @@ pub fn input_prefill_entries(i: &crate::plan::InputPrefillPlan) -> Vec<KernelEnt
     let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
     };
-    let gemm = |t: &crate::plan::GemmTile| e(&format!("gemm_{}", t.linear), [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1], t.warps * 32, t.smem_bytes, &["A", "W", "C", "M"]);
     vec![
         e("embed_prefill", [i.row_blocks, 1, 1], i.hidden / 8, 0, EMBED_PREFILL_ARGS),
         e("ple_prefill_gather", [i.row_blocks, 1, 1], i.embed / 8, 0, PLE_PREFILL_GATHER_ARGS),
-        gemm(&i.key),
-        gemm(&i.value),
+        bf16_gemm_entry(&i.key),
+        bf16_gemm_entry(&i.value),
         e("ple_prefill_apply", [i.apply_blocks, 1, 1], i.hidden / 8, 0, PLE_PREFILL_APPLY_ARGS),
         e("ple_prefill_commit", [(i.streams * i.hidden / 8).div_ceil(256), i.history(), 1], 256, 0, PLE_PREFILL_COMMIT_ARGS),
     ]

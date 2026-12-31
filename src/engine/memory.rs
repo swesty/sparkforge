@@ -153,9 +153,14 @@ impl DecodeMemory {
         let streams = super::chunk::StreamsOut::bytes(program, &chunk, prompt)?;
         let (room, drafts) = round_room(program, capacity)?;
         let mut memory = Self::prepare(program, bound, checkpoint, PleMode::Resident, room, drafts + 2, Some(chunk))?;
+        // The MTP prefill's blocks allocate once the chunk's own memory is free: only what they need
+        // beyond it adds to the peak.
+        let chunk = memory.chunk.as_ref().map_or(Ok(0), ChunkPlan::bytes)?;
+        let blocks = super::mtp_blocks::block_bytes(program.plan, prompt)?.saturating_sub(chunk);
         memory.overhead = memory
             .overhead
             .checked_add(streams)
+            .and_then(|o| o.checked_add(blocks))
             .context("speculative memory plus prompt chunks overflows")?;
         Ok(memory)
     }

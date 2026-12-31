@@ -21,9 +21,9 @@ fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
 /// The kernels besides the MTP layer's that only speculation runs.
 /// `moe_router_m8` is the target's router kernel at the MTP prefill's 8 rows (design D7), which the
 /// target's own widths lack, and `hc_down_pre_m8` the pre-pass its mixers' 8-row downs run behind (SHA-1336).
-const SPECULATION_ONLY: [&str; 12] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
+const SPECULATION_ONLY: [&str; 14] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
     "accept_sampled", "state_select", "ple_history_save", "qsa_sparse_attention_shared", "qsa_draft_selection", "moe_router_m8",
-    "hc_down_pre_m8"];
+    "hc_down_pre_m8", "hc_prefill_combine", "hc_prefill_down"];
 
 fn source(g: &Generated) -> &str {
     &g.files[0].1
@@ -89,7 +89,7 @@ fn mtp_changes_no_other_kernel_entry() {
     let on = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
     let off = codegen::generate(&build(&[5], None, Bf16Storage::Auto));
     let json = |k: Vec<&KernelEntry>| serde_json::to_string(&k).unwrap();
-    // The kernels only speculation runs: the MTP layer's and the device PLE hash.
+    // The kernels only speculation runs: the MTP layer's, the device PLE hash and the exact mixer of its blocks.
     let mtp_only = |k: &&KernelEntry| k.entry.contains("mtp") || SPECULATION_ONLY.contains(&k.entry.as_str());
     assert_eq!(json(on.kernels.iter().filter(|k| !mtp_only(k)).collect()), json(off.kernels.iter().collect()));
 }
@@ -170,4 +170,71 @@ fn flash_next_generates_the_mtp_f9_with_its_bf16_shared_expert() {
     assert!(src.find("void bf16_dot_rows(").unwrap() > src.find("void mx8_dot(").unwrap(), "the BF16 dots use MXFP8's f32 helpers");
     // The main layers' F9 keeps its MXFP8 shared expert.
     assert!(src[..src.find("namespace mtp_moe_mixed_ns {").unwrap()].contains("mx8_dot<2, H>(w, sr, xs, lane, d);"));
+}
+
+/// The MTP prefill's blocks (SHA-1433): one GEMM for both hidden x hidden products, planned for a
+/// block's four streams a position, and one for the stacked attention input, whose rows are what the
+/// target's cache writes read. Everything else a block runs is the target's.
+#[test]
+fn flash_next_generates_the_mtp_prefill_s_gemms() {
+    let p = build(&[], Some(4), Bf16Storage::Auto);
+    let x = p.mtp.as_ref().unwrap().prefill.as_ref().expect("Flash Next's MTP prefill runs in blocks");
+    assert_eq!(x.tokens, plan::MTP_PREFILL_BLOCK);
+    assert_eq!((x.fc.m, x.fc.n, x.fc.k), (4 * 2048, 2560, 2560));
+    assert_eq!((x.qsa_in_proj.m, x.qsa_in_proj.n, x.qsa_in_proj.k), (2048, p.qsa_prefill.as_ref().unwrap().projection_width, 2560));
+    let g = codegen::generate(&p);
+    for (t, name) in [(&x.fc, "gemm_mtp_fc"), (&x.qsa_in_proj, "gemm_mtp_qsa_in_proj")] {
+        let k = entry(&g, name);
+        assert_eq!((k.status, k.grid, k.args.as_slice()), ("generated", [t.grid(t.m), 1, 1], ["A", "W", "C", "M"].as_slice()));
+        assert_eq!(t.n % t.bn, 0);
+        assert!(source(&g).contains(&format!("{name}(")));
+    }
+    assert_eq!(p.bf16_gemms().map(|t| t.linear.as_str()).collect::<Vec<_>>(), ["mtp_fc", "mtp_qsa_in_proj"]);
+    // A chunk smaller than a block bounds it.
+    let spec = ModelSpec::from_json(&std::fs::read_to_string(FLASH_NEXT).unwrap(), None).unwrap();
+    let small = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 512, ctx: 4096, verify_rows: vec![], mtp: Some(4) });
+    assert_eq!(small.mtp.unwrap().prefill.unwrap().tokens, 512);
+}
+
+/// The blocks' caches are held to one position at a time's, so they run the mixer that rounds where
+/// decode does. The target keeps the one pass, and a plan without the blocks has no exact kernels.
+#[test]
+fn the_mtp_blocks_have_the_exact_mixer_beside_the_target_s_one_pass() {
+    let mixers = |p: &plan::Plan| -> Vec<(String, u32)> {
+        codegen::generate(p).kernels.iter().filter(|k| ["hc_prefill_combine", "hc_prefill_down", "hc_prefill_combine_down"].contains(&k.entry.as_str()))
+            .map(|k| (k.entry.clone(), k.dyn_smem)).collect()
+    };
+    let with = build(&[], Some(4), Bf16Storage::Auto);
+    let x = with.hc_prefill.as_ref().unwrap();
+    assert!(x.one_pass && x.exact_too);
+    assert_eq!(codegen::hc_prefill_launches(x), ["hc_prefill_combine_down", "hc_prefill_up"]);
+    let made = mixers(&with);
+    let one_pass = ("hc_prefill_combine_down".to_string(), x.down.smem_bytes);
+    let plain = build(&[], None, Bf16Storage::Auto);
+    assert!(!plain.hc_prefill.as_ref().unwrap().exact_too);
+    assert_eq!(mixers(&plain), std::slice::from_ref(&one_pass));
+    // The exact two are the ones of the exact plan, which has no use for a second set.
+    let exact = with.with_hc_exact().unwrap();
+    assert!(!exact.hc_prefill.as_ref().unwrap().exact_too);
+    assert_eq!(made, [mixers(&exact), vec![one_pass]].concat());
+}
+
+/// A block's scratch: parts in order, each aligned, none overlapping, within the bytes admission counts.
+#[test]
+fn a_block_s_scratch_parts_do_not_overlap() {
+    use sparkforge::engine::mtp_blocks::{block_bytes, BlockScratch};
+    let p = build(&[], Some(4), Bf16Storage::Auto);
+    let layout = BlockScratch::new(&p, 2048).unwrap();
+    let mut end = 0;
+    for name in ["a", "b", "embedding", "e", "factors", "partials", "activated", "mixed", "projection", "index_queries", "rope"] {
+        let s = layout.span(0, name).unwrap();
+        assert!(s.ptr >= end && s.ptr % 16 == 0 && s.bytes > 0, "{name}");
+        end = s.ptr + s.bytes;
+    }
+    assert!(end <= layout.bytes() && layout.bytes() < 200 << 20);
+    assert_eq!(layout.span(0, "b").unwrap().bytes, 2048 * 4 * 2560 * 2);
+    // A long prompt needs one block's scratch; a one-token prompt has no MTP position.
+    assert_eq!(block_bytes(&p, 16_384).unwrap(), layout.bytes() + 16_384 * 4);
+    assert_eq!(block_bytes(&p, 1).unwrap(), 0);
+    assert_eq!(block_bytes(&build(&[], None, Bf16Storage::Auto), 16_384).unwrap(), 0);
 }
