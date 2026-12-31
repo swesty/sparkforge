@@ -140,14 +140,16 @@ pub fn batch_rounds(remaining: usize, drafts: u32) -> u32 {
 }
 
 /// The rounds of a speculative run: tokens emitted after the first, rounds that emitted them,
-/// rounds replayed (past the end when a stop token finished a batch early), and rounds that
-/// accepted each draft position.
+/// rounds replayed (past the end when a stop token finished a batch early), rounds that
+/// accepted each draft position, and drafts each round accepted, the last round's whole count even
+/// when the budget or a stop token cut its tokens short.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub tokens: Vec<u32>,
     pub rounds: u64,
     pub replays: u64,
     pub accepted: Vec<u64>,
+    pub accepted_by_round: Vec<u32>,
 }
 
 /// Runs rounds in batches ([`batch_rounds`]) until the device says the run finished, reading the
@@ -164,7 +166,7 @@ pub struct Outcome {
 /// position, zeros when no round ran.
 pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32, stops: &[u32]) -> Result<Outcome> {
     let stride = drafts as usize + 2;
-    let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![0; drafts as usize] };
+    let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![0; drafts as usize], accepted_by_round: vec![] };
     let mut counts = vec![];
     // The run's end as the device's bookkeeping reaches it: the budget spent or a stop token emitted.
     let mut ended = budget == 0;
@@ -202,14 +204,16 @@ pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32,
         // Rounds that accepted draft i + 1: the earlier rounds whose count shows it, and possibly
         // the last round, which accepted at least count - 1 drafts (a prefix of the positions).
         let (&last, earlier) = counts.split_last().expect("a run with a budget emitted a round");
-        let mut last_accepted = true;
+        let (mut last_accepted, mut last_drafts) = (true, 0);
         for (i, &a) in accepted.iter().enumerate() {
             let shown = earlier.iter().filter(|&&c| c >= i + 2).count() as u64;
             let extra = a.checked_sub(shown).filter(|&e| e <= u64::from(last_accepted))
                 .ok_or_else(|| anyhow::anyhow!("the device counted {a} rounds accepting draft {}; the ring shows {shown} before the last", i + 1))?;
             anyhow::ensure!(extra == 1 || last < i + 2, "the device counted {a} rounds accepting draft {}; the last round emitted {last} tokens, so it accepted it", i + 1);
             last_accepted = extra == 1;
+            last_drafts += u32::from(last_accepted);
         }
+        out.accepted_by_round = earlier.iter().map(|&c| c as u32 - 1).chain([last_drafts]).collect();
         out.accepted = accepted;
     }
     Ok(out)
@@ -251,6 +255,8 @@ pub struct SpecReport {
     pub mean_emitted_per_round: f64,
     /// For each draft position, the fraction of rounds that accepted it.
     pub acceptance: Vec<f64>,
+    /// Drafts each round accepted, in order (the JSON report only; not printed).
+    pub accepted_by_round: Vec<u32>,
     pub output: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<crate::results::Env>,
@@ -273,6 +279,7 @@ impl SpecReport {
             replays: outcome.replays,
             mean_emitted_per_round: if outcome.rounds == 0 { 0.0 } else { outcome.tokens.len() as f64 / rounds },
             acceptance: outcome.accepted.iter().map(|&a| if outcome.rounds == 0 { 0.0 } else { a as f64 / rounds }).collect(),
+            accepted_by_round: outcome.accepted_by_round.clone(),
             output: std::iter::once(first).chain(outcome.tokens.iter().copied()).collect(),
             env: None,
         }

@@ -234,7 +234,8 @@ fn a_round_matches_plain_decode_on_gb10() {
 
 /// The real models' rounds against plain decode, prompt by prompt, over one load. It needs the memory of both, so nothing
 /// else may be loaded. `SPARKFORGE_BLOCK_PROMPTS` names a JSON list of `{"name", "ids"}`, `SPARKFORGE_BLOCK_SHAPE` the drafts a
-/// round and the block's rows (`4,8`). Prompts of more than 1,024 tokens go in as chunks, shorter ones token by token.
+/// round and the block's rows (`4,8`). `SPARKFORGE_BLOCK_FULL_HEAD=1` scores drafts with the full `lm_head`, as vLLM does,
+/// instead of its 4-bit copy. Prompts of more than 1,024 tokens go in as chunks, shorter ones token by token.
 #[cfg(feature = "cuda")]
 #[test]
 fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
@@ -256,8 +257,9 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
     let (spec, checkpoint) = (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap());
     let drafter = DrafterCheckpoint::open(var("SPARKFORGE_DFLASH2_CHECKPOINT").as_ref()).unwrap();
     let shape = BlockShape::new(drafts, Some(rows)).unwrap();
+    let draft_head = std::env::var("SPARKFORGE_BLOCK_FULL_HEAD").as_deref() != Ok("1");
     let ctx = (ids.iter().map(Vec::len).max().unwrap() + STEPS - 1) as u32 + rows;
-    let plan = planned(&spec, sparkforge::engine::prefill::CHUNK_TOKENS, ctx, drafts, true);
+    let plan = planned(&spec, sparkforge::engine::prefill::CHUNK_TOKENS, ctx, drafts, draft_head);
     let drafter_plan = DrafterPlan::new(&drafter.spec, &plan).unwrap();
     let (generated, drafter_generated) = (codegen::generate(&plan), drafter_codegen::generate(&drafter_plan, &GB10));
     let (engine, drafter_engine) = (Engine::load(&generated, INCLUDE).unwrap(), Engine::load(&drafter_generated, INCLUDE).unwrap());
@@ -270,7 +272,7 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
     let mut differ = vec![];
     compare_runs(&models, &ids, STEPS, CHUNKS_FROM, |i, c| {
         let (name, n) = (prompts[i]["name"].as_str().unwrap(), ids[i].len());
-        let report = SpecReport::new(drafts, false, true, 0.0, None, n, c.rounds.ttft_secs * 1e3, None, c.rounds.first, &c.rounds.outcome, c.rounds.decode_secs)
+        let report = SpecReport::new(drafts, false, draft_head, 0.0, None, n, c.rounds.ttft_secs * 1e3, None, c.rounds.first, &c.rounds.outcome, c.rounds.decode_secs)
             .with_block(rows, n > CHUNKS_FROM);
         let same = report.output.iter().zip(&c.plain).take_while(|(a, b)| a == b).count();
         let equal = report.output == c.plain;

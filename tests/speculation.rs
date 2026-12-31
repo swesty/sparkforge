@@ -258,6 +258,7 @@ mod rounds {
         assert_eq!((out.rounds, out.replays), (3, 3), "no round replayed past the budget");
         assert_eq!(dev.batches, [2, 1]);
         assert_eq!(out.accepted, [3, 3, 3, 1]);
+        assert_eq!(out.accepted_by_round, [3, 3, 4], "the last round accepted 4 drafts, though the budget let it emit 2 tokens");
     }
 
     /// Spec scenario "Stop token inside a round": the round's second token is a stop token, so
@@ -270,6 +271,7 @@ mod rounds {
         assert_eq!(out.tokens, [1, 2, 3, 4, 5, 6, 99]);
         assert_eq!((out.rounds, out.replays), (2, 8));
         assert_eq!(out.accepted, [2, 2, 2, 1], "the accept kernel counts the round's j whatever it emits");
+        assert_eq!(out.accepted_by_round, [4, 3]);
     }
 
     #[test]
@@ -372,8 +374,9 @@ mod rounds {
         assert_eq!(run_rounds(&mut Fixed(five, vec![1; 4], 1), K, 5, VOCAB, &[]).unwrap().accepted, [1; 4]);
         // Two rounds: 2 tokens (one draft), then 3 cut short by stop token 5 (at least two drafts).
         let two = Batch { ring: ring_of(&[&[1, 2], &[3, 4, 5]]), slots: 2, finished: true };
-        for ok in [[2, 1, 0, 0], [2, 1, 1, 0], [2, 1, 1, 1]] {
-            assert_eq!(run_rounds(&mut Fixed(two.clone(), ok.to_vec(), 2), K, 6, VOCAB, &[5]).unwrap().accepted, ok);
+        for (ok, last) in [([2, 1, 0, 0], 2), ([2, 1, 1, 0], 3), ([2, 1, 1, 1], 4)] {
+            let out = run_rounds(&mut Fixed(two.clone(), ok.to_vec(), 2), K, 6, VOCAB, &[5]).unwrap();
+            assert_eq!((out.accepted, out.accepted_by_round), (ok.to_vec(), vec![1, last]));
         }
         for (bad, want) in [([2, 2, 0, 0], "the ring shows 0 before the last"), ([2, 0, 0, 0], "so it accepted it"),
                             ([2, 1, 0, 1], "the ring shows 0 before the last"), ([3, 1, 0, 0], "the ring shows 1 before the last")] {
@@ -387,7 +390,7 @@ mod rounds {
     #[test]
     fn a_run_with_no_rounds_reports_every_draft_position() {
         let out = run_rounds(&mut Device::new(0, &[], vec![]), K, 0, VOCAB, &[]).unwrap();
-        assert_eq!((out.rounds, out.accepted.clone()), (0, vec![0; 4]));
+        assert_eq!((out.rounds, out.accepted.clone(), out.accepted_by_round.len()), (0, vec![0; 4], 0));
         let r = SpecReport::new(K, true, true, 0.0, None, 40, 812.5, None, 777, &out, 0.0);
         assert_eq!(r.acceptance, [0.0; 4]);
         assert!(r.lines()[2].ends_with("0.000 / 0.000 / 0.000 / 0.000"), "{}", r.lines()[2]);
@@ -410,6 +413,7 @@ mod rounds {
         for key in ["draft_head", "decode_tok_s", "rounds", "mean_emitted_per_round", "acceptance", "ttft_ms", "output"] {
             assert!(json.get(key).is_some(), "{key} missing from {json}");
         }
+        assert_eq!(json["accepted_by_round"], serde_json::json!([3, 3, 4]));
         assert!(json.get("seed").is_none() && json.get("env").is_none() && json.get("mtp_prefill_ms").is_none());
         assert!(lines.contains("812.5 ms to first token (40 prompt tokens, token by token)"), "{lines}");
 

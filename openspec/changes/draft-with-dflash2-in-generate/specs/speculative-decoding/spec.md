@@ -78,8 +78,8 @@ speculation and print that speculation is off because the PLE table is on disk.
 
 A speculative run SHALL print tokens per second, the number of rounds, the mean tokens emitted per round, for each
 draft position the fraction of rounds that accepted it, which drafter ran (with DFlash2, its block's rows) and which head
-scored the drafts. `--json` SHALL carry the same fields. A run that ends before its first round (one output token) SHALL
-report 0 rounds, 0 decode tokens, and 0 for decode tokens per second, the mean emitted per round and every acceptance rate.
+scored the drafts. `--json` SHALL carry these and the drafts each round accepted. A run with no round (one output token)
+SHALL report 0 rounds, 0 decode tokens, and 0 for tokens per second, the mean per round and every acceptance rate.
 
 #### Scenario: Fleet A/B prompts
 - **WHEN** `generate --mtp 4 --json` runs one of the fleet A/B prompts for 384 tokens
@@ -91,4 +91,4 @@ report 0 rounds, 0 decode tokens, and 0 for decode tokens per second, the mean e
 
 #### Scenario: A DFlash2 run
 - **WHEN** `generate --drafter <dir> --drafts 4 --drafter-block 8 --json` runs
-- **THEN** the output names the drafter `dflash2`, a block of 8 rows and four per-position acceptance rates
+- **THEN** the output names the drafter `dflash2`, a block of 8 rows, four per-position acceptance rates and, for every round, how many of its drafts were accepted
