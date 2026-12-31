@@ -3,17 +3,21 @@
 ### Requirement: Speculation can draft with a DFlash2 checkpoint
 
 `generate --drafter <dir>` SHALL draft each round with the DFlash2 checkpoint in `dir`. `--drafts` SHALL set the drafts
-verified a round, 1 to 7, and `--drafter-block` the rows of the block, k + 1 to 8. Without them a round SHALL verify 7
+verified a round, 1 to 7, and `--drafter-block` the rows of the block, k + 1 to 8. By default a round SHALL verify 5
 drafts of an 8-row block. `--drafter` with `--mtp`, a drafter that does not fit the target, and a count outside the range
 SHALL be refused before any weight is copied, naming the reason.
 
 #### Scenario: Default shape
 - **WHEN** `generate --drafter <Qwen3.8-Flash-Next-DFlash2>` runs Flash Next
-- **THEN** each round runs one 8-row block and one 8-row target pass, and no MTP kernel
+- **THEN** each round runs one 8-row block and one 6-row target pass, and no MTP kernel
 
 #### Scenario: Fewer drafts from the trained block
-- **WHEN** `--drafts 4 --drafter-block 8` is given
+- **WHEN** `--drafts 4` is given
 - **THEN** each round runs an 8-row block and a 5-row target pass
+
+#### Scenario: A block shorter than the default drafts need
+- **WHEN** `--drafter-block 4` is given without `--drafts`
+- **THEN** each round verifies 3 drafts
 
 #### Scenario: Both drafters
 - **WHEN** `--drafter` and `--mtp 4` are given

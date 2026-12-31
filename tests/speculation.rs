@@ -132,13 +132,13 @@ fn drafter() -> serde_json::Value {
 
 /// `--drafts` and `--drafter-block` each default from the other, and both from the trained block.
 #[test]
-fn a_block_is_as_trained_unless_its_drafts_or_rows_are_given() {
+fn a_block_is_as_trained_and_gives_5_drafts_unless_told_otherwise() {
     let (m, d) = (spec(FLASH_NEXT), DrafterSpec::from_json(&drafter().to_string()).unwrap());
     let shape = |drafts, rows| match choose_block(&m, &d, drafts, rows, None, Resident)? {
         Decode::Block { shape: BlockShape { rows, drafts }, draft_head: true } => anyhow::Ok((drafts, rows)),
         other => panic!("{other:?}"),
     };
-    for (asked, want) in [((None, None), (7, 8)), ((Some(3), None), (3, 4)), ((None, Some(6)), (5, 6)), ((Some(3), Some(8)), (3, 8)), ((Some(1), None), (1, 2))] {
+    for (asked, want) in [((None, None), (5, 8)), ((Some(3), None), (3, 8)), ((Some(7), None), (7, 8)), ((None, Some(8)), (5, 8)), ((None, Some(6)), (5, 6)), ((None, Some(4)), (3, 4)), ((Some(3), Some(4)), (3, 4))] {
         assert_eq!(shape(asked.0, asked.1).unwrap(), want, "{asked:?}");
     }
     for asked in [(Some(0), None), (Some(8), None), (Some(4), Some(4)), (None, Some(9)), (None, Some(1)), (None, Some(0)), (Some(u32::MAX), None)] {

@@ -80,15 +80,19 @@ pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: Option<bool>, draft_
     Ok(Decode::Mtp { drafts: k, index_share: index_share.or(h.mtp_index_share).unwrap_or(true), draft_head: draft_head.unwrap_or(true) })
 }
 
+/// Drafts a round with `--drafter` when `--drafts` is not given: the fastest of 3 to 7 on average over the fleet's 8 A/B
+/// prompts on spark-5, from 8-row blocks (sparkforge-probes `SHA-884-generate`).
+pub const BLOCK_DRAFTS: u32 = 5;
+
 /// The decode `generate --drafter` runs for model `m` and a drafter with config `drafter`: `drafts` a round
-/// (`--drafts`) from blocks of `rows` (`--drafter-block`). With neither the block is the one the drafter was trained
-/// with, and with one the other follows, a block having one row more than its drafts. Refuses a drafter that does not
-/// fit the model and a shape no kernel has.
+/// (`--drafts`) from blocks of `rows` (`--drafter-block`). The block is by default the one the drafter was trained
+/// with, and the drafts [`BLOCK_DRAFTS`] or as many as a shorter block gives. Refuses a drafter that does not fit the
+/// model and a shape no kernel has.
 pub fn choose_block(m: &ModelSpec, drafter: &DrafterSpec, drafts: Option<u32>, rows: Option<u32>, draft_head: Option<bool>, ple: PleMode) -> Result<Decode> {
     drafter.check_target(m)?;
-    let rows = if drafts.is_none() { rows.or(Some(drafter.trained_block)) } else { rows };
-    let drafts = drafts.or(rows.map(|r| r.saturating_sub(1))).unwrap_or(0);
-    let shape = BlockShape::new(drafts, rows).context("--drafts and --drafter-block")?;
+    let rows = rows.unwrap_or(drafter.trained_block);
+    let drafts = drafts.unwrap_or(BLOCK_DRAFTS.min(rows.saturating_sub(1)));
+    let shape = BlockShape::new(drafts, Some(rows)).context("--drafts and --drafter-block")?;
     if ple == PleMode::Disk {
         return Ok(Decode::Plain { reason: Some(PLE_ON_DISK.into()) });
     }

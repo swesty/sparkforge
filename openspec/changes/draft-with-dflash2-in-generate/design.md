@@ -42,9 +42,10 @@ load is admitted once, before CUDA starts.
 **D7. Drafts are scored with the 4-bit head by default,** as MTP's are. `--mtp-draft-head off` uses the full head; vLLM does
 too, so the acceptance comparison can be made with either.
 
-**D8. The default is 7 drafts from a block of 8,** the shape the checkpoint was trained with, until the comparison picks the
-fastest count. Verifying k drafts of an 8-row block costs the drafter 0.4 ms more than a k + 1 block (measured) and may
-keep more of them (unverified: the comparison runs both).
+**D8. The default is 5 drafts from a block of 8.** 8 rows is the block the checkpoint was trained with. On the fleet's 8 prompts
+3 to 7 of its drafts gave 59.1, 62.4, 63.8, 63.4 and 61.7 tok/s on average. 4 drafts of a 5-row block gave 62.2, so a shorter block
+gains nothing: its draft pass is 0.35 ms faster and it keeps 1% fewer tokens a round (measured: sparkforge-probes
+`SHA-884-generate/logs`; the 6-draft run reads `cpu_shared: yes`).
 
 **D9. Forced drafts in the check.** Random weights never draft what the target would say, so the small-model check would only see
 rounds that accept nothing. The round is therefore also captured in two parts, and the check overwrites the drafts between

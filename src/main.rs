@@ -333,11 +333,11 @@ enum Cmd {
         /// --mtp's are. Needs the PLE table resident
         #[arg(long, value_name = "DIR", conflicts_with = "mtp")]
         drafter: Option<PathBuf>,
-        /// With --drafter: the drafts a round verifies, 1 to 7 [default: one fewer than the block's rows]
+        /// With --drafter: the drafts a round verifies, 1 to 7 [default: 5, or one fewer than the rows of a
+        /// shorter block]
         #[arg(long, value_name = "K", requires = "drafter")]
         drafts: Option<u32>,
-        /// With --drafter: the rows of the drafter's block, K + 1 to 8. A longer block can draft better first
-        /// tokens [default: K + 1 with --drafts, else the block the drafter was trained with]
+        /// With --drafter: the rows of the drafter's block, K + 1 to 8 [default: the block the drafter was trained with]
         #[arg(long, value_name = "ROWS", requires = "drafter")]
         drafter_block: Option<u32>,
         /// Flash Next: where the PLE n-gram table lives [default: resident with --mtp or --drafter, else disk]
