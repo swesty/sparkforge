@@ -70,7 +70,7 @@ fn each_listed_hybrid_field_is_required_with_the_message_the_report_gives() {
     for f in [
         "layer_types", "partial_rotary_factor", "rope_parameters.mrope_section",
         "ple_layer_ids", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
-        "output_gate_type",
+        "output_gate_type", "mamba_ssm_dtype",
         "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
         "indexer_n_heads", "indexer_head_dim", "indexer_kv_heads", "indexer_compress_ratio", "indexer_budget",
         "hc_count", "hc_lowrank",
@@ -109,19 +109,10 @@ fn shipped_configs_read_every_key_that_affects_decode() {
         assert!(r.supported_family && r.parses && r.unread_complete, "{p}");
         assert!(r.paths(GapKind::Unread).is_empty(), "{p}: {:?}", r.paths(GapKind::Unread));
     }
-    // Flash Next's seven decode-relevant unread keys are SHA-946: the parser will read and check
-    // them, and this list becomes empty. Until then they are pinned so a new one can't slip in.
+    // Flash Next's seven once-unread keys are read and checked since SHA-946, so none is left.
     let r = gaps_of(&config("configs/qwen3.8-flash-next-nvfp4.json"));
     assert!(r.supported_family && r.parses && r.unread_complete);
-    assert_eq!(r.paths(GapKind::Unread), [
-        "text_config.hidden_act",
-        "text_config.mamba_ssm_dtype",
-        "text_config.mtp.hybrid",
-        "text_config.mtp.layer_types",
-        "text_config.mtp.mtp_use_hidden_state_from_layer",
-        "text_config.mtp.rope_theta",
-        "text_config.mtp_use_dedicated_embeddings",
-    ]);
+    assert!(r.paths(GapKind::Unread).is_empty(), "{:?}", r.paths(GapKind::Unread));
     assert_eq!(r.paths(GapKind::OutOfScope), ["vision_config"]);
 }
 
@@ -649,4 +640,89 @@ fn a_dropped_top_level_eos_id_is_reported_on_the_hybrid_path() {
     assert_eq!((eos.kind, &eos.value, eos.blocking), (GapKind::Unread, &json!(9), true));
     v["eos_token_id"] = json!(7);
     assert!(gaps_of(&v).gaps.iter().all(|g| g.path != "eos_token_id"));
+}
+
+/// Sets `text_config.<path>`, a dotted path, in a config.
+fn set_text(v: &mut Value, path: &str, x: Value) {
+    let mut t = &mut v["text_config"];
+    for k in path.split('.') {
+        t = &mut t[k];
+    }
+    *t = x;
+}
+
+/// The seven keys with one implemented value (SHA-946): another value for each, and the start of
+/// the message that names the key and the value.
+fn single_value_faults() -> Vec<(&'static str, Value, &'static str)> {
+    vec![
+        ("hidden_act", json!("gelu"), "hidden_act \"gelu\" is not supported"),
+        ("mamba_ssm_dtype", json!("bfloat16"), "mamba_ssm_dtype \"bfloat16\" is not supported"),
+        ("mtp_use_dedicated_embeddings", json!(true), "mtp_use_dedicated_embeddings true is not supported"),
+        ("mtp.hybrid", json!(false), "mtp.hybrid false is not supported"),
+        ("mtp.layer_types", json!(["linear_attention"]), "mtp.layer_types [\"linear_attention\"] is not supported"),
+        ("mtp.mtp_use_hidden_state_from_layer", json!(46), "mtp.mtp_use_hidden_state_from_layer 46 is not supported"),
+        ("mtp.rope_theta", json!(1_000_000), "mtp.rope_theta 1000000 is not supported"),
+    ]
+}
+
+#[test]
+fn each_single_value_key_rejects_another_value_by_name() {
+    for (k, x, msg) in single_value_faults() {
+        let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+        set_text(&mut v, k, x);
+        let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+        assert!(err.starts_with(msg), "{k}: {err}");
+        let r = gaps_of(&v);
+        let rejected: Vec<_> = r.gaps.iter().filter(|g| g.kind == GapKind::Rejected).collect();
+        assert_eq!(rejected.len(), 1, "{k}: {:?}", r.gaps);
+        assert_eq!((rejected[0].path.as_str(), &rejected[0].reason), (format!("text_config.{k}").as_str(), &err), "{k}");
+        assert!(r.paths(GapKind::Unread).is_empty(), "{k}: {:?}", r.paths(GapKind::Unread));
+    }
+    // All seven at once: the report lists every one, not only parsing's first.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    for (k, x, _) in single_value_faults() {
+        set_text(&mut v, k, x);
+    }
+    let want: Vec<String> = single_value_faults().iter().map(|f| format!("text_config.{}", f.0)).collect();
+    let mut got = gaps_of(&v).paths(GapKind::Rejected).into_iter().map(String::from).collect::<Vec<_>>();
+    got.sort();
+    let mut want_sorted = want.clone();
+    want_sorted.sort();
+    assert_eq!(got, want_sorted);
+}
+
+#[test]
+fn single_value_keys_may_be_absent_where_the_default_is_the_implemented_value() {
+    // Every one but mamba_ssm_dtype, whose absent default (the model dtype) is not float32: that
+    // one is in the required-field test above.
+    for k in ["hidden_act", "mtp_use_dedicated_embeddings", "mtp.hybrid", "mtp.layer_types", "mtp.mtp_use_hidden_state_from_layer", "mtp.rope_theta"] {
+        let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+        match k.split_once('.') {
+            Some((obj, key)) => { v["text_config"][obj].as_object_mut().unwrap().remove(key); }
+            None => { v["text_config"].as_object_mut().unwrap().remove(k); }
+        }
+        let s = ModelSpec::from_json(&v.to_string(), None).unwrap_or_else(|e| panic!("{k}: {e:#}"));
+        assert_eq!(s.hybrid.as_ref().unwrap().mtp_layers, 1, "{k}");
+        assert!(gaps_of(&v).paths(GapKind::Rejected).is_empty(), "{k}");
+    }
+}
+
+#[test]
+fn mtp_layer_types_must_name_each_mtp_layer_once() {
+    // One MTP layer: two entries disagree with the count even when both are full_attention.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    set_text(&mut v, "mtp.layer_types", json!(["full_attention", "full_attention"]));
+    let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+    assert!(err.starts_with("mtp.layer_types [\"full_attention\", \"full_attention\"] is not supported: each of the 1 MTP layer(s)"), "{err}");
+}
+
+#[test]
+fn mtp_rope_theta_follows_the_models_own() {
+    // The MTP layer's base must match wherever the model's comes from: here rope_parameters'.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    set_text(&mut v, "rope_parameters.rope_theta", json!(1_000_000));
+    let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+    assert!(err.contains("mtp.rope_theta 10000000 is not supported: the MTP layer rotates with the model's rope_theta 1000000"), "{err}");
+    set_text(&mut v, "mtp.rope_theta", json!(1_000_000));
+    assert!(ModelSpec::from_json(&v.to_string(), None).is_ok());
 }
