@@ -131,9 +131,11 @@ pub fn e4m3_to_s0e5m3(b: u8) -> Result<u8> {
 
 /// Whether an S0E5M3 byte came from a normal E4M3 scale. A normal E4M3 byte (0x08..=0x7e) becomes
 /// 0x48..=0xbe; zero stays 0 and a subnormal renormalizes to 0x30..=0x47. Only from a normal one is
-/// the E4M3 byte the S0E5M3 byte minus 0x40, which the grouped prefill GEMMs rely on.
+/// the E4M3 byte the S0E5M3 byte minus 0x40, which the grouped prefill GEMMs rely on. No E4M3 scale
+/// becomes 0xbf..=0xff, and the kernels' subtraction would turn 0xbf into 0x7f, E4M3's NaN
+/// (codex-review fp:6620304c087c), so those bytes are not normal either.
 pub fn s0e5m3_is_normal(b: u8) -> bool {
-    b >= 0x48
+    (0x48..=0xbe).contains(&b)
 }
 
 /// Rewrites `[n, k/16]` E4M3 scales as `(k/16, n)` S0E5M3 bytes.
