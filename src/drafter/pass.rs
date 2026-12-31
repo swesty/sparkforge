@@ -193,7 +193,8 @@ impl<'a> Pass<'a> {
 
     /// Runs a block whose anchor is at position `position` (both read on the device, from `anchor`
     /// and `position`) and leaves its drafts in `drafts`. If the position on the device is outside the
-    /// model's, the cache stays as it was and the drafts mean nothing.
+    /// model's, no kernel reads or writes the cache; if the anchor is outside the vocabulary, none reads a
+    /// token table for it. The drafts then mean nothing, but are still tokens.
     pub fn draft(&self, shape: BlockShape, position: u32) -> Result<Vec<Launch>> {
         let BlockShape { rows, drafts } = BlockShape::new(shape.drafts, Some(shape.rows))?;
         self.positions(position, rows)?;

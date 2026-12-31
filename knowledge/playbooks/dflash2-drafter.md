@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: DFlash2 block drafter (Flash Next)
 
-Last checked: 2026-12-29 (sparkforge `353645b` plus SHA-884's drafter; published work looked up 2026-12-28, from
+Last checked: 2026-12-30 (sparkforge `7fc8566` plus SHA-1483's guards; published work looked up 2026-12-28, from
 2025-01-01). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
 
@@ -101,6 +101,7 @@ probes:SHA-884-dflash2-reference/README.md).
 | Attention's scores and weighted sums on the tensor cores (`mma.sync m16n8k16`), same tiles, masks and splits, 133 registers and still three blocks per SM | adopted from 7 rows. At 8 the whole pass is 137 ± 25 and 142 ± 21 µs faster in two runs; at 7, 72 ± 23 in one and 13 ± 10 in the other. No gain below (+14 ± 12 and +3 ± 9 at 5). Alone, µs a layer at 2 / 5 / 7 / 8 rows: 59.4 / 64.6 / 69.9 / 75.7 against 49.5 / 53.8 / 69.4 / 86.4 on CUDA cores: it starts about 10 µs higher and grows less with rows | measured: probes:runs/2026-12-29-SHA-884-pass-pairs-2, `…-pass-pairs-3`, `…-drafter-attn-pair` |
 | One packed K/V matrix for the five layers' context instead of five GEMVs | adopted from vLLM, 218.2 µs at 5 rows; five separate GEMVs were not timed | measured: probes:runs/2026-12-29-SHA-884-drafter-plain-inputs-bench-2; code |
 | Inputs written by the pass as `const T* __restrict__` | removed; only weights keep it. nvcc 13.0 moved one load above the PDL wait (`*start` in `dflash_attn_m2`, which no kernel of the pass writes); NVRTC moved none in the same source. With plain pointers neither moves any, and the pass is no slower: +11 ± 7 µs at 5 rows and +5 ± 9 at 8 with `__restrict__` put back | measured: probes:SHA-884-pass-order/README.md, probes:runs/2026-12-29-SHA-884-pass-pairs-4 |
+| Guards on what the kernels read from device memory: no table row for an anchor outside the vocabulary, no attention at a position the model lacks, and values hidden from a row left out instead of multiplied by 0 | adopted, no measurable cost. The kernels before them were 38 ± 10 µs a pass faster at 6 rows at most, where the same source compiled again was 34 ± 18 faster; at the other sizes 20 ± 15 at most. Attention takes 101 to 150 registers instead of 96 to 146, still three blocks per SM and no spills | measured: probes:runs/2026-12-30-SHA-1483-pass-pairs-2 |
 
 ## Published, not yet tried on GB10
 
@@ -127,6 +128,10 @@ probes:SHA-884-dflash2-reference/README.md).
 - **Do not trust a pass difference under about 60 µs.** The same kernels compiled twice differed by up to 60 ± 12 µs a pass, which
   the standard error of the pairs does not show (measured: probes:runs/2026-12-29-SHA-884-pass-pairs-4). Tiles against whole rows
   (46 to 71 µs) and the tensor cores at 7 rows (13 to 72) are therefore not settled; the other choices are well above it.
+- **Hide a value by leaving it out, not with a weight of 0.** NaN times 0 is NaN. Only the first rows - 1 positions of the window
+  are hidden from some rows and seen by others, so both attention kernels add those in a loop of their own (code: `ATTN` and
+  `ATTN_MMA` in `src/drafter/codegen.rs`). With the weights of 0 put back, `verify --drafter` fails at every block size
+  (measured: probes:runs/2026-12-30-SHA-1483-mutant-zero-weights).
 - **`verify --drafter` also runs each round overlapped and compares every buffer with the same launches one at a time.** A kernel
   made to read its input before waiting failed only that check, at all seven block sizes (measured:
   probes:runs/2026-12-29-SHA-884-mutant-early-read).
