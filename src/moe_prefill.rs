@@ -1316,7 +1316,8 @@ pub fn down_expert_bytes(hidden: u32, inter: u32) -> u64 {
 /// Copies of the expert table a timed stage rotates over so that no launch reads expert bytes
 /// that the previous 3 x L2 bytes of reads could have left in L2, whatever order each launch's
 /// blocks run in. `launches` is one step of the rotation: the expert bytes each launch of the stage
-/// reads from one copy, all distinct. Launch n reads copy n mod c.
+/// reads from one copy, all distinct. Step n, every launch of the stage, reads copy n mod c, as the
+/// bench binds one copy per timed iteration (codex-review fp:1140edae93e1).
 ///
 /// The blocks of one launch have no fixed order, so a launch may read an expert slice last and the
 /// same launch on the same copy, c steps later, read it first. Between those two reads only the
@@ -2253,7 +2254,8 @@ pub const SCALE_UNDERFLOW: f64 = 1.0 / 1024.0;
 /// an exponent boundary too: codex-review fp:1a794cd8e363); a block that is not counts as an
 /// infinite excess.
 ///
-/// A block of scale byte 0 holds only zero codes, or its excess is infinite, and a reference there
+/// A block of scale byte 0 holds only zero codes, whichever columns `cols` samples, or the excess
+/// is infinite (codex-review fp:5bc270d33879), and a reference there
 /// is compared with the largest value whose block the quantizer rounds to scale 0,
 /// 6 x [`SCALE_UNDERFLOW`] x `input_scale` (codex-review fp:fec323f76ad2).
 pub fn intermediate_excess(stored: &[u8], inter: usize, input_scale: f32, cols: &[usize], refs: &[f64]) -> f64 {
@@ -2293,18 +2295,19 @@ pub fn intermediate_excess_counted(stored: &[u8], inter: usize, input_scale: f32
             }
         }
     }
+    // The quantizer stores scale 0 only for a block whose scale rounds to E4M3 zero, and writes
+    // zero codes there (`fp4::quantize_block`, the kernels' `mp_quant16`). The code ranges below
+    // would give such a block [0, 0], or [0, inf) for code 7 (codex-review fp:fec323f76ad2), so it
+    // is held to that rule instead: every code of every such block, sampled column or not
+    // (codex-review fp:5bc270d33879).
+    if scales.iter().zip(codes.chunks_exact(8)).any(|(&s, c)| s == 0 && c.iter().any(|&b| b != 0)) {
+        return (f64::INFINITY, 0);
+    }
     let mut saturated = 0;
     let worst = cols.iter().zip(refs).map(|(&c, &r)| {
         let code = (codes[c / 2] >> (4 * (c & 1))) & 15;
         let byte = scales[c / 16];
         if byte == 0 {
-            // The quantizer stores scale 0 only for a block whose scale rounds to E4M3 zero, and
-            // writes zero codes there (`fp4::quantize_block`, the kernels' `mp_quant16`). The code
-            // ranges below would give such a block [0, 0], or [0, inf) for code 7 (codex-review
-            // fp:fec323f76ad2), so it is held to that rule instead.
-            if code != 0 {
-                return f64::INFINITY;
-            }
             let limit = 6.0 * SCALE_UNDERFLOW * f64::from(input_scale);
             return if r.abs() > limit { r.abs() - limit } else { 0.0 };
         }

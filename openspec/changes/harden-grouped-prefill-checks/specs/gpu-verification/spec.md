@@ -22,7 +22,7 @@ The quantizer stores scale byte 0 only for a block whose scale, amax / 6 / `inpu
 
 #### Scenario: Blocks of scale zero
 - **WHEN** at `input_scale` 1 a block of [0.012, 0, ...] is stored with scale byte 0 and code 7, and a block of [0.003, 0, ...] with scale byte 0 and zero codes, as the quantizer stores it
-- **THEN** the first fails, whatever columns are checked, and the second passes
+- **THEN** the first fails, whatever columns are checked, even when code 7 is in a column that is not checked, and the second passes
 
 ## MODIFIED Requirements
 
@@ -38,7 +38,7 @@ With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up`,
 - **THEN** it prints the 16K chunk's per-layer ms beside its weight floor, and `gate_up` and `down` TFLOP/s on separate rows
 
 #### Scenario: Experts not reread from L2
-- **WHEN** a timed stage runs, its launch n reading copy n mod c of the expert table
+- **WHEN** a timed stage runs, every launch of its iteration n reading copy n mod c of the expert table
 - **THEN** c is the fewest copies for which, in every timed stage (`gate_up` alone; `down` alone, one launch per N group; and `gate_up` then `down`), the launches between two runs of one launch on one copy read at least 3 x L2 bytes of expert weights and scales, c x the stage's bytes less that launch's own, since a launch's blocks have no fixed order and may read one expert last in one run and first in the next
 
 #### Scenario: 82 experts

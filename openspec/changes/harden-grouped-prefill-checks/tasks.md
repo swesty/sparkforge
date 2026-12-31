@@ -12,12 +12,12 @@
 ## 3. Scale-zero blocks in the gate_up check (fp:fec323f76ad2)
 
 - [x] 3.1 `intermediate_excess_counted` requires zero codes in a block of scale byte 0 and compares its references with 6 x 2^-10 x `input_scale`
-- [x] 3.2 Test: the review's two blocks, with whole and partial columns
+- [x] 3.2 Test: the review's two blocks, with whole and partial columns, and code 7 in a column that is not sampled (fp:5bc270d33879)
 
 ## 4. Bench rotation for any block order (fp:c59c0b7bd307)
 
 - [x] 4.1 `bench_stage_copies` takes the plan and counts copies per timed stage from its launches (`bench_stages`, `order_free_copies`); `MoePrefillPlan::down_groups` names the N groups
-- [x] 4.2 Test: a launch-by-launch simulation at 4K and 16K for 1 to 512 experts, where only the launches between two runs of one launch count, and the review's 83-expert case under the old count
+- [x] 4.2 Test: at 4K and 16K, a slice-by-slice simulation for 1, 10, 82, 83, 200, 436 and 512 experts and a launch-by-launch one for every count from 1 to 512, where each timed iteration reads one copy (fp:1140edae93e1) and only the launches between two runs of one launch count, and the review's 83-expert case under the old count (fp:880c2e7daeeb)
 
 ## 5. Launchable layers (fp:f8864aaf1bf1)
 

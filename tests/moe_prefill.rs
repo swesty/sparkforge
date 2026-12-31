@@ -1291,6 +1291,8 @@ fn a_block_of_scale_zero_is_held_to_the_quantizers_underflow_rule() {
     assert_eq!(intermediate_excess(&row(0x07), i, 1.0, &cols[..1], &refs(0.012)[..1]), f64::INFINITY);
     assert_eq!(intermediate_excess(&row(0x00), i, 1.0, &cols, &refs(0.003)), 0.0);
     assert_eq!(intermediate_excess(&row(0x00), i, 1.0, &cols[..1], &refs(0.003)[..1]), 0.0);
+    // fp:5bc270d33879: code 7 in column 1 fails although only column 0, a zero, is sampled.
+    assert_eq!(intermediate_excess(&row(0x70), i, 1.0, &cols[..1], &refs(0.0)[..1]), f64::INFINITY);
     // The quantizer itself gives [0.003, 0, ...] scale 0 and zero codes.
     assert_eq!(quantize_rows_f32(&refs(0.003).iter().map(|&v| v as f32).collect::<Vec<_>>(), i, 1.0), row(0x00));
     // A value past the underflow limit, stored as zero, is that far outside.
@@ -1321,6 +1323,13 @@ fn least_between(step: &[Vec<(u32, u64)>], copies: usize) -> u64 {
     }).min().unwrap()
 }
 
+/// [`least_between`] for launches of distinct slices, given as each launch's bytes on one copy: the
+/// launches strictly between run n and run n + copies x launches, summed one by one.
+fn walked_between(step: &[u64], copies: usize) -> u64 {
+    let l = step.len();
+    (0..copies * l).map(|n| (n + 1..n + copies * l).map(|m| step[m % l]).sum::<u64>()).min().unwrap()
+}
+
 /// fp:c59c0b7bd307: the grouped bench's copies keep 3 x L2 of other reads between two reads of any
 /// expert byte for every launch order, in each timed stage, counted from the launches themselves.
 #[test]
@@ -1342,6 +1351,17 @@ fn the_grouped_bench_rotation_holds_for_any_block_order() {
                 assert!(least_between(step, c) >= 3 * l2, "{tokens} tokens, {touched} experts, {name}: {c} copies");
             }
             assert!(c == 1 || stages.iter().any(|s| least_between(s, c - 1) < 3 * l2), "{tokens} tokens, {touched} experts: {c} is not the least");
+        }
+        // Every count from 1 to all experts, so each step of the ceiling division is crossed
+        // (codex-review fp:880c2e7daeeb): the slices of one launch on one copy are distinct, so the
+        // bytes between two runs are the sum over the launches between them, walked one by one.
+        for touched in 1..=p.experts {
+            let gate_up = 2 * u64::from(touched) * d;
+            let down = u64::from(touched) * d / u64::from(groups);
+            let stages = [vec![gate_up], vec![down; groups as usize], std::iter::once(gate_up).chain(std::iter::repeat_n(down, groups as usize)).collect()];
+            let c = bench_stage_copies(&p, touched as usize, l2);
+            assert!(stages.iter().all(|s| walked_between(s, c) >= 3 * l2), "{tokens} tokens, {touched} experts: {c} copies");
+            assert!(c == 1 || stages.iter().any(|s| walked_between(s, c - 1) < 3 * l2), "{tokens} tokens, {touched} experts: {c} is not the least");
         }
     }
     // The review's case: 83 experts at 4,096 tokens. The old count, one copy when a launch's
