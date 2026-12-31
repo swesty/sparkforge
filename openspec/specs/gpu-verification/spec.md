@@ -803,7 +803,7 @@ In a `gate_up` block whose scale saturated at 448, the check SHALL compare a ref
 
 ### Requirement: The grouped prefill bench reports per-layer time against its floor
 
-With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up` and the atomic `down` path on each chunk, reading the experts from DRAM. It SHALL report:
+With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up`, the atomic `down` path, and the ordered `down` with its combine on each chunk, reading the experts from DRAM. It SHALL report:
 - per-layer ms;
 - the layer's weight floor: the touched experts' weight and scale bytes over the target's measured DRAM bandwidth;
 - TFLOP/s for `gate_up` and for `down` separately, from routed rows (padding not counted), against the 498 TFLOP/s peak.
@@ -823,6 +823,10 @@ With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up` 
 #### Scenario: Ten experts
 - **WHEN** every token routes to the same ten Flash Next experts (`down` reads 9,216,000 bytes a launch)
 - **THEN** the bench rotates over 9 copies: between two reads of one expert in one copy, a stage reads the rest of that launch, 8 whole launches and the start of the next, 9 launches' bytes less that expert's (`down`: 82,944,000 - 921,600 bytes), so `gate_up`, `down` and the whole layer each read at least 3 x 24 MiB there
+
+#### Scenario: Cost of a fixed order
+- **WHEN** the bench runs on a chunk
+- **THEN** a row gives the time of the ordered `down` with its combine and its ratio to the atomic `down`, and the per-layer ms stays the atomic path's
 
 ### Requirement: Width variants are checked against f64
 
@@ -1845,6 +1849,18 @@ the two alternating, before either is the default.
 #### Scenario: Two draft heads
 - **WHEN** the 4-bit draft head is compared with the full one at k = 4
 - **THEN** the record holds tok/s, tokens per round and per-position acceptance for both
+
+### Requirement: A prompt chunk repeats exactly when the experts' rows are added in a fixed order
+
+A GPU test SHALL run the same prompt chunk repeatedly on a random model with its routed experts on, in the atomic and in the ordered combine mode. In the ordered mode every run SHALL leave the same bits in the logits, the decode state, the position and the token history. For runs that differ, the test SHALL print the first MoE stage whose rows differ and whether its input already did. The engine SHALL use the atomic mode unless a caller picks the other.
+
+#### Scenario: Fixed order
+- **WHEN** prompts of 100, 1,024 and 4,096 tokens run ten times each in the ordered mode, captured as a graph and launched stage by stage
+- **THEN** every run leaves the bits that the first one did
+
+#### Scenario: Order of finishing
+- **WHEN** a run in the atomic mode leaves other bits than the first
+- **THEN** the test prints the first MoE stage whose input or output rows differ, and does not fail
 
 ### Requirement: MXFP8 output forms are checked byte for byte
 
