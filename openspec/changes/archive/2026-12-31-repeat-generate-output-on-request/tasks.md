@@ -1,7 +1,7 @@
 ## 1. Code
 
 - [x] 1.1 The prompt chunk plan carries the order of addition and counts its memory
-- [x] 1.2 `generate --repeatable`, with and without `--mtp`, and its refusals
+- [x] 1.2 `generate --repeatable`, with or without `--mtp` or `--drafter`, and its refusals
 - [x] 1.3 A GPU test that repeats speculative runs bit for bit and runs the command in separate processes
 
 ## 2. GB10 (spark-5)

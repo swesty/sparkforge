@@ -544,7 +544,22 @@ mod device {
         ///
         /// As for [`ChunkRunner::ingest`], and `after` must not write memory that the chunks use.
         pub unsafe fn ingest_with(
+            &mut self, prompt: &[u32], gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>,
+            after: impl FnMut(&Self, Range<usize>) -> Result<()>,
+        ) -> Result<()> {
+            // SAFETY: the caller's.
+            unsafe { self.ingest_staged(prompt, gather, |_, _, _| Ok(()), after) }
+        }
+
+        /// [`ChunkRunner::ingest_with`], also calling `staged` with a chunk's positions once each of its stages is
+        /// recorded, as [`ChunkRunner::run_with`] does.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::ingest_with`] and [`ChunkRunner::run_with`].
+        pub unsafe fn ingest_staged(
             &mut self, prompt: &[u32], mut gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>,
+            mut staged: impl FnMut(&Range<usize>, Stage, &ChunkBuffers<'_>) -> Result<()>,
             mut after: impl FnMut(&Self, Range<usize>) -> Result<()>,
         ) -> Result<()> {
             let chunks = chunks(prompt.len(), self.buffers.chunk.tokens() as usize)?;
@@ -557,7 +572,9 @@ mod device {
                     gather(chunk.clone(), rows)?;
                 }
                 // SAFETY: the caller's, and the chunks before this one left the state of `chunk.start` positions.
-                unsafe { self.run(&prompt[chunk.clone()], u32::try_from(chunk.start)?, rows, chunk.end == prompt.len())? };
+                unsafe {
+                    self.run_with(&prompt[chunk.clone()], u32::try_from(chunk.start)?, rows, chunk.end == prompt.len(), |stage, buffers| staged(&chunk, stage, buffers))?
+                };
                 after(self, chunk)?;
             }
             Ok(())

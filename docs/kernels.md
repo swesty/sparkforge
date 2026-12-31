@@ -24,7 +24,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | Gated DeltaNet recurrence (+ conv1d epilogue) | 30.6–31.0 µs, 204 GB/s (27.6–28.4 before SHA-1341's bench change) | 35 µs | PR #38, #43, #49, #55 (SHA-770) | none: its 303 GB/s in the trace is L2-resident state |
 | QSA indexer (`qsa_index_prep`, `qsa_index_select`) | select 152 µs at 262K context (keys from DRAM); 12.7 µs at 2,051 | – | PR #32 and follow-ups (SHA-771) | none open |
 | QSA sparse attention | 16.4 µs per launch (verify, merged head; 14.4 before the review fixes, one run each, cause of the difference unresolved); 32.6 µs added per launch in the graph at 4K, 0.39 ms per step; the MTP verify pass's 5 rows in one launch, 43.1 µs per layer against 178.1 µs for 5 launches | at most 1 ms per step | SHA-1315 (tensor cores), after PR #82 (SHA-915) | open: why the graph time is above the step-like probe's 23.9 µs (`knowledge/playbooks/qsa-attention.md`, Open questions) |
-| DFlash2 drafter (`dflash_*`, not yet called by the engine) | with the 4-bit draft head, whole pass 5.94 ms at 5 block rows (236 GB/s), 5.83 at 2 and 6.34 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | the engine side of SHA-884: taps, `generate --drafter`, draft count (`knowledge/playbooks/dflash2-drafter.md`) |
+| DFlash2 drafter (`dflash_*`; runs in `generate --drafter`) | with the 4-bit draft head, whole pass 5.94 ms at 5 block rows (236 GB/s), 5.83 at 2 and 6.34 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | choosing the draft count during a run, SHA-1545 (`knowledge/playbooks/dflash2-drafter.md`) |
 | MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
@@ -389,7 +389,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   (`knowledge/playbooks/ple.md`).
   `engine::chunk::ChunkRunner` calls it.
 - `ple_prefill_rows` — a prompt chunk's PLE rows copied on the GPU from the resident table (SHA-1458), with the host
-  `PleHash`'s hash and `ple_prefill_gather`'s layout, for `generate --ple resident` and `--mtp` prompts. 16,384 tokens:
+  `PleHash`'s hash and `ple_prefill_gather`'s layout, for `generate --ple resident`, `--mtp` and `--drafter` prompts. 16,384 tokens:
   144 µs on a 0.7 MB synthetic table that stays in L2 (probes `runs/2026-12-31-SHA-1458-verify-bench`, spark-5, `7d9d957`);
   in a real prefill its time is inside the chunk's. The cold prose prompt took 2,605 and 2,685 ms with it, 2,811 to 2,815 on disk.
 

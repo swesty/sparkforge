@@ -2,10 +2,10 @@
 
 ### Requirement: Generate can repeat its output exactly
 
-With `--repeatable`, runs of the same build, prompt and options on one machine SHALL give the same output ids, above temperature 0 with the same `--seed`. `generate` SHALL then add the routed experts' rows of every prompt chunk in a fixed order, with and without `--mtp`. Without the option it SHALL keep the faster order, whose output can differ between runs.
+With `--repeatable`, runs of the same build, prompt and options on one machine SHALL give the same output ids, above temperature 0 with the same `--seed`. `generate` SHALL then add the routed experts' rows of every prompt chunk in a fixed order, with or without `--mtp` or `--drafter`. Without the option it SHALL keep the faster order, whose output can differ between runs.
 
 #### Scenario: Same prompt twice
-- **WHEN** `generate --repeatable` runs a chunked prompt twice in separate processes with the same options, greedy, sampled with one seed, or with `--mtp`
+- **WHEN** `generate --repeatable` runs a chunked prompt twice in separate processes with the same options, greedy, sampled with one seed, or with `--mtp` or `--drafter`
 - **THEN** both runs print the same output ids
 
 ### Requirement: The repeatable option is admitted and refused before the load

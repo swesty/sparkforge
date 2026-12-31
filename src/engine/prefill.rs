@@ -33,7 +33,8 @@ pub struct ChunkPlan {
     /// Bytes of the low-rank rows before the injections of a mixer's `down` value.
     lowrank_bytes: u64,
     values: Arena,
-    moe_scratch: u64,
+    /// Bytes with the routed rows added atomically, and in a fixed order.
+    moe_scratch: [u64; 2],
     combine: Combine,
     missing: BTreeMap<&'static str, BTreeSet<&'static str>>,
 }
@@ -129,7 +130,7 @@ impl ChunkPlan {
             tokens,
             lowrank_bytes: u64::from(tokens) * u64::from(hybrid.hc.lowrank) * 2,
             values: Arena::overlay(&lifetimes)?,
-            moe_scratch: moe_prefill::scratch_bytes(layer, grouped, Combine::Atomic),
+            moe_scratch: [Combine::Atomic, Combine::Ordered].map(|mode| moe_prefill::scratch_bytes(layer, grouped, mode)),
             combine: Combine::Atomic,
             missing,
         })
@@ -137,12 +138,9 @@ impl ChunkPlan {
 
     /// The same chunks with the routed experts' rows added as `mode` says ([`Combine::Atomic`] unless this is called).
     /// [`Combine::Ordered`] leaves the same bits in every run, and its F32 rows count in [`ChunkPlan::moe_scratch`].
-    pub fn with_combine(mut self, program: &DecodeProgram<'_>, mode: Combine) -> Result<Self> {
-        let layer = program.plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
-        let grouped = program.plan.moe_prefill.as_ref().context("a prompt chunk needs a grouped MoE prefill plan")?;
-        self.moe_scratch = moe_prefill::scratch_bytes(layer, grouped, mode);
+    pub fn with_combine(mut self, mode: Combine) -> Self {
         self.combine = mode;
-        Ok(self)
+        self
     }
 
     /// How a [`super::chunk::ChunkRunner`] made for this plan adds the routed experts' rows.
@@ -173,13 +171,13 @@ impl ChunkPlan {
 
     /// Bytes of the MoE layer's scratch, one set for all layers.
     pub fn moe_scratch(&self) -> u64 {
-        self.moe_scratch
+        self.moe_scratch[usize::from(self.combine == Combine::Ordered)]
     }
 
     /// GPU bytes a chunk needs beyond the decode arena: the values and the MoE layer's scratch. Scratch
     /// of the missing kernels is not in it.
     pub fn bytes(&self) -> Result<u64> {
-        self.values.bytes().checked_add(self.moe_scratch).context("prompt chunk memory overflows")
+        self.values.bytes().checked_add(self.moe_scratch()).context("prompt chunk memory overflows")
     }
 
     /// Stages with no chunk kernel, each with the decode state its kernel must leave as

@@ -33,7 +33,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 | sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | – / **2.63 s** / – (prompt chunks, SHA-1361) |
 
 - **Answers can differ from run to run, even at temperature 0.** The default prompt path trades exact repeatability for speed. Pass
-  `--repeatable` to `generate` for the same output every time from the same build, machine, prompt and options. It adds
+  `--repeatable` to `generate` for the same output every time from the same build, machine, prompt and options (above temperature 0, also the same `--seed`). It adds
   0.64 s to a 16K prompt (2.63 to 3.27 s) and takes 1.68 GB more memory; decode speed is the same. On the real checkpoint 30 of 30 questions
   got the same answer twice with it, and 16 of 30 without (SHA-1546).
 - **Decode** runs at 31.5–31.8 tok/s at 4K (31.5–31.8 ms a step), 11–12% faster than vLLM without speculation and 26–27%
@@ -60,14 +60,15 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
   Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
   seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
-- **Speculative decoding** (SHA-775, SHA-1484, SHA-1432, SHA-1493): on the fleet's 8 A/B prompts, with the prompt fed token by token,
-  `generate --mtp 3` decodes at 55.8 tok/s (43.0 to 68.4 by prompt) and `--mtp 4` at 55.3, with the same output ids as plain decode
-  (31.3). vLLM's native MTP k=4 does 51.6 on the same prompts at best in three sessions. Its rate includes HTTP streaming and
-  sparkforge's does not. With its DFlash2 drafter vLLM is still faster (60.6). Timed at `e8149f9`; the build before it did 53.3 and 52.4.
-  The default, prompt chunks, has not been timed on either build ([docs/performance.md](docs/performance.md), section 1).
+- **Speculative decoding** (SHA-884, SHA-775, SHA-1484, SHA-1432, SHA-1493): on the fleet's 8 A/B prompts, with the prompt fed token by
+  token, `generate --drafter` (the DFlash2 checkpoint, 5 drafts a round) decodes at **63.8 tok/s** (40.7 to 87.9 by prompt) and
+  `--mtp 3` (the checkpoint's own MTP layer) at 55.8, both with the same output ids as plain decode (31). vLLM does 60.9 with DFlash2
+  and 51.6 with its native MTP k=4, each at best over its sessions. Its rate includes HTTP streaming and sparkforge's does not, and the two engines ran on
+  different days. The gain over MTP is on code and arithmetic; on prose and chat the two are about level
+  ([docs/performance.md](docs/performance.md), section 1).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
-  (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and MTP
-  speculative decoding (SHA-775).
+  (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and
+  speculative decoding with the MTP layer (SHA-775) and with DFlash2 (SHA-884).
 
 What each kernel is, how fast it is, and what changed it: **[docs/kernels.md](docs/kernels.md)**.
 
@@ -138,6 +139,8 @@ cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp
     --steps 48 --bench-prefill 4096,16384   # Flash Next: prompt in chunks of up to 16,384 tokens; --token-by-token feeds it through the decode graph
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
     --steps 256 --mtp 3 --json spec.json   # Flash Next speculative decode: 3 MTP drafts a round, checked in one 4-row pass; tok/s and acceptance by draft position
+cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
+    --steps 256 --drafter /path/to/Qwen3.8-Flash-Next-DFlash2   # the same with 5 drafts a round from the DFlash2 checkpoint, the fastest on average
     # Llama: add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
 ( set -euo pipefail   # any failure (mktemp, request writer, engine) stops before grading
   t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
@@ -200,8 +203,8 @@ copy is 357.6 MB, against 955.5 MB for the 12-bit head. `verify --drafter` reads
 
 `verify <target config> --drafter configs/qwen3.8-flash-next-dflash2.json` checks the kernels of the DFlash2 block drafter
 against the target, and with `--bench` times its draft pass: 6.0 ms for 4 drafts with `--draft-head`.
-`verify-weights <target> --drafter <dir> --recording <dir>` compares the drafter with vLLM's recorded outputs. `generate`
-does not use the drafter yet.
+`verify-weights <target> --drafter <dir> --recording <dir>` compares the drafter with vLLM's recorded outputs.
+`generate --drafter <dir>` decodes with it (below).
 
 A prompt's HyperConnection combine and down product run in one kernel. That makes a 16,384-token prefill about 0.14 s faster,
 but it rounds at a different point than decode does. It became the default after a full accuracy benchmark (SHA-1430): on GSM8K
@@ -251,11 +254,23 @@ numbers recorded in the PR. CI has no GPU: it runs only
   - It prints the time to first token and the MTP prefill's part of it, decode tok/s over the tokens after the first,
     rounds and replays, mean tokens emitted per round, the acceptance rate at each draft position, and the output ids.
     `--json` writes the same fields: `ttft_ms`, `mtp_prefill_ms`, `decode_tokens`, `decode_secs`, `decode_tok_s`,
-    `rounds`, `replays`, `mean_emitted_per_round`, `acceptance` and `output`, beside `drafts`, `index_share`,
+    `rounds`, `replays`, `mean_emitted_per_round`, `acceptance`, `accepted_by_round` (drafts each round accepted) and `output`, beside `drafts`, `index_share`,
     `temperature`, `seed`, `prompt_tokens` and the host environment (`env`). `seed` is there only when sampling
     (temperature above 0), and `mtp_prefill_ms` only with the prompt in chunks (with `--token-by-token` the MTP
     prefill runs beside the target's steps and has no time of its own).
   - Its speed and acceptance on the fleet's 8 A/B prompts are in `docs/performance.md` section 1.
+- `generate --drafter <dir>` decodes Flash Next the same way with drafts from the DFlash2 checkpoint in `dir`
+  (`incoai/Qwen3.8-Flash-Next-DFlash2`) instead of the MTP layer (SHA-884). The two options exclude each other.
+  - `--drafts K` (1 to 7, default 5) is the drafts a round checks, and `--drafter-block ROWS` (K + 1 to 8, default 8, as trained) the rows
+    of the drafter's block. Code and arithmetic do best with 5 to 7 drafts, prose and chat with 3.
+  - Greedy output is plain decode's from the same prompt state, checked on the real checkpoint by
+    `the_checkpoints_rounds_match_plain_decode_on_gb10` (run with `--ignored`) in `tests/block_round.rs`. As with `--mtp`, two runs with the prompt in chunks can
+    differ at a near tie without `--repeatable`.
+  - Filling the drafter's cache from the prompt takes milliseconds, where the MTP prefill takes seconds on a long prompt: a
+    16,000-token prompt reached its first token in 2.8 s with `--drafter` and 7.0 to 7.2 s with `--mtp 3`, both timed when prompt chunks still
+    read their PLE rows from the SSD. They now copy them on the GPU, which has not been timed with either.
+  - `--mtp-draft-head`, `--ple`, `--token-by-token` and `--json` work as with `--mtp`. The report adds `drafter` and `block_rows`, and leaves out
+    `index_share` and `mtp_prefill_ms`. The drafter takes 1.33 GiB more memory.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`, SHA-747),
   q/k/v projection bias (Qwen2, `attention_bias: true`).
 - Ignored today: sliding-window attention (Mistral v0.1) and DeepSeek-style dense-first layers.
@@ -317,7 +332,7 @@ decode and time to first token). In order of tokens/s at stake:
 2. **Close the decode byte budget:** 12-bit storage is in (SHA-916), and so are the HyperConnection and router work (SHA-941,
    SHA-942). Open: MXFP8 wave tails (SHA-943). No version of MoE gate/up and down tried in SHA-804 was faster. A
    `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
-3. **Speculative decoding** (SHA-775) to compete with vLLM's MTP k=4 numbers.
+3. **Speculative decoding:** the MTP layer (SHA-775) and DFlash2 (SHA-884) are in. Next: choosing the number of drafts while generating (SHA-1545).
 4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364) and
    `generate` runs them: a cold 16K prompt takes 2.63 s (SHA-1361, SHA-1430, SHA-1457; vLLM: 4.70 s). Left: kernels 1.75 times as fast. Target: under 1.5 s.
 5. **Serving:** tokenizer, chat template and parsers (SHA-779), an OpenAI-compatible server (SHA-780).
