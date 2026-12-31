@@ -526,7 +526,9 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
   `verify` uses an ordered path (f32 rows summed in slot order, one BF16 rounding) that repeats bitwise. Timings under
   "Tried". The finishing order is why repeated prompts differ (measured in SHA-1477: with atomics 81 of 81 repeats differ on the small
   random model and 27 of 27 on the checkpoint, with the ordered path none; probes:SHA-1477-fixed-order-down). The ordered path takes 21.13 ms a layer at 16K
-  against 7.83 (measured: probes:runs/2026-12-31-SHA-1477-down-1 to -3, medians).
+  against 7.83 (measured: probes:runs/2026-12-31-SHA-1477-down-1 to -3, medians). `generate --repeatable` runs it (SHA-1546): a cold 16K
+  prompt takes 3.27 s in place of 2.63, 30 of 30 checkpoint answers repeat against 16 of 30, and on 120 long questions it was right on 91
+  and the atomics on 89 (measured at `0f44e72`: probes:SHA-1546-repeatable).
 - **Can `down` repeat exactly at close to the atomic path's time?** Integer adds give the same sum in any order, so atomics on a
   fixed-point accumulator would repeat (unverified, not tried on GB10). Open: a scale that neither overflows nor loses precision,
   and the L2 traffic of 4-byte elements. Decision experiment: `down` with `red.add.s32` into a `[T][H]` accumulator and one pass to

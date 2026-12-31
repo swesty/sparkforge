@@ -60,10 +60,10 @@ pub unsafe fn capture<'a>(
 }
 
 /// The device's rounds as [`run_rounds`] drives them.
-struct DeviceRounds<'r, 'g> {
-    graph: &'r mut DecodeGraph<'g>,
-    round: usize,
-    drafts: u32,
+pub(super) struct DeviceRounds<'r, 'g> {
+    pub(super) graph: &'r mut DecodeGraph<'g>,
+    pub(super) round: usize,
+    pub(super) drafts: u32,
 }
 
 impl Rounds for DeviceRounds<'_, '_> {

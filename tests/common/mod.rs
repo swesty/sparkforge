@@ -193,6 +193,38 @@ pub fn decodable_tiny_config() -> serde_json::Value {
     config
 }
 
+/// The tiny decodable config with rows the verify pass can view at 16-byte strides: a PLE of four
+/// heads of 64 (144 bytes a row: `ple_ngram_rows` needs whole 16-byte blocks) and four GDN value
+/// heads (a projection row of 1,544 values, where two give 1,028). Its indexer selects 4 groups of
+/// 4 (a budget of 16 positions), so a 40-token prompt selects among up to 9 groups and a wrong
+/// compressed key can change which positions a query attends to.
+pub fn tiny_verify_config() -> serde_json::Value {
+    let mut config = decodable_tiny_config();
+    config["text_config"]["ple_embed_dim"] = json!(256);
+    config["text_config"]["linear_num_value_heads"] = json!(4);
+    config["text_config"]["indexer_budget"] = json!(16);
+    config
+}
+
+/// [`tiny_verify_config`] at the shapes the prompt-chunk kernels take (`tests/prefill_chunk.rs`'s
+/// model), so the speculative run can also take its prompt in chunks (task 5.5).
+pub fn tiny_chunk_config() -> serde_json::Value {
+    let mut config = tiny_verify_config();
+    let text = config["text_config"].as_object_mut().unwrap();
+    for (key, value) in [
+        ("hidden_size", 512), ("moe_intermediate_size", 128), ("shared_expert_intermediate_size", 128),
+        ("linear_key_head_dim", 128), ("linear_value_head_dim", 128), ("indexer_head_dim", 128), ("hc_lowrank", 32),
+        ("vocab_size", 1024), ("eos_token_id", 0),
+        ("num_attention_heads", 12), ("num_key_value_heads", 1), ("head_dim", 256), ("indexer_n_heads", 4),
+        // The router GEMM needs whole 64s of experts.
+        ("num_experts", 64), ("num_experts_per_tok", 8),
+    ] {
+        text.insert(key.into(), json!(value));
+    }
+    text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([16, 8, 8]);
+    config
+}
+
 /// The tiny config's per-head PLE table sizes (each at least `ngram_vocab_size_base` 10): 60 rows,
 /// already a multiple of 4, in 4 shards of 15 rows.
 pub const TINY_VOCAB_SIZES: [i64; 4] = [11, 13, 17, 19];
@@ -458,4 +490,101 @@ pub fn write_hybrid(name: &str, config: &serde_json::Value, ts: &[Tensor], vocab
     out.extend(data);
     std::fs::write(d.join("model.safetensors"), out).unwrap();
     d
+}
+
+/// A DFlash2 drafter for [`tiny_chunk_config`]'s model: 2 layers, taps after layers 1 and 2, and a window of 32
+/// positions, half a prompt chunk.
+pub fn tiny_drafter_config() -> Value {
+    let mut c: Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-dflash2.json").unwrap()).unwrap();
+    for (k, v) in [("hidden_size", 512), ("intermediate_size", 512), ("num_hidden_layers", 2), ("vocab_size", 1024), ("num_target_layers", 4), ("sliding_window", 32)] {
+        c[k] = json!(v);
+    }
+    c["layer_types"] = json!(["sliding_attention", "sliding_attention"]);
+    for (k, v) in [("mask_token_id", json!(1023)), ("selector_rank", json!(16)), ("target_layer_ids", json!([1, 2]))] {
+        c["dflash_config"][k] = v;
+    }
+    c
+}
+
+/// Writes a drafter checkpoint of `config` with random values.
+pub fn random_drafter(name: &str, config: &Value) -> PathBuf {
+    let s = sparkforge::drafter::DrafterSpec::from_json(&config.to_string()).unwrap();
+    let all: std::collections::BTreeMap<_, _> = sparkforge::drafter::weights::layout(&s).into_iter().flat_map(|p| p.parts).collect();
+    let ts: Vec<Tensor> = all.into_iter().map(|(n, shape)| (n, "BF16", shape)).collect();
+    let dir = write_hybrid(name, config, &ts, &[]);
+    randomize(&dir, &ts);
+    dir
+}
+
+/// A small xorshift generator for the fixture's weights.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A BF16 of random sign, exponent -8..=-2 and mantissa: magnitudes 2^-8 to just under 2^-1,
+    /// seven exponents, so the 12-bit storage packs every matrix with no escape.
+    fn bf16(&mut self) -> u16 {
+        let r = self.next();
+        ((r & 1) << 15 | (127 - 8 + (r >> 1) % 7) << 7 | (r >> 8) & 0x7f) as u16
+    }
+
+    /// An E4M3 of random sign, exponent 1..=8 (2^-6 up to 3.75) and mantissa: never NaN.
+    fn e4m3(&mut self) -> u8 {
+        let r = self.next();
+        ((r & 1) << 7 | (1 + (r >> 1) % 8) << 3 | (r >> 8) & 7) as u8
+    }
+}
+
+/// The tiny verify checkpoint with every tensor replaced by bounded random values: BF16 weights
+/// below 1/2, MXFP8 codes scaled by 2^-6, NVFP4 codes with block scales 1/4..1 and a global scale
+/// of 1/64, F32 norms below 1/4, and the PLE table's integer metadata as written.
+pub fn random_checkpoint(name: &str) -> std::path::PathBuf {
+    random_checkpoint_of(name, tiny_verify_config())
+}
+
+/// [`random_checkpoint`] of `config`.
+pub fn random_checkpoint_of(name: &str, config: serde_json::Value) -> std::path::PathBuf {
+    let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = hybrid_tensors(&spec, "layers.1.ple", TINY_TABLE_ROWS);
+    let dir = write_hybrid(name, &config, &ts, &TINY_VOCAB_SIZES);
+    randomize(&dir, &ts);
+    dir
+}
+
+/// Replaces the tensors `ts` of the checkpoint [`write_hybrid`] wrote to `dir` with random values.
+pub fn randomize(dir: &std::path::Path, ts: &[Tensor]) {
+    let file = dir.join("model.safetensors");
+    let mut bytes = std::fs::read(&file).unwrap();
+    let header_end = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[8..header_end]).unwrap();
+    let mut rng = Rng(0x5eed_7750_0000_0001);
+    for (name, dtype, _) in ts {
+        let offsets = &header[name]["data_offsets"];
+        let start = header_end + offsets[0].as_u64().unwrap() as usize;
+        let end = header_end + offsets[1].as_u64().unwrap() as usize;
+        let values = &mut bytes[start..end];
+        match *dtype {
+            "BF16" => values.as_chunks_mut::<2>().0.iter_mut().for_each(|v| *v = rng.bf16().to_le_bytes()),
+            "F32" if name.ends_with(".input_scale") || name.ends_with("ngram_embedding.weight_scale_2") => {
+                values.copy_from_slice(&1.0f32.to_le_bytes())
+            }
+            "F32" if name.ends_with(".weight_scale_2") => values.copy_from_slice(&(1.0f32 / 64.0).to_le_bytes()),
+            "F32" => values.as_chunks_mut::<4>().0.iter_mut()
+                .for_each(|v| *v = ((rng.next() % 1024) as f32 / 4096.0 - 0.125).to_le_bytes()),
+            // NVFP4 block scales 1/4..1 (E4M3 0x28..=0x38).
+            "F8_E4M3" if name.ends_with(".weight_scale") => values.iter_mut().for_each(|v| *v = 0x28 + (rng.next() % 17) as u8),
+            "F8_E4M3" => values.iter_mut().for_each(|v| *v = rng.e4m3()),
+            // MXFP8 block scales (E8M0 2^-6); every other U8 is packed FP4 codes.
+            "U8" if name.ends_with(".weight_scale") => values.fill(121),
+            "U8" => values.iter_mut().for_each(|v| *v = rng.next() as u8),
+            _ => {}
+        }
+    }
+    std::fs::write(&file, bytes).unwrap();
 }

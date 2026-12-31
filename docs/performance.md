@@ -1,6 +1,6 @@
 # sparkforge performance: where it stands against vLLM
 
-Last updated 2026-12-30. Every number below comes from a merged PR body, a Linear ticket comment, or a
+Last updated 2026-12-31. Every number below comes from a merged PR body, a Linear ticket comment, or a
 saved run in the private `sparkforge-probes` repo (`runs/`, `SHA-<n>-*/`); the source is named next
 to each table. Nothing here was re-measured when this page was written.
 
@@ -10,9 +10,8 @@ to each table. Nothing here was re-measured when this page was written.
 
 **Conclusion.** On Qwen3.8 Flash Next at batch 1 and a 4K context, sparkforge decodes 11–12% faster than vLLM without
 speculation (31.5–31.8 tok/s against 28.33), and 26–27% slower than vLLM's production recipe, which uses speculative
-decoding (43.0). On another workload, the fleet's 8 A/B prompts, sparkforge's own MTP speculative decoding (SHA-775) decodes at
-55.8 tok/s with 3 drafts a round and 55.3 with 4, against 51.6 for vLLM's native MTP with 4 and 60.6 for vLLM with its DFlash2
-drafter. A cold 16K prompt reaches its first token in 2.63 s against vLLM's 4.70 s, 1.79× faster and 1.75 times
+decoding (43.0). On another workload, the fleet's 8 A/B prompts, sparkforge's speculative decoding is ahead of vLLM's: 63.8 tok/s with the DFlash2
+drafter (SHA-884) against 60.9, and 55.8 with the MTP layer (SHA-775) against 51.6. vLLM's rates include HTTP streaming. A cold 16K prompt reaches its first token in 2.63 s against vLLM's 4.70 s, 1.79× faster and 1.75 times
 the project's 1.5 s target.
 
 The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
@@ -71,7 +70,7 @@ with the kernels in section 5. The bar for the project is a 16K cold prefill und
 
 **The 16K prompt in chunks** (SHA-1361; spark-5, checkpoint `6909a5be`, the page cache dropped before each process, nothing else on
 the GPU or CPU; sparkforge-probes `runs/`, names after the date and ticket). Every row has the PLE table on disk (`--ple disk`,
-the default without `--mtp`) except the one marked resident (`--ple resident`, SHA-1458):
+the default without `--mtp` or `--drafter`) except the one marked resident (`--ple resident`, SHA-1458):
 
 | prompt | sparkforge | to the first token | of it reading PLE rows from the SSD | runs |
 |---|---|---|---|---|
@@ -115,6 +114,14 @@ A node-level trace of the prose prompt at `f0842da` (`ckpt-16k-prose-nsys`; one 
 
 - **Conclusion:** the 1.5 s target needs kernels about twice as fast. Better scheduling cannot help, because some kernel runs for
   all but 0.1 ms of the 2,909 ms in that trace.
+- **What `--repeatable` costs** (SHA-1546, `0f44e72`, the harness prompt at 16,384 tokens, cold, the PLE table on disk, alternating pairs in one
+  session): 3,271, 3,274 and 3,282 ms to the first token against 2,634 and 2,636, so 0.64 s, and decode stays at 30.7 to 30.8 tok/s against 30.6 and 30.9.
+  The third default run (2,635 ms) had a CPU reading of 1.0 core from another process, so it is not cited. Asked twice, 30 of 30 questions gave
+  the same tokens, against 16 of 30 by default, and `--mtp 4` gave the same 64 tokens twice.
+- **Its answers are as good as the default's, as far as tested.** Two of those 30 ran to the 1,024-token limit with it and none by default, so 120 other
+  long questions were asked in both modes, with the rule fixed first: 0 cut off in either, 91 right with it and 89 by default. One of the two
+  also reached 858 and 1,008 tokens in two of five default runs. The other, a loop on one number, did not come back in five default runs and is unexplained;
+  on its prompt every MoE layer matches decode's kernels with the same rounding (probes:SHA-1546-repeatable, runs `2026-12-31-SHA-1546-*`).
 - **PLE rows stay on the SSD by default.** The read costs at most 0.22 s. `--ple resident` saves it (SHA-1458: 2,605 and 2,685 ms
   against 2,811 to 2,815 on disk) but takes 26.8 GiB more memory and about 25 s more load. On disk, a prompt of one chunk waits
   for the whole read before its first kernel, though only layer 1 needs the rows; overlapping them could hide only the
@@ -150,10 +157,62 @@ nothing else on the GPU or CPU, the page cache not dropped (probes `runs/2026-12
 
 Reproducing DGPP and SGLang on spark-5 with the same harness is the last item in SHA-914's work list.
 
-### Speculative decoding on the 8 fleet A/B prompts (SHA-775, SHA-1484, SHA-1432, SHA-1493)
+### Speculative decoding with DFlash2 (SHA-884)
+
+**Conclusion.** With 5 drafts a round from the DFlash2 checkpoint, sparkforge decodes the 8 fleet A/B prompts at 63.8 tok/s: 14% faster than its own MTP
+at its best count, 2.1 times plain decode, and 5% faster than vLLM with the same drafter. The output equals plain decode's.
+
+`generate --drafter` runs one block of the drafter, checks the first K tokens it drafts in one pass of K + 1 rows, and gives the drafter
+the hidden states of the rows it kept. Everything here is greedy, 384 output tokens a prompt, on spark-5 (driver 580.178.04, CUDA 13.0.88) on
+2026-12-31 at `ba47f7f`, the 6-draft row and the full-head run at `21ee622` (same kernels), with 4-bit draft heads. The draft counts were compared in one process a shape, where rounds and plain decode start from a copy of the same prompt state (test
+`the_checkpoints_rounds_match_plain_decode_on_gb10`; probes `SHA-884-generate/logs` and `logs-2`).
+
+| drafts, block rows | tok/s, mean of 8 prompts (range) | ms a round, pooled | tokens a round, pooled | acceptance by draft position |
+|---|---|---|---|---|
+| 3, 8 | 59.07 (43.8 to 71.4) | 50.0 | 2.83 | 0.796 / 0.596 / 0.442 |
+| 4, 5 | 62.17 (42.5 to 79.6) | 53.3 | 3.07 | 0.769 / 0.568 / 0.409 / 0.325 |
+| 4, 8 | 62.38 (42.9 to 80.3) | 53.6 | 3.11 | 0.783 / 0.579 / 0.417 / 0.329 |
+| **5, 8 (the default)** | **63.78** (40.7 to 87.9) | 57.3 | 3.31 | 0.775 / 0.564 / 0.400 / 0.311 / 0.256 |
+| 6, 8 | 63.36 (37.9 to 89.4) | 61.4 | 3.44 | 0.771 / 0.552 / 0.382 / 0.297 / 0.240 / 0.193 |
+| 7, 8 | 61.74 (35.8 to 85.8) | 65.1 | 3.49 | 0.765 / 0.539 / 0.367 / 0.274 / 0.226 / 0.180 / 0.139 |
+| vLLM + b12x, 7 drafts, two sessions | 60.55 and 60.91 | – | 3.62 and 3.60 | – |
+| plain decode, same runs | 31.0 | – | – | – |
+
+- **Direct observation:** every output equals plain decode's: 8 prompts at all six shapes, and at 5 and 7 drafts also code, arithmetic and prose
+  prompts of 4,000 and 16,000 tokens.
+- **Direct observation:** the best count depends on the text. Code and arithmetic do best with 5 to 7 drafts, the four prose and chat prompts with
+  3. The best count for each prompt after the fact gives 66.6 tok/s, 4% more than 5 everywhere; choosing it during a run is SHA-1545.
+- **Direct observation:** 8 block rows against 5, at 4 drafts, keep 1% more tokens a round and take 0.35 ms longer, so the speeds are level.
+- **The drafter accepts what it does in vLLM.** At 7 drafts with the full `lm_head` for drafts, as vLLM has it, the 8 prompts take 869 rounds; vLLM's four passes
+  over them took 826, 845, 867 and 876 (its text differs from pass to pass). By prompt, three are 1 to 4 rounds above vLLM's four and none is below, which four passes a prompt are too few to
+  tell from chance. The check is `best.py acceptance` in probes `SHA-884-generate`.
+- **The 4-bit draft head costs 1% of that and is still faster:** 878 rounds instead of 869, at 65.3 ms instead of 67.8, so 61.6 against 60.2 tok/s.
+- **On the 8 short prompts** DFlash2 is faster than MTP on 6, and MTP on one prose and one chat prompt.
+- **At long contexts** (table below) DFlash2 is far ahead on code and arithmetic and level on prose. Two `generate` runs of a long prompt do not give the same text (see the
+  caveat at the end of this section), so a difference of a few tok/s there is not a finding.
+- **Time to first token:** 2.8 s with DFlash2 and 7.0 to 7.2 s with MTP at 16,000 tokens, because the MTP layer has to run over the whole prompt and DFlash2 only takes its last 2,048
+  positions. Both were timed when prompt chunks still read their PLE rows from the SSD. Since SHA-1458 they copy them on the GPU, not yet timed with either.
+- **Memory:** a run took at most 105.6 GiB of the machine's memory at 16,000 tokens and 102.6 on the short prompts, about 1 GiB more than MTP at short prompts.
+- **Limits of the comparison with vLLM:** its rate is taken at an HTTP client and sparkforge's inside the process, which favors sparkforge by an amount not
+  measured, and the two ran on different days.
+- **What the runs' records say:** all read `gpu_shared: no`, and `cpu_shared: no` except the two marked in the next table.
+
+`generate` with the prompt in chunks, 384 tokens, decode tok/s and first token (probes `runs/2026-12-31-SHA-884-gen-*`, the newest of each label). † `cpu_shared: yes`: system processes
+used 1.0 to 1.1 cores in one 5 s reading of the run, in two attempts each.
+
+| prompt | `--drafter`, 5 drafts | `--mtp 3` | plain decode |
+|---|---|---|---|
+| code, 4,000 tokens | 62.6, 0.96 s | 58.1 †, 2.01 s | 30.5 |
+| arithmetic, 4,000 | 87.5 †, 0.95 s | 62.5, 1.98 s | 30.1 |
+| prose, 4,000 | 42.0, 0.95 s | 43.0, 2.03 s | 30.5 |
+| code, 16,000 | 60.7, 2.78 s | 51.6, 7.05 s | 30.3 |
+| arithmetic, 16,000 | 86.6, 2.76 s | 61.0, 7.03 s | 31.3 |
+| prose, 16,000 | 44.8, 2.81 s | 43.8, 7.20 s | 30.4 |
+
+### Speculative decoding with the MTP layer, on the 8 fleet A/B prompts (SHA-775, SHA-1484, SHA-1432, SHA-1493)
 
 **Conclusion.** With 3 drafts a round, sparkforge's MTP is 8% faster than vLLM's native MTP k=4 on these prompts, and with the same 4 drafts
-7%. vLLM's DFlash2 drafter is 8% faster than sparkforge's best. Running the GDN recurrence once per verify pass (SHA-1493) took a 4-draft round from 61.0 to 57.9 ms.
+7%. Running the GDN recurrence once per verify pass (SHA-1493) took a 4-draft round from 61.0 to 57.9 ms.
 
 `generate --mtp K` drafts K tokens with the checkpoint's MTP layer and checks them in one pass of K + 1 rows. All rows are greedy, 384
 output tokens a prompt, sparkforge's prompt fed token by token unless the row says chunks. sparkforge ran on spark-5 (driver 580.178.04, CUDA
@@ -217,7 +276,7 @@ The rest of this section is about the `55547ff` runs and the traces behind them.
   speed to quote, and they used the full head for drafts.
 - **Direct observation:** on the two prose prompts (2.3 tokens a round) `--mtp 4` decoded at 36.2 and 35.4 tok/s at `55547ff`, faster than plain
   decode (31.3). With the full head it was slower (29.8 and 29.7).
-- **Caveat:** chunked prompts are not bit-repeatable (the MoE down adds rows with atomics), so chunked output can differ
+- **Caveat:** chunked prompts are not bit-repeatable without `--repeatable` (the MoE down adds rows with atomics), so chunked output can differ
   from plain decode's at near ties; the token-by-token rows are the exact ones.
 
 ## 2. How the decode step got from 57 ms to 32 ms
@@ -456,6 +515,7 @@ over the layers that use them; section 1 has the measured prompt.
 | Prompt with `--mtp`: the draft layer's caches only, in blocks (4,523 → 54 ms at 16K) | SHA-1433 | merged with this change | sparkforge-probes `SHA-1433-mtp-prefill` |
 | The 2-to-8-row kernels made faster, and one launch for the recurrence: a chained pass without attention 48.5 → 42.5 ms at 5 tokens, 65.9 → 54.0 at 8 | SHA-1432 | merged; the verify pass runs all of them | PR #235, [`gemv-m2-5.md`](../knowledge/playbooks/gemv-m2-5.md) |
 | The one-launch recurrence in `generate --mtp`: 52.4 → 55.3 tok/s at 4 drafts and 53.3 → 55.8 at 3 on the 8 fleet prompts, a 4-draft round 61.0 → 57.9 ms, same ids | SHA-1493 | merged | sparkforge-probes `SHA-1493-mtp-recurrence-once` |
+| DFlash2 speculative decoding (`generate --drafter`): 63.8 tok/s at 5 drafts on the 8 fleet prompts, against 55.8 with MTP, same ids | SHA-884 | merged with this change; the drafter's kernels in PR #230 | sparkforge-probes `SHA-884-generate`, [`dflash2-drafter.md`](../knowledge/playbooks/dflash2-drafter.md) |
 | QSA decode attention on tensor cores, and the MTP verify pass's 5 rows in one launch: 32.6 µs added per launch in the 4K graph against 43.5 (0.39 against 0.54 ms per step, decode tok/s unchanged beyond spread); verify-pass attention 43.1 against 178.1 µs per layer, about 1.6 ms per round at 4K | SHA-1315 | merged with this change | sparkforge-probes `SHA-1315-qsa-decode-tc`, [`qsa-attention.md`](../knowledge/playbooks/qsa-attention.md) |
 | `gemv_gdn_in_proj` in 960-thread, 15 KB blocks (close to the bandwidth probe's best, 1,024 threads and 16 KB) | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
 | MoE gate/up and down | SHA-804 | tried, kernels unchanged: no version made the layer or the step faster | [`moe-grouped-gemv.md`](../knowledge/playbooks/moe-grouped-gemv.md), "Tried" |
@@ -503,7 +563,10 @@ experts are read a quarter as often as with 4K chunks.
 - **Speculative decode (SHA-775):** `generate <checkpoint> --tokens <ids> --steps 256 --mtp 4 --json spec.json`, and the
   same with `--mtp-index-share off`. The report holds tok/s, rounds, mean tokens emitted per round and the acceptance
   at each draft position; README's Flash Next notes list every field. The resident PLE table it needs takes about
-  105 GB, so it runs with the vLLM lane stopped.
+  105 GB, so it runs with the vLLM lane stopped. With DFlash2, `--drafter <dir>` in place of `--mtp 4`.
+- **Speculative decode against plain decode (SHA-884):** `SHA-884-generate/run-lane-series.sh` in `sparkforge-probes`, or by hand
+  `cargo test --release --features cuda --test block_round the_checkpoints_rounds_match_plain_decode_on_gb10 -- --ignored --nocapture`
+  with the variables its comment names; it fails if one is missing.
 
 **Things that make rows incomparable.** Session bandwidth varies by a few percent (the Llama `lm_head` read 235–251 GB/s on
 different days). The MoE layer bench moved to DRAM-rotated weight sets in PR #45 and the QSA select bench to L2-evicted keys

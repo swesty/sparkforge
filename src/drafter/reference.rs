@@ -146,10 +146,20 @@ fn ranked(s: &DrafterSpec, row: &[(u32, f32)], hidden: &[u16], predecessors: &[u
     scored
 }
 
+/// Every candidate's score at each position of the drafts `got`, best first, each after the draft that `got` holds
+/// before it.
+pub fn scores(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32]) -> Vec<Vec<f64>> {
+    assert!(got.len() == candidates.len() && hidden.len() == got.len() * s.selector_rank as usize, "not one draft and one hidden row per candidate row");
+    std::iter::once(&anchor).chain(got).zip(candidates.iter().zip(hidden.chunks(s.selector_rank as usize)))
+        .map(|(&before, (row, h))| ranked(s, row, h, predecessors, successors, before).iter().map(|c| c.1).collect()).collect()
+}
+
 /// The first of the drafts `got` that no selector whose scores are within `tol` of these could have chosen, each
-/// scored after the draft that `got` holds before it. A candidate never beats a lower id with exactly its score.
+/// scored after the draft that `got` holds before it. A candidate never beats a lower id with exactly its score. A missing
+/// or extra draft is one too. `hidden` must hold a row for each candidate row.
 #[allow(clippy::too_many_arguments)]
 pub fn misselected(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32], tol: f64) -> Option<usize> {
+    assert_eq!(hidden.len(), candidates.len() * s.selector_rank as usize, "the selector's hidden states are not one row per candidate row");
     let mut before = anchor;
     candidates.iter().zip(hidden.chunks(s.selector_rank as usize)).enumerate().find_map(|(d, (row, h))| {
         let scored = ranked(s, row, h, predecessors, successors, before);
@@ -158,15 +168,29 @@ pub fn misselected(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u1
             .is_some_and(|&(id, v)| id == best || (top - v <= tol && scored.iter().all(|c| c.1 != v || c.0 >= id)));
         before = *got.get(d)?;
         (!fits).then_some(d)
-    }).or_else(|| (got.len() < candidates.len()).then_some(got.len()))
+    }).or_else(|| (got.len() != candidates.len()).then_some(got.len().min(candidates.len())))
+}
+
+/// The first row of the selector's `hidden` that is not `projection` times the same row of `rows`, the block's normed rows behind the
+/// drafts, within `tol` of the row's largest value. [`misselected`] cannot see a row of another position that leaves the choice as it was.
+pub fn misprojected(s: &DrafterSpec, projection: &[u16], rows: &[u16], hidden: &[u16], tol: f64) -> Option<usize> {
+    let rank = s.selector_rank as usize;
+    assert!(rows.len() / s.hidden as usize * rank == hidden.len(), "not one hidden row per normed row");
+    rows.chunks(s.hidden as usize).zip(hidden.chunks(rank)).position(|(x, got)| {
+        let got: Vec<f32> = got.iter().map(|&v| bf2f(v)).collect();
+        crate::estimate::max_err_scaled(&got, &project(projection, rank, x)) > tol
+    })
 }
 
 /// The drafter's packed weights as BF16 bits, by the names of `weights::layout`.
 pub struct Weights(pub HashMap<String, Vec<u16>>);
 
 impl Weights {
-    pub fn read(ck: &DrafterCheckpoint) -> Result<Self> {
-        ck.layout.iter().map(|p| {
+    pub fn read(ck: &DrafterCheckpoint) -> Result<Self> { Self::read_only(ck, |_| true) }
+
+    /// The weights that `wanted` names.
+    pub fn read_only(ck: &DrafterCheckpoint, wanted: impl Fn(&str) -> bool) -> Result<Self> {
+        ck.layout.iter().filter(|p| wanted(&p.name)).map(|p| {
             let bytes = ck.read(p)?;
             Ok((p.name.clone(), bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()))
         }).collect::<Result<_>>().map(Weights)

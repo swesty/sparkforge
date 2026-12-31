@@ -43,7 +43,7 @@ use crate::weights::Checkpoint;
 use anyhow::{ensure, Context, Result};
 
 /// Output tokens of each run, the first (from the prefill) included.
-const STEPS: usize = 23;
+pub(super) const STEPS: usize = 23;
 
 /// The most output tokens that the acceptance after each MTP prefill is counted over, from one arena.
 const PAIRED_STEPS: usize = 1024;
@@ -53,6 +53,12 @@ const CACHES: [(&str, bool); 4] = [("qsa_k", true), ("qsa_v", true), ("qsa_raw_r
 
 /// Plain decode in `graph`'s arena: `prompt` forced, then `steps` tokens in all.
 fn plain(graph: &mut DecodeGraph<'_>, memory: &DecodeMemory, ck: &Checkpoint, m: &crate::config::ModelSpec, prompt: &[u32], steps: usize) -> Result<Vec<u32>> {
+    plain_watched(graph, memory, ck, m, prompt, steps, |_, _| Ok(()))
+}
+
+/// [`plain`], calling `after` with each position once its step is queued.
+pub(super) fn plain_watched(graph: &mut DecodeGraph<'_>, memory: &DecodeMemory, ck: &Checkpoint, m: &crate::config::ModelSpec, prompt: &[u32], steps: usize,
+                            mut after: impl FnMut(&mut DecodeGraph<'_>, usize) -> Result<()>) -> Result<Vec<u32>> {
     let table = &memory.weights().ple_table;
     let hash = PleHash::new(m, ck, table)?;
     let mut reader = PleReader::new(PleReader::MAX_DEPTH)?;
@@ -71,6 +77,7 @@ fn plain(graph: &mut DecodeGraph<'_>, memory: &DecodeMemory, ck: &Checkpoint, m:
         graph.write_ple_rows(&packed)?;
         // Every token is the prompt's or the vocabulary-bounded argmax; every position is below the capacity.
         unsafe { graph.replay() }.with_context(|| format!("plain step at {pos}"))?;
+        after(graph, pos)?;
         if pos + 1 >= prompt.len() {
             let t = graph.read(Buffer::Header("token"))?;
             let t = u32::from_le_bytes(t[..4].try_into()?);
@@ -83,7 +90,13 @@ fn plain(graph: &mut DecodeGraph<'_>, memory: &DecodeMemory, ck: &Checkpoint, m:
 
 /// Plain decode on from the state the arena holds after a prompt, whose last token's step left
 /// `history`'s last token (the first output token) in the header: `steps` output tokens in all.
-fn plain_on(graph: &mut DecodeGraph<'_>, memory: &DecodeMemory, ck: &Checkpoint, m: &crate::config::ModelSpec, mut history: Vec<u32>, steps: usize) -> Result<Vec<u32>> {
+pub(super) fn plain_on(graph: &mut DecodeGraph<'_>, memory: &DecodeMemory, ck: &Checkpoint, m: &crate::config::ModelSpec, history: Vec<u32>, steps: usize) -> Result<Vec<u32>> {
+    plain_on_watched(graph, memory, ck, m, history, steps, |_, _, _| Ok(()))
+}
+
+/// [`plain_on`], calling `before` with the pending token and its position before each step.
+pub(super) fn plain_on_watched(graph: &mut DecodeGraph<'_>, memory: &DecodeMemory, ck: &Checkpoint, m: &crate::config::ModelSpec, mut history: Vec<u32>, steps: usize,
+                               mut before: impl FnMut(&mut DecodeGraph<'_>, u32, usize) -> Result<()>) -> Result<Vec<u32>> {
     let table = &memory.weights().ple_table;
     let hash = PleHash::new(m, ck, table)?;
     let mut reader = PleReader::new(PleReader::MAX_DEPTH)?;
@@ -91,6 +104,7 @@ fn plain_on(graph: &mut DecodeGraph<'_>, memory: &DecodeMemory, ck: &Checkpoint,
     let (mut ids, mut packed) = (Vec::with_capacity(count), vec![0u8; usize::try_from(bytes)?]);
     let mut out = vec![*history.last().context("a prompt and its first token")?];
     while out.len() < steps {
+        before(graph, out[out.len() - 1], history.len() - 1)?;
         hash.rows(&history, &mut ids)?;
         reader.gather(table, ck, &ids, &mut packed)?;
         graph.write_ple_rows(&packed)?;

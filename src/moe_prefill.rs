@@ -41,11 +41,7 @@ impl RouteTable {
             count[id as usize] += 1;
         }
         // Top-k picks distinct experts (codex-review fp:c2c1da6e832b on #155).
-        for (t, tok) in ids.chunks_exact(kk).enumerate() {
-            if let Some((a, b)) = (0..kk).flat_map(|a| (a + 1..kk).map(move |b| (a, b))).find(|&(a, b)| tok[a] == tok[b]) {
-                bail!("token {t}: expert id {} is in slots {a} and {b}; top-k picks distinct experts", tok[a]);
-            }
-        }
+        check_distinct(ids, kk)?;
         // Counting sort: each expert's first row, then rows in token order (slots in order within
         // a token), which is the stable sort by expert, then token.
         let mut next = vec![0u32; experts as usize];
@@ -195,7 +191,7 @@ pub enum Combine {
     /// launch per N group: production.
     Atomic,
     /// `gemm_moe_down_fp4_ordered` stores each sorted row, then `moe_prefill_combine` adds a
-    /// token's k rows in slot order: the same bits every run, for verification.
+    /// token's k rows in slot order: the same bits every run, for verification and `generate --repeatable`.
     Ordered,
 }
 
@@ -714,7 +710,24 @@ pub fn parse_routes(b: &[u8], experts: u32) -> Result<LayerRoutes> {
     if let Some(i) = ids.iter().position(|&id| id < 0 || id as u32 >= experts) {
         bail!("token {}, slot {}: expert id {} is not in 0..{experts}", i / k as usize, i % k as usize, ids[i]);
     }
+    // Every token of the file, before any expert weights are generated: a chunk's route table
+    // refuses these too, but only once that chunk is replayed (codex-review fp:5c9bf3497da3).
+    check_distinct(&ids, k as usize)?;
+    if let Some(i) = weights.iter().position(|w| !w.is_finite()) {
+        bail!("token {}, slot {}: routing weight {} is not finite", i / k as usize, i % k as usize, weights[i]);
+    }
     Ok(LayerRoutes { tokens, k, ids, weights })
+}
+
+/// Fails at the first token of `ids` (`[tokens][k]`) that names one expert in two slots: top-k
+/// picks distinct experts.
+fn check_distinct(ids: &[i32], k: usize) -> Result<()> {
+    for (t, tok) in ids.chunks_exact(k).enumerate() {
+        if let Some((a, b)) = (0..k).flat_map(|a| (a + 1..k).map(move |b| (a, b))).find(|&(a, b)| tok[a] == tok[b]) {
+            bail!("token {t}: expert id {} is in slots {a} and {b}; top-k picks distinct experts", tok[a]);
+        }
+    }
+    Ok(())
 }
 
 impl LayerRoutes {
@@ -1287,30 +1300,55 @@ pub fn down_flops(rows: usize, hidden: u32, inter: u32) -> f64 {
 }
 
 /// Copies of a weight set a timed stage rotates through, when each of its launches reads
-/// `stage_bytes`, so that c x `stage_bytes` is at least 3 x L2. For the grouped bench, where one
-/// expert is read again after c x `stage_bytes` less its own bytes, use [`bench_stage_copies`].
+/// `stage_bytes`, so that c x `stage_bytes` is at least 3 x L2. For the grouped bench, whose
+/// launches may read their experts in any order, use [`bench_stage_copies`].
 pub fn bench_copies(stage_bytes: u64, l2_bytes: u64) -> usize {
     usize::try_from((3 * l2_bytes).div_ceil(stage_bytes.max(1))).unwrap_or(usize::MAX).max(1)
 }
 
-/// One expert's `down` weight and scale bytes (H x I at 9/16 byte): the least any timed stage of
-/// the grouped bench reads per touched expert, so the stage that sets its copy count
-/// (codex-review fp:dfc5fae18bf2). `gate_up` reads twice that, the whole layer three times.
+/// One expert's `down` weight and scale bytes (H x I at 9/16 byte): what the `down` stage reads
+/// per touched expert, over all its N groups (codex-review fp:dfc5fae18bf2). `gate_up` reads twice
+/// that, the whole layer three times.
 pub fn down_expert_bytes(hidden: u32, inter: u32) -> u64 {
     u64::from(hidden) * u64::from(inter) * 9 / 16
 }
 
-/// Copies the grouped bench allocates for `touched` experts, counted from the `down` stage, the
-/// one that reads least: between two reads of one expert in one copy, a stage reads the rest of
-/// that launch, c - 1 whole launches and the start of the next, c x its launch bytes less that
-/// expert's own, and c is the least for which that is at least 3 x L2 (codex-review
-/// fp:ea86070f59ce: 82 touched experts read 75,571,200 bytes a launch, over 3 x 24 MiB, but one
-/// copy leaves only the other 81 between reads). `gate_up` and the whole layer read 2 and 3 times
-/// `down`'s bytes per expert, so they clear the bound too.
-pub fn bench_stage_copies(touched: usize, hidden: u32, inter: u32, l2_bytes: u64) -> usize {
-    let expert = down_expert_bytes(hidden, inter);
-    let stage = (touched as u64).saturating_mul(expert).max(1);
-    usize::try_from((3 * l2_bytes + expert).div_ceil(stage)).unwrap_or(usize::MAX).max(1)
+/// Copies of the expert table a timed stage rotates over so that no launch reads expert bytes
+/// that the previous 3 x L2 bytes of reads could have left in L2, whatever order each launch's
+/// blocks run in. `launches` is one step of the rotation: the expert bytes each launch of the stage
+/// reads from one copy, all distinct. Step n, every launch of the stage, reads copy n mod c, as the
+/// bench binds one copy per timed iteration (codex-review fp:1140edae93e1).
+///
+/// The blocks of one launch have no fixed order, so a launch may read an expert slice last and the
+/// same launch on the same copy, c steps later, read it first. Between those two reads only the
+/// launches in between are certain to run: the other c - 1 copies' steps and the rest of this
+/// copy's, c x S - b, where S is the step's bytes and b the launch's own (codex-review
+/// fp:c59c0b7bd307). The count is the least c for which that is at least 3 x L2 for the step's
+/// largest launch.
+pub fn order_free_copies(launches: &[u64], l2_bytes: u64) -> usize {
+    let step = launches.iter().fold(0u64, |a, &b| a.saturating_add(b)).max(1);
+    let largest = launches.iter().copied().max().unwrap_or(0);
+    usize::try_from((3 * l2_bytes).saturating_add(largest).div_ceil(step)).unwrap_or(usize::MAX).max(1)
+}
+
+/// The grouped bench's timed stages for `touched` experts on plan `p`, each as one rotation step of
+/// expert bytes per launch ([`order_free_copies`]): `gate_up` alone (one launch, twice `down`'s bytes
+/// per expert); `down` alone, atomic or ordered (one launch per N group, [`MoePrefillPlan::down_groups`],
+/// each reading its columns of every touched expert); and the routed layer (`gate_up`, then the
+/// `down` launches). The quantizer and the combine read no expert bytes.
+pub fn bench_stages(p: &MoePrefillPlan, touched: usize) -> [Vec<u64>; 3] {
+    let down = (touched as u64).saturating_mul(down_expert_bytes(p.hidden, p.inter));
+    let groups = p.down_groups().max(1);
+    let downs = vec![down / u64::from(groups); groups as usize];
+    let layer = std::iter::once(2 * down).chain(downs.iter().copied()).collect();
+    [vec![2 * down], downs, layer]
+}
+
+/// Copies the grouped bench allocates for `touched` experts on plan `p`: the most any timed stage
+/// ([`bench_stages`]) needs ([`order_free_copies`]). `gate_up` alone, one launch a step, always needs
+/// two, so consecutive launches never read the same copy.
+pub fn bench_stage_copies(p: &MoePrefillPlan, touched: usize, l2_bytes: u64) -> usize {
+    bench_stages(p, touched).iter().map(|s| order_free_copies(s, l2_bytes)).max().unwrap_or(1)
 }
 
 impl RouteTable {
@@ -1669,7 +1707,7 @@ mod device {
             if self.mode == Combine::Ordered {
                 a.down_rows.as_deref().context("ordered combine without down_rows")?;
             }
-            for g in 0..p.hidden / 128 / p.down_group {
+            for g in 0..p.down_groups() {
                 let g = i32::try_from(g)?;
                 let mut b = s.launch_builder(down);
                 b.arg(&*a.inter).arg(&r.row_token).arg(&r.row_weight).arg(&r.tiles).arg(&r.tile_count)
@@ -2196,6 +2234,11 @@ pub fn code_bounds(code: u8) -> (f64, f64) {
 /// The largest finite E4M3 byte (448): the block scale the quantizer saturates to.
 pub const E4M3_MAX: u8 = 0x7e;
 
+/// The largest block scale (amax / 6 / `input_scale`) that rounds to E4M3 zero: half the smallest
+/// subnormal, 2^-9, where the tie goes to the even code, 0. A block whose largest value is at most
+/// 6 x this x `input_scale` gets scale byte 0 and zero codes.
+pub const SCALE_UNDERFLOW: f64 = 1.0 / 1024.0;
+
 /// How far one stored intermediate row (`fp4::quant_row_bytes(inter)` bytes, as `gate_up` wrote it)
 /// is from the f64 values `refs` at columns `cols`, outside the values that round to each stored
 /// code ([`code_bounds`]) at its block scale (D8): the largest absolute excess, infinite for a
@@ -2210,6 +2253,11 @@ pub const E4M3_MAX: u8 = 0x7e;
 /// scale amax / 6 / `input_scale` (codes, not a relative bound, so the check is one step wide at
 /// an exponent boundary too: codex-review fp:1a794cd8e363); a block that is not counts as an
 /// infinite excess.
+///
+/// A block of scale byte 0 holds only zero codes, whichever columns `cols` samples, or the excess
+/// is infinite (codex-review fp:5bc270d33879), and a reference there
+/// is compared with the largest value whose block the quantizer rounds to scale 0,
+/// 6 x [`SCALE_UNDERFLOW`] x `input_scale` (codex-review fp:fec323f76ad2).
 pub fn intermediate_excess(stored: &[u8], inter: usize, input_scale: f32, cols: &[usize], refs: &[f64]) -> f64 {
     intermediate_excess_counted(stored, inter, input_scale, cols, refs).0
 }
@@ -2247,10 +2295,22 @@ pub fn intermediate_excess_counted(stored: &[u8], inter: usize, input_scale: f32
             }
         }
     }
+    // The quantizer stores scale 0 only for a block whose scale rounds to E4M3 zero, and writes
+    // zero codes there (`fp4::quantize_block`, the kernels' `mp_quant16`). The code ranges below
+    // would give such a block [0, 0], or [0, inf) for code 7 (codex-review fp:fec323f76ad2), so it
+    // is held to that rule instead: every code of every such block, sampled column or not
+    // (codex-review fp:5bc270d33879).
+    if scales.iter().zip(codes.chunks_exact(8)).any(|(&s, c)| s == 0 && c.iter().any(|&b| b != 0)) {
+        return (f64::INFINITY, 0);
+    }
     let mut saturated = 0;
     let worst = cols.iter().zip(refs).map(|(&c, &r)| {
         let code = (codes[c / 2] >> (4 * (c & 1))) & 15;
         let byte = scales[c / 16];
+        if byte == 0 {
+            let limit = 6.0 * SCALE_UNDERFLOW * f64::from(input_scale);
+            return if r.abs() > limit { r.abs() - limit } else { 0.0 };
+        }
         let scale = crate::fp4::e4m3(byte) * f64::from(input_scale);
         let r = if byte == E4M3_MAX && r.abs() > 6.0 * scale {
             saturated += 1;

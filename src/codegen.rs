@@ -2995,24 +2995,13 @@ state_select(const int* accepted, const select_ns::Copy* __restrict__ copies, co
 }
 "#;
 
-/// The MTP layer's input kernels and standalone GEMVs (`MTP_STANDALONE_GEMVS`), each `generated`
-/// when its shape and format have a kernel and `planned` otherwise. Their width variants come from
-/// [`width_kernels`] over `MtpPlan::gemv_widths`.
-fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
-    let (m, streams) = (&p.model, p.model.hybrid.as_ref().map_or(1, |h| h.hc.streams));
-    let hc = m.hidden / 8;
-    let fits = m.hidden % 256 == 0 && hc <= 1024;
-    if fits {
-        *src += &fill(MTP_INPUT, &[("H", m.hidden.to_string()), ("S", streams.to_string()), ("EPS", format!("{:e}", m.rms_eps as f32))]);
-    }
-    let status = if fits { "generated" } else { "planned" };
-    kernels.push(KernelEntry { entry: "mtp_input_norm".into(), file: "model.cu".into(), grid: [2, 1, 1], block: hc, dyn_smem: 0, status,
-        args: MTP_INPUT_NORM_ARGS.to_vec() });
-    kernels.push(KernelEntry { entry: "mtp_input_add".into(), file: "model.cu".into(), grid: [(streams * hc).div_ceil(256), 1, 1], block: 256,
-        dyn_smem: 0, status, args: MTP_INPUT_ADD_ARGS.to_vec() });
+/// The kernels of a speculative round of `drafts` drafts that no drafter's own layers are among: the verify
+/// rows' positions, their argmax and sampling, accept and state select.
+fn round_kernels(p: &Plan, drafts: u32, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let m = &p.model;
     // The verify pass's per-row header and results (designs D2 and D4), after the step's own
     // sampler, whose helpers they share.
-    let rows = mt.drafts + 1;
+    let rows = drafts + 1;
     let sampler_blocks = m.vocab.div_ceil(4 * 256).min(p.target.sm_count).max(1);
     *src += VERIFY_ROWS;
     kernels.push(KernelEntry { entry: "verify_row_positions".into(), file: "model.cu".into(), grid: [1, 1, 1], block: rows, dyn_smem: 0,
@@ -3021,28 +3010,19 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
         status: "generated", args: ARGMAX_ROWS_ARGS.to_vec() });
     kernels.push(KernelEntry { entry: "sample_rows_partials".into(), file: "model.cu".into(), grid: [sampler_blocks, rows, 1], block: 256, dyn_smem: 0,
         status: "generated", args: SAMPLE_ROWS_PARTIALS_ARGS.to_vec() });
-    *src += &fill(ACCEPT, &[("K", mt.drafts.to_string()), ("STOPS", STOP_TOKEN_SLOTS.to_string())]);
+    *src += &fill(ACCEPT, &[("K", drafts.to_string()), ("STOPS", STOP_TOKEN_SLOTS.to_string())]);
     kernels.push(KernelEntry { entry: "accept_greedy".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0,
         status: "generated", args: ACCEPT_GREEDY_ARGS.to_vec() });
     kernels.push(KernelEntry { entry: "accept_sampled".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32 * rows, dyn_smem: 0,
         status: "generated", args: ACCEPT_SAMPLED_ARGS.to_vec() });
-    *src += &fill(STATE_SELECT, &[("K", mt.drafts.to_string()), ("THREADS", STATE_SELECT_THREADS.to_string())]);
+    *src += &fill(STATE_SELECT, &[("K", drafts.to_string()), ("THREADS", STATE_SELECT_THREADS.to_string())]);
     kernels.push(KernelEntry { entry: "state_select".into(), file: "model.cu".into(), grid: [3 * p.target.sm_count, 1, 1],
         block: STATE_SELECT_THREADS, dyn_smem: 0, status: "generated", args: STATE_SELECT_ARGS.to_vec() });
-    mtp_moe_mixed_kernels(mt, src, kernels);
-    // The MTP layer's three mixers (`gemv_mtp_hc_*`): BF16 as stored, whatever storage the
-    // target's mixers use, so the MTP layer's weights load unchanged (spec weight-loading); their
-    // width variants follow from `width_kernels`. Their norms are BF16 in the checkpoint and the
-    // kernels read F32: `mtp_norm_widen` widens them once at load (design D11).
-    for (g, hc) in mt.gemv.iter().filter_map(|g| g.hc.as_ref().map(|h| (g, h))) {
-        let entry = format!("gemv_{}", g.linear);
-        *src += &hc_source(&entry, g, hc, m.rms_eps);
-        kernels.push(hc_entry(entry, g, hc));
-    }
-    let widen = streams * m.hidden;
-    *src += &fill(MTP_NORM_WIDEN, &[("N", widen.to_string())]);
-    kernels.push(KernelEntry { entry: "mtp_norm_widen".into(), file: "model.cu".into(), grid: [widen.div_ceil(256), 1, 1], block: 256,
-        dyn_smem: 0, status: "generated", args: MTP_NORM_WIDEN_ARGS.to_vec() });
+}
+
+/// The verify rows' PLE kernels: their table rows, found on the device, and the saved history rings.
+fn ple_row_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let m = &p.model;
     // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
     // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
     if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {
@@ -3062,6 +3042,39 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
         kernels.push(KernelEntry { entry: "ple_history_save".into(), file: "model.cu".into(), grid: [u32::try_from((bytes / 16).div_ceil(256)).unwrap_or(u32::MAX), 1, 1],
             block: 256, dyn_smem: 0, status: if fits { "generated" } else { "planned" }, args: if fits { PLE_HISTORY_SAVE_ARGS.to_vec() } else { vec![] } });
     }
+}
+
+/// The MTP layer's input kernels and standalone GEMVs (`MTP_STANDALONE_GEMVS`), each `generated`
+/// when its shape and format have a kernel and `planned` otherwise. Their width variants come from
+/// [`width_kernels`] over `MtpPlan::gemv_widths`.
+fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let (m, streams) = (&p.model, p.model.hybrid.as_ref().map_or(1, |h| h.hc.streams));
+    let hc = m.hidden / 8;
+    let fits = m.hidden % 256 == 0 && hc <= 1024;
+    if fits {
+        *src += &fill(MTP_INPUT, &[("H", m.hidden.to_string()), ("S", streams.to_string()), ("EPS", format!("{:e}", m.rms_eps as f32))]);
+    }
+    let status = if fits { "generated" } else { "planned" };
+    kernels.push(KernelEntry { entry: "mtp_input_norm".into(), file: "model.cu".into(), grid: [2, 1, 1], block: hc, dyn_smem: 0, status,
+        args: MTP_INPUT_NORM_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "mtp_input_add".into(), file: "model.cu".into(), grid: [(streams * hc).div_ceil(256), 1, 1], block: 256,
+        dyn_smem: 0, status, args: MTP_INPUT_ADD_ARGS.to_vec() });
+    round_kernels(p, mt.drafts, src, kernels);
+    mtp_moe_mixed_kernels(mt, src, kernels);
+    // The MTP layer's three mixers (`gemv_mtp_hc_*`): BF16 as stored, whatever storage the
+    // target's mixers use, so the MTP layer's weights load unchanged (spec weight-loading); their
+    // width variants follow from `width_kernels`. Their norms are BF16 in the checkpoint and the
+    // kernels read F32: `mtp_norm_widen` widens them once at load (design D11).
+    for (g, hc) in mt.gemv.iter().filter_map(|g| g.hc.as_ref().map(|h| (g, h))) {
+        let entry = format!("gemv_{}", g.linear);
+        *src += &hc_source(&entry, g, hc, m.rms_eps);
+        kernels.push(hc_entry(entry, g, hc));
+    }
+    let widen = streams * m.hidden;
+    *src += &fill(MTP_NORM_WIDEN, &[("N", widen.to_string())]);
+    kernels.push(KernelEntry { entry: "mtp_norm_widen".into(), file: "model.cu".into(), grid: [widen.div_ceil(256), 1, 1], block: 256,
+        dyn_smem: 0, status: "generated", args: MTP_NORM_WIDEN_ARGS.to_vec() });
+    ple_row_kernels(p, src, kernels);
     for g in mt.gemv.iter().filter(|g| MTP_STANDALONE_GEMVS.contains(&g.linear.as_str())) {
         let entry = format!("gemv_{}", g.linear);
         let bf16 = mt.linears.iter().any(|l| l.name == g.linear && l.format == crate::config::WeightFormat::Bf16);
@@ -7092,6 +7105,9 @@ pub fn generate(p: &Plan) -> Generated {
         if let Some(mt) = &p.mtp {
             mtp_kernels(p, mt, &mut src, &mut kernels);
             width_kernels(p, &mt.gemv_widths, &mut src, &mut kernels);
+        } else if let Some(drafts) = p.block_drafts {
+            round_kernels(p, drafts, &mut src, &mut kernels);
+            ple_row_kernels(p, &mut src, &mut kernels);
         }
         router_width_kernels(p, &mut src, &mut kernels);
         moe_mixed_width_kernels(p, &mut src, &mut kernels);

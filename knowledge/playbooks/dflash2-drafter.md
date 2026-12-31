@@ -5,15 +5,15 @@ Author: swesty
 
 # Playbook: DFlash2 block drafter (Flash Next)
 
-Last checked: 2026-12-30 (sparkforge `7fc8566` plus SHA-1483's guards; published work looked up 2026-12-28, from
-2025-01-01). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
+Last checked: 2026-12-31 (sparkforge `ba47f7f` and `21ee622`, for "In `generate`"; `8804dac` for the draft scores; the kernels at `7fc8566` plus SHA-1483's guards; published work looked
+up 2026-12-28, from 2025-01-01). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
 
 **Scope:** the kernels that turn the target's hidden states and one token into a block of drafts, for
 `incoai/Qwen3.8-Flash-Next-DFlash2` (`dflash_*` and `gemm_dflash_*`). The drafter has five layers and reads the target
 after layers 5, 15, 25, 35 and 45. A block of 1 + k rows (2 to 8) runs once per round and gives k drafts. The block's
-rows see each other in both directions, so this is not a causal decode step. Nothing in the engine calls the drafter
-yet. The verify pass that follows it is in [gemv-m2-5.md](gemv-m2-5.md).
+rows see each other in both directions, so this is not a causal decode step. `generate --drafter`
+runs it (SHA-884). The verify pass that follows it is in [gemv-m2-5.md](gemv-m2-5.md).
 
 ## The limit
 
@@ -60,6 +60,35 @@ The prompt's last 2,048 positions go through `gemm_dflash_fc` (2.23 ms), `gemm_d
 rotary and append kernels (0.46 ms), 4.3 ms summed over kernels timed alone (measured, same runs). Their five taps take
 0.22 ms each before that, and 4 µs each for a round's rows.
 
+## In `generate`
+
+A round is the draft pass, a verify pass of k + 1 rows, accept, the state select and the taps for the next block. Greedy, 384 tokens on each of the fleet's 8
+A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-884-generate/logs, spark-5, sparkforge `ba47f7f`; 6 drafts from
+`logs-2`, `21ee622`):
+
+| drafts, block rows | 3, 8 | 4, 5 | 4, 8 | 5, 8 | 6, 8 | 7, 8 |
+|---|---|---|---|---|---|---|
+| tok/s | 59.07 | 62.17 | 62.38 | **63.78** | 63.36 | 61.74 |
+| ms a round | 49.98 | 53.26 | 53.61 | 57.29 | 61.43 | 65.11 |
+| tokens a round | 2.834 | 3.070 | 3.108 | 3.305 | 3.435 | 3.490 |
+
+- **5 drafts of the trained 8-row block are the default.** One more draft costs 3.6 to 4.1 ms a round.
+- **The count to use depends on the text.** Code and arithmetic do best with 5 to 7 drafts, prose and chat with 3. The best count for each
+  prompt after the fact gives 66.6 tok/s (measured, same logs).
+- **The drafter's own scores say which drafts will be accepted.** Confidence q is the softmax share of a draft's selector score among its 16 candidates. An
+  accepted draft has more of it than a refused one in 91.8% of pairs, and sigmoid(-0.53 + 0.71 logit q) is within 0.03 of the accepted share in every
+  group of 12,679 drafts (measured: probes:SHA-1545-draft-scores/README.md, spark-5, the 8 prompts, greedy).
+- **Choosing the count from those scores each round should give about 68.9 tok/s, 8.0% over 5 drafts** (unverified: a replay of measured scores, acceptance and
+  round times, each prompt fitted on the other seven, with 0.5 ms a round assumed for the host to read the scores). It gains on all 8 prompts and 7.8% on six long
+  ones. A rule on recent acceptance gains 1.5%, and knowing every count beforehand 20.8% (same replay).
+- **The output is plain decode's.** All 14 prompts at 5 and 7 drafts, up to 16,000 tokens, and the 8 short ones at the other shapes (measured, same logs).
+- **The drafter accepts what it does in vLLM.** With 7 drafts and the full `lm_head` for them, as in vLLM, the 8 prompts take 869 rounds, inside the 826 to 876 of vLLM's
+  four passes (measured: probes:SHA-884-generate/logs-2, probes:SHA-884-dflash2-acceptance runs 4 and 6). Compare whole passes: vLLM's text changes from pass to
+  pass, and one prompt's rounds with it by up to 24.
+- **The 4-bit draft head keeps 1% fewer tokens a round and is faster:** 878 rounds at 65.3 ms against 869 at 67.8 (measured: probes:SHA-884-generate/logs-2).
+- **Judge a change to the rounds from one prompt state.** Two runs with the prompt in chunks do not start from the same bits, and 5 of 6 long prompts gave
+  other text in `generate` than in the comparison (measured: probes:runs/2026-12-31-SHA-884-gen-*).
+
 ## What the measurements say
 
 - **The pass is `lm_head` and dense GEMVs.** At 5 rows it is 0.6 ms above its byte floor (measured). Attention accounts
@@ -67,10 +96,9 @@ rotary and append kernels (0.46 ms), 4.3 ms summed over kernels timed alone (mea
 - **Attention waits on memory, not on tensor-core work.** With two blocks per SM, 17–19% of warp slots were occupied and
   the largest stall was the long scoreboard, 32% (measured: probes:runs/2026-12-29-SHA-884-drafter-attn-ncu; that run
   has `cpu_shared: yes`, so use its shares, not its times).
-- **Choosing the draft count is a question about the verify pass.** With the times above and vLLM's acceptance, the
-  estimate for four prompt categories is 41.9, 50.2, 53.1, 55.1, 52.2, 49.9 and 46.3 tok/s at 1 to 7 drafts (unverified:
-  probes:SHA-884-dflash2-acceptance/category_model.py, isolated verify kernels plus 2 ms a row, and the 4-bit head assumed
-  to lose no acceptance).
+- **Choosing the draft count is a question about the verify pass:** a draft pass takes 6 of a round's 57 ms. An estimate made before the rounds ran, from isolated
+  verify kernels plus 2 ms a row, put the best at 4 drafts and 55.1 tok/s
+  (probes:SHA-884-dflash2-acceptance/category_model.py). Measured, it is 5 and 63.8.
 
 ## Rounding, and what "matches vLLM" can mean
 
@@ -101,6 +129,7 @@ probes:SHA-884-dflash2-reference/README.md).
 | Attention's scores and weighted sums on the tensor cores (`mma.sync m16n8k16`), same tiles, masks and splits, 133 registers and still three blocks per SM | adopted from 7 rows. At 8 the whole pass is 137 ± 25 and 142 ± 21 µs faster in two runs; at 7, 72 ± 23 in one and 13 ± 10 in the other. No gain below (+14 ± 12 and +3 ± 9 at 5). Alone, µs a layer at 2 / 5 / 7 / 8 rows: 59.4 / 64.6 / 69.9 / 75.7 against 49.5 / 53.8 / 69.4 / 86.4 on CUDA cores: it starts about 10 µs higher and grows less with rows | measured: probes:runs/2026-12-29-SHA-884-pass-pairs-2, `…-pass-pairs-3`, `…-drafter-attn-pair` |
 | One packed K/V matrix for the five layers' context instead of five GEMVs | adopted from vLLM, 218.2 µs at 5 rows; five separate GEMVs were not timed | measured: probes:runs/2026-12-29-SHA-884-drafter-plain-inputs-bench-2; code |
 | Inputs written by the pass as `const T* __restrict__` | removed; only weights keep it. nvcc 13.0 moved one load above the PDL wait (`*start` in `dflash_attn_m2`, which no kernel of the pass writes); NVRTC moved none in the same source. With plain pointers neither moves any, and the pass is no slower: +11 ± 7 µs at 5 rows and +5 ± 9 at 8 with `__restrict__` put back | measured: probes:SHA-884-pass-order/README.md, probes:runs/2026-12-29-SHA-884-pass-pairs-4 |
+| A block of 8 rows instead of 5, at 4 drafts | level: 62.38 against 62.17 tok/s. It keeps 1.2% more tokens a round and the round takes 0.35 ms longer. The default is 8 rows, as trained | measured: probes:SHA-884-generate/logs |
 | Guards on what the kernels read from device memory: no table row for an anchor outside the vocabulary, no attention at a position the model lacks, and values hidden from a row left out instead of multiplied by 0 | adopted, no measurable cost. The kernels before them were 38 ± 10 µs a pass faster at 6 rows at most, where the same source compiled again was 34 ± 18 faster; at the other sizes 20 ± 15 at most. Attention takes 101 to 150 registers instead of 96 to 146, still three blocks per SM and no spills | measured: probes:runs/2026-12-30-SHA-1483-pass-pairs-2 |
 
 ## Published, not yet tried on GB10
@@ -113,8 +142,9 @@ probes:SHA-884-dflash2-reference/README.md).
 
 ## Open questions
 
-- **Does an 8-row block accept more than a 5-row one at 4 drafts?** Later rows change earlier ones. Three more drafter
-  rows cost 0.4 ms. Decision experiment: both on the same prompts once `generate --drafter` exists (stops the lane).
+- **What does a host read between the draft pass and the verify pass cost?** Choosing the count from the scores needs one a round. The predicted 8.0% stays above 4%
+  up to between 2 and 3 ms a round and is gone at 5 (unverified, probes:SHA-1545-draft-scores/results-times.txt). Decision experiment: rounds of a fixed 5 drafts
+  as one captured graph against the same rounds as two graphs with the read between them (SHA-1545).
 - **Why do direct reads slow an overlapped pass?** Every drafter GEMV tried is slower with them in the graph, though most are
   faster alone. Decision experiment: Nsight Systems node traces of the two passes at 7 rows, to see which nodes lengthen.
 - **Does the target's verify pass gain from the same shape?** Its 2,560-row projections (`gemv_gdn_out_proj`,

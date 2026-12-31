@@ -1,6 +1,7 @@
 //! Host-side planning for the Flash Next step runtime.
 pub mod arena;
 pub mod binding;
+pub mod block_drafter;
 pub mod chunk;
 #[cfg(feature = "cuda")]
 pub mod graph;

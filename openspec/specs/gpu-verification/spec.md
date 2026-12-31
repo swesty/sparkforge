@@ -813,16 +813,16 @@ With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up`,
 - **THEN** it prints the 16K chunk's per-layer ms beside its weight floor, and `gate_up` and `down` TFLOP/s on separate rows
 
 #### Scenario: Experts not reread from L2
-- **WHEN** a timed stage's touched expert bytes, less one expert's, are fewer than 3 x L2
-- **THEN** the launches rotate over the fewest copies of the expert table, counted from the stage that reads least (`down`), for which the bytes read between two reads of one expert in one copy (the copies' launch bytes less that expert's own) are at least 3 x L2, so no timed launch reads an expert copy the previous 3 x L2 bytes of reads left in L2
+- **WHEN** a timed stage runs, every launch of its iteration n reading copy n mod c of the expert table
+- **THEN** c is the fewest copies for which, in every timed stage (`gate_up` alone; `down` alone, one launch per N group; and `gate_up` then `down`), the launches between two runs of one launch on one copy read at least 3 x L2 bytes of expert weights and scales, c x the stage's bytes less that launch's own, since a launch's blocks have no fixed order and may read one expert last in one run and first in the next
 
 #### Scenario: 82 experts
-- **WHEN** a chunk's routes touch 82 Flash Next experts (`down` reads 75,571,200 bytes a launch, over 3 x 24 MiB)
-- **THEN** the bench rotates over 2 copies, since one copy leaves only the other 81 experts' 74,649,600 bytes between two reads of an expert; 83 experts need 1
+- **WHEN** a chunk's routes touch 82 Flash Next experts (`gate_up` reads 151,142,400 bytes a launch, `down` 75,571,200 over its N groups)
+- **THEN** the bench rotates over 2 copies: with one copy nothing is certain to run between two runs of the single `gate_up` launch, and 83 or more experts need 2 as well
 
 #### Scenario: Ten experts
-- **WHEN** every token routes to the same ten Flash Next experts (`down` reads 9,216,000 bytes a launch)
-- **THEN** the bench rotates over 9 copies: between two reads of one expert in one copy, a stage reads the rest of that launch, 8 whole launches and the start of the next, 9 launches' bytes less that expert's (`down`: 82,944,000 - 921,600 bytes), so `gate_up`, `down` and the whole layer each read at least 3 x 24 MiB there
+- **WHEN** every token routes to the same ten Flash Next experts (`down` reads 9,216,000 bytes over 10 N groups at 16K and 4 at 4K)
+- **THEN** the bench rotates over 9 copies: between two runs of one `down` launch on one copy the others read 82,944,000 bytes less that launch's own 921,600 at 16K (2,304,000 at 4K), at least 3 x 24 MiB, where 8 copies would read less
 
 #### Scenario: Cost of a fixed order
 - **WHEN** the bench runs on a chunk
@@ -1783,6 +1783,25 @@ plain steps from the same state, and the state selected after each accepted coun
 - **THEN** each GDN state, conv history and PLE conv history equals bitwise the state after j + 1 plain steps
   for accepted count j (the pending token, then the j kept drafts): one step for j = 0, five for j = 4
 
+### Requirement: A drafter's round is checked against plain decode
+
+A check on a checkpoint's weights SHALL run rounds whose drafts are the drafter's own, and rounds whose drafts are plain
+decode's next j tokens and then a wrong one, for every j from 0 to k. The output SHALL equal plain decode's. After each round
+the tapped rows and the cache entries of the committed positions SHALL equal, bit for bit, those of the same context
+computed from plain decode's streams.
+
+#### Scenario: Every accepted count
+- **WHEN** the small checkpoint is checked with 4 drafts on a GB10
+- **THEN** rounds that accept 0, 1, 2, 3 and 4 drafts occur, and output, taps and cache match
+
+#### Scenario: A wrong tap
+- **WHEN** a tap reads another layer's streams
+- **THEN** the check fails
+
+#### Scenario: A prompt in chunks
+- **WHEN** a prompt of two whole chunks and 5 tokens is taken in, longer than the drafter's window
+- **THEN** the cache equals the one computed from the chunks' own streams, for exactly the positions in the window
+
 ### Requirement: Speculative throughput is measured on the fleet prompts
 
 `generate --mtp` SHALL be benchmarked on the fleet A/B prompts (the eight prompts of SHA-884's `bench.py`, two each of
@@ -1957,3 +1976,55 @@ that starts after earlier positions, one token, and a whole planned chunk from a
 #### Scenario: A chunk after earlier positions
 - **WHEN** a chunk of 9 tokens starts at position 17, three positions before an EOS
 - **THEN** each token's rows hash the ids before the chunk and stop at the EOS, as the host's do
+
+### Requirement: A drafter's scores are recorded at every output position
+
+A recording run SHALL decode a prompt greedily with plain decode and, before each output token after the first, run the drafter's block from the pending
+token. For each such position it SHALL save the drafts, how many of them in a row equal the tokens plain decode goes on to emit, and every candidate's
+selector score at each draft position, highest first. A count that the output's end cut short SHALL be marked as cut off.
+
+#### Scenario: The fleet prompts
+- **WHEN** the run records the 8 short fleet prompts at 7 drafts from a block of 8, with 384 output tokens each
+- **THEN** each prompt has 383 records of 7 drafts and 7 rows of 16 scores, and its output equals plain decode's
+
+#### Scenario: The records are a round's drafts
+- **WHEN** rounds with the same drafts and block start at positions that were recorded
+- **THEN** the drafts of each round equal the recorded ones, for the small checkpoint on a GB10
+
+#### Scenario: The end of the output
+- **WHEN** a position is 3 tokens before the end of the output and its first 3 drafts all agree
+- **THEN** its record says 3 and that it is cut off
+
+### Requirement: Recorded scores are the drafter's own
+
+The recorded scores SHALL be computed from the candidates, logits and hidden states that the drafter's kernels left on the device. The recording run SHALL
+fail, naming the position, if a draft is not the choice those scores give, within the tolerance of the drafter's selection check, or if a draft's hidden states are
+not the selector's projection of that draft's row of the block's output, within 1/64 of the row's largest value.
+
+#### Scenario: A wrong score
+- **WHEN** a recorded score is computed from another row's hidden states, whether or not the same candidate still scores highest
+- **THEN** the run fails and names the position
+
+### Requirement: A route chunk of any length is the file's tokens in order, repeated
+
+A chunk of T tokens built from a route file, at any T and from a file of any length, SHALL be the file's first T tokens, followed by its first tokens again from the start until there are T, and its rows SHALL count the repeated tokens.
+
+#### Scenario: Files shorter and longer than a chunk
+- **WHEN** a route file holds 4,095 tokens, or 16,385
+- **THEN** the 4K chunk of the first is its 4,095 tokens and then its token 0, reported as one repeat, and the 16K chunk of the second is its first 16,384 tokens
+
+### Requirement: A route file is checked whole before any expert weights are generated
+
+`verify` SHALL refuse a route file that gives one token the same expert in two slots, or whose routing weight is not finite, when it reads the file and before it generates any expert weights, naming the file, the token and the slot.
+
+#### Scenario: A repeated expert past the first chunk
+- **WHEN** token 4,500 of a 5,000-token route file names one expert in two slots, or has a routing weight that is NaN or infinite
+- **THEN** `verify` fails naming the token and slot when it parses the file, before any expert weights are generated, although the 4K chunk would not reach that token
+
+### Requirement: A gate_up block of scale zero follows the quantizer's underflow rule
+
+The quantizer stores scale byte 0 only for a block whose scale, amax / 6 / `input_scale`, is at most 2^-10, and writes zero codes there. In a block of scale byte 0 the `gate_up` check SHALL fail any nonzero code, and SHALL compare a reference value with 6 x 2^-10 x `input_scale`, the largest such a block holds.
+
+#### Scenario: Blocks of scale zero
+- **WHEN** at `input_scale` 1 a block of [0.012, 0, ...] is stored with scale byte 0 and code 7, and a block of [0.003, 0, ...] with scale byte 0 and zero codes, as the quantizer stores it
+- **THEN** the first fails, whatever columns are checked, even when code 7 is in a column that is not checked, and the second passes

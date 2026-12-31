@@ -700,11 +700,15 @@ In ordered mode, `gemm_moe_down_fp4` SHALL store each sorted row's weighted f32 
 
 ### Requirement: The grouped kernels read the decode GEMV's packed experts
 
-The grouped kernels SHALL read expert weights and scales from the decode GEMV's per-layer buffers in the packed tile layout, with no second copy. They SHALL convert scale bytes from S0E5M3 to E4M3 assuming every scale is normal; the host launch enforces that.
+The grouped kernels SHALL read expert weights and scales from the decode GEMV's per-layer buffers in the packed tile layout, with no second copy. They SHALL convert scale bytes from S0E5M3 to E4M3 assuming every scale is normal; the host launch enforces that. A normal E4M3 scale becomes an S0E5M3 byte from 0x48 to 0xbe, and the host launch SHALL refuse a layer with any other scale byte.
 
 #### Scenario: Same buffers as decode
 - **WHEN** a layer's grouped launch is bound
 - **THEN** its weight and scale arguments are the `gate_up.weight`, `gate_up.scale`, `down.weight` and `down.scale` buffers the decode GEMV reads
+
+#### Scenario: A scale byte above the normal range
+- **WHEN** a layer's `gate_up.scale` or `down.scale` holds the byte 0xbf, which the kernels' subtraction of 0x40 would turn into E4M3's NaN, or 0xff
+- **THEN** the layer check refuses the layer, naming it and the count of such bytes
 
 ### Requirement: A route table is validated before it reaches the device
 
@@ -1602,3 +1606,13 @@ A prompt chunk SHALL hand each MXFP8 GEMM of its GDN and QSA stages the rows tha
 #### Scenario: Edge values
 - **WHEN** x holds zeros, subnormals, values at both ends of the BF16 range and random finite bit patterns, for a token count that is not a multiple of 8
 - **THEN** both outputs equal the separate quantizers' byte for byte, and nothing past the last token is written
+
+### Requirement: The round's kernels do not need an MTP layer
+
+A plan for a block drafter with k drafts SHALL generate the row positions, accept, state select and device PLE row
+kernels for k drafts, k from 1 to 7, and none of the MTP layer's. A plan with `--mtp` SHALL generate the source it did
+before.
+
+#### Scenario: Seven drafts
+- **WHEN** Flash Next is planned for a block drafter with 7 drafts
+- **THEN** `accept_greedy`, `accept_sampled`, `state_select`, `verify_row_positions` and `ple_ngram_rows` are generated for 8 rows, and no kernel's name starts with `mtp_` or `gemv_mtp_`

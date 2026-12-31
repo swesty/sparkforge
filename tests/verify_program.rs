@@ -9,6 +9,9 @@ use sparkforge::plan::{self, Bf16Storage, Plan, PlanOpts};
 use sparkforge::target::GB10;
 
 mod common;
+use common::{tiny_chunk_config, tiny_verify_config};
+#[cfg(feature = "cuda")]
+use common::{random_checkpoint, random_checkpoint_of};
 
 const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
 
@@ -217,38 +220,6 @@ fn the_verify_pass_needs_its_width() {
     let program = DecodeProgram::build(&rows_only, 1).unwrap();
     let missing = program.bind_verify(&g, 5).unwrap().missing;
     assert!(missing.contains("verify_row_positions") && missing.contains("ple_history_save"), "{missing:?}");
-}
-
-/// The tiny decodable config with rows the verify pass can view at 16-byte strides: a PLE of four
-/// heads of 64 (144 bytes a row: `ple_ngram_rows` needs whole 16-byte blocks) and four GDN value
-/// heads (a projection row of 1,544 values, where two give 1,028). Its indexer selects 4 groups of
-/// 4 (a budget of 16 positions), so a 40-token prompt selects among up to 9 groups and a wrong
-/// compressed key can change which positions a query attends to.
-fn tiny_verify_config() -> serde_json::Value {
-    let mut config = common::decodable_tiny_config();
-    config["text_config"]["ple_embed_dim"] = serde_json::json!(256);
-    config["text_config"]["linear_num_value_heads"] = serde_json::json!(4);
-    config["text_config"]["indexer_budget"] = serde_json::json!(16);
-    config
-}
-
-/// [`tiny_verify_config`] at the shapes the prompt-chunk kernels take (`tests/prefill_chunk.rs`'s
-/// model), so the speculative run can also take its prompt in chunks (task 5.5).
-fn tiny_chunk_config() -> serde_json::Value {
-    let mut config = tiny_verify_config();
-    let text = config["text_config"].as_object_mut().unwrap();
-    for (key, value) in [
-        ("hidden_size", 512), ("moe_intermediate_size", 128), ("shared_expert_intermediate_size", 128),
-        ("linear_key_head_dim", 128), ("linear_value_head_dim", 128), ("indexer_head_dim", 128), ("hc_lowrank", 32),
-        ("vocab_size", 1024), ("eos_token_id", 0),
-        ("num_attention_heads", 12), ("num_key_value_heads", 1), ("head_dim", 256), ("indexer_n_heads", 4),
-        // The router GEMM needs whole 64s of experts.
-        ("num_experts", 64), ("num_experts_per_tok", 8),
-    ] {
-        text.insert(key.into(), serde_json::json!(value));
-    }
-    text.get_mut("rope_parameters").unwrap()["mrope_section"] = serde_json::json!([16, 8, 8]);
-    config
 }
 
 /// The tiny decodable checkpoint's plan with an MTP layer binds a complete verify pass, the plan
@@ -465,78 +436,6 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A small xorshift generator for the fixture's weights.
-#[cfg(feature = "cuda")]
-struct Rng(u64);
-
-#[cfg(feature = "cuda")]
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// A BF16 of random sign, exponent -8..=-2 and mantissa: magnitudes 2^-8 to just under 2^-1,
-    /// seven exponents, so the 12-bit storage packs every matrix with no escape.
-    fn bf16(&mut self) -> u16 {
-        let r = self.next();
-        ((r & 1) << 15 | (127 - 8 + (r >> 1) % 7) << 7 | (r >> 8) & 0x7f) as u16
-    }
-
-    /// An E4M3 of random sign, exponent 1..=8 (2^-6 up to 3.75) and mantissa: never NaN.
-    fn e4m3(&mut self) -> u8 {
-        let r = self.next();
-        ((r & 1) << 7 | (1 + (r >> 1) % 8) << 3 | (r >> 8) & 7) as u8
-    }
-}
-
-/// The tiny verify checkpoint with every tensor replaced by bounded random values: BF16 weights
-/// below 1/2, MXFP8 codes scaled by 2^-6, NVFP4 codes with block scales 1/4..1 and a global scale
-/// of 1/64, F32 norms below 1/4, and the PLE table's integer metadata as written.
-#[cfg(feature = "cuda")]
-fn random_checkpoint(name: &str) -> std::path::PathBuf {
-    random_checkpoint_of(name, tiny_verify_config())
-}
-
-/// [`random_checkpoint`] of `config`.
-#[cfg(feature = "cuda")]
-fn random_checkpoint_of(name: &str, config: serde_json::Value) -> std::path::PathBuf {
-    let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
-    let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
-    let dir = common::write_hybrid(name, &config, &ts, &common::TINY_VOCAB_SIZES);
-    let file = dir.join("model.safetensors");
-    let mut bytes = std::fs::read(&file).unwrap();
-    let header_end = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    let header: serde_json::Value = serde_json::from_slice(&bytes[8..header_end]).unwrap();
-    let mut rng = Rng(0x5eed_7750_0000_0001);
-    for (name, dtype, _) in &ts {
-        let offsets = &header[name]["data_offsets"];
-        let start = header_end + offsets[0].as_u64().unwrap() as usize;
-        let end = header_end + offsets[1].as_u64().unwrap() as usize;
-        let values = &mut bytes[start..end];
-        match *dtype {
-            "BF16" => values.as_chunks_mut::<2>().0.iter_mut().for_each(|v| *v = rng.bf16().to_le_bytes()),
-            "F32" if name.ends_with(".input_scale") || name.ends_with("ngram_embedding.weight_scale_2") => {
-                values.copy_from_slice(&1.0f32.to_le_bytes())
-            }
-            "F32" if name.ends_with(".weight_scale_2") => values.copy_from_slice(&(1.0f32 / 64.0).to_le_bytes()),
-            "F32" => values.as_chunks_mut::<4>().0.iter_mut()
-                .for_each(|v| *v = ((rng.next() % 1024) as f32 / 4096.0 - 0.125).to_le_bytes()),
-            // NVFP4 block scales 1/4..1 (E4M3 0x28..=0x38).
-            "F8_E4M3" if name.ends_with(".weight_scale") => values.iter_mut().for_each(|v| *v = 0x28 + (rng.next() % 17) as u8),
-            "F8_E4M3" => values.iter_mut().for_each(|v| *v = rng.e4m3()),
-            // MXFP8 block scales (E8M0 2^-6); every other U8 is packed FP4 codes.
-            "U8" if name.ends_with(".weight_scale") => values.fill(121),
-            "U8" => values.iter_mut().for_each(|v| *v = rng.next() as u8),
-            _ => {}
-        }
-    }
-    std::fs::write(&file, bytes).unwrap();
-    dir
-}
-
 /// On a GB10, the verify pass and state select of the tiny checkpoint with random weights against
 /// plain decode (`verify::verify_pass`): every accepted row's logits, and for every accepted count the
 /// state after the select and the fold, plain steps after it, and a second pass straight after the
@@ -744,4 +643,90 @@ fn the_checkpoint_s_mtp_prefill_matches_on_gb10() {
     }
     assert_eq!(rows.len(), 7);
     assert!(rows.iter().all(|r| r.err == 0.0 && !r.skipped), "{:#?}", rows.iter().filter(|r| r.err != 0.0).map(|r| &r.case).collect::<Vec<_>>());
+}
+
+/// On a GB10, `generate --repeatable` on the tiny checkpoint with random weights. With the experts' rows added in a fixed
+/// order, every speculative run of one chunked prompt leaves the same bits in the whole decode arena; the default
+/// order is run beside it and only reported. Then the command itself, plain, speculative and sampled: three
+/// processes each give the same ids.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_repeatable_run_leaves_the_same_bits_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_SPECULATE").is_none() {
+        return;
+    }
+    use sparkforge::engine::{memory::DecodeMemory, prefill::ChunkPlan, speculate};
+    use sparkforge::moe_prefill::Combine;
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    const STEPS: usize = 24;
+    const RUNS: usize = 5;
+    let dir = random_checkpoint_of("repeatable", tiny_chunk_config());
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
+    let ck = Checkpoint::open_dir(&resolved).unwrap();
+    // Two whole chunks and a short one.
+    let prompt: Vec<u32> = (0..133u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
+    let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
+    let g = codegen::generate(&plan);
+    {
+        let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+        // SAFETY: everything below runs on the engine's one new stream.
+        unsafe { e.ctx().disable_event_tracking() };
+        let e = e.on_new_stream().unwrap();
+        let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+        let step = program.bind_with_sampling(&g, false).unwrap();
+        let all = program.bind_speculation(&g, false, true).unwrap();
+        let (tokens, capacity) = (prompt.len() as u32, (prompt.len() + STEPS - 1) as u32);
+        for mode in [Combine::Atomic, Combine::Ordered] {
+            let chunk = ChunkPlan::new(&program, &step, tokens).unwrap().with_combine(mode);
+            let memory = DecodeMemory::prepare_round_chunked(&program, &all, &ck, capacity, chunk, tokens).unwrap();
+            let device = memory.allocate(e.stream(), &ck, &memory.admit().unwrap()).unwrap();
+            let mut differ = vec![];
+            // SAFETY: the plan, source, engine and memory belong together, and the graph has the memory to itself.
+            unsafe {
+                let (mut graph, programs) = speculate::capture(&e, e.stream().clone(), &program, &g, &memory, device, false, true, true).unwrap();
+                let mut run = || {
+                    let mut chunked = speculate::Chunked { engine: &e, generated: &g, step: &step, admission: None };
+                    let run = speculate::run(&mut graph, programs, &program, &memory, &ck, &prompt, STEPS, None, &[], Some(&mut chunked)).unwrap();
+                    assert_eq!(run.outcome.tokens.len(), STEPS - 1);
+                    (run.first, run.outcome.tokens, graph.read_arena().unwrap())
+                };
+                let first = run();
+                for i in 1..RUNS {
+                    let again = run();
+                    if again != first {
+                        let bytes = again.2.iter().zip(&first.2).filter(|(a, b)| a != b).count();
+                        differ.push(format!("run {i}: {bytes} bytes, {} ids", if (again.0, &again.1) == (first.0, &first.1) { "same" } else { "other" }));
+                    }
+                }
+            }
+            println!("{mode:?}: {} of {} runs left another arena: {differ:?}", differ.len(), RUNS - 1);
+            assert!(mode == Combine::Atomic || differ.is_empty(), "a fixed order left other bits: {differ:?}");
+        }
+    }
+    let run = |options: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("generate").arg(&dir)
+        .args(["--tokens", &prompt.iter().map(u32::to_string).collect::<Vec<_>>().join(","), "--steps", "24", "--repeatable"]).args(options).output().unwrap();
+    let drafter = common::random_drafter("repeatable_drafter", &common::tiny_drafter_config());
+    let drafter = drafter.to_str().unwrap();
+    // The 4-bit draft head would have 8 splits on this small model, and the drafter takes one.
+    let block = ["--drafter", drafter, "--drafts", "4", "--mtp-draft-head", "off"];
+    let sampled = ["--temperature", "0.7", "--seed", "7"];
+    for options in [&[][..], &["--mtp", "4"], &block, &sampled, &[&block[..], &sampled].concat()] {
+        let ids: Vec<String> = (0..3).map(|_| {
+            let out = run(options);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{options:?}: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+            text.lines().find(|l| l.starts_with("output ids: ")).unwrap_or_else(|| panic!("{options:?}: no ids in {text}")).to_string()
+        }).collect();
+        println!("{options:?}: {}", ids[0]);
+        assert!(ids.iter().all(|i| *i == ids[0]), "{options:?}: {ids:#?}");
+    }
+    // Where it would change nothing, it is refused.
+    // --serve-steps also refuses --tokens and --steps, so it is asked without them.
+    let serve = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("generate").arg(&dir).args(["--repeatable", "--serve-steps"]).output().unwrap();
+    for (out, options) in [(run(&["--token-by-token"]), ["--repeatable", "--token-by-token"]), (serve, ["--repeatable", "--serve-steps"])] {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("cannot be used with") && options.iter().all(|o| err.contains(o)), "{options:?}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -763,10 +763,20 @@ Whether speculation runs SHALL be settled before admission. With the PLE table o
   and the speculative state
 - **THEN** it decodes without speculation, admitted at plain decode's bytes
 
+### Requirement: Speculation with a drafter is admitted as one load
+
+With `generate --drafter`, one admission SHALL cover the target's load, the drafter's weights, cache, buffers and largest
+host copy, and room for one block of provisional positions, before any weight is copied. The MTP layer's caches SHALL NOT
+be counted or allocated.
+
+#### Scenario: Room for the target only
+- **WHEN** `generate --drafter` runs with memory for the target's speculative load but not for the drafter's
+- **THEN** admission refuses before any copy and names the bytes asked for and available
+
 ### Requirement: Plain generate chooses where the PLE table lives
 
-`generate` without `--mtp` SHALL load the PLE table on disk by default and resident with `--ple resident`. Resident,
-prompt chunks SHALL take their PLE rows from the GPU copy of the table, not from the checkpoint files, and those rows
+`generate` without `--mtp` or `--drafter` SHALL load the PLE table on disk by default and resident with
+`--ple resident`. Resident, with `--drafter` too, prompt chunks SHALL take their PLE rows from the GPU copy of the table, not from the checkpoint files, and those rows
 SHALL hold the bytes `--ple disk` reads. A resident table that does not fit SHALL be refused before any weight is
 copied, naming the bytes asked for and available.
 
@@ -774,8 +784,12 @@ copied, naming the bytes asked for and available.
 - **WHEN** `generate --ple resident` runs a 16,384-token prompt on Flash Next
 - **THEN** no prompt chunk reads PLE rows from the checkpoint files, and it reports that the table is resident
 
+#### Scenario: Prompt chunks with a drafter
+- **WHEN** `generate --drafter <dir>` takes a prompt in as chunks
+- **THEN** no chunk reads PLE rows from the checkpoint files
+
 #### Scenario: The default stays on disk
-- **WHEN** `generate` runs on Flash Next without `--mtp` or `--ple`
+- **WHEN** `generate` runs on Flash Next without `--mtp`, `--drafter` or `--ple`
 - **THEN** the PLE table stays on disk and prompt chunks read their rows from the checkpoint files
 
 #### Scenario: A resident table that does not fit
