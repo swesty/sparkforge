@@ -2,10 +2,11 @@
 //! against f64, each from the device's output of the kernel before it; the selection on exact ties; a
 //! split chunk against a whole one; and both against the one-token decode kernels.
 use super::moe_prefill::par_map;
+use super::mx8_rows::{exact, Mx8Rows};
 use super::{cfg, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
-use crate::codegen::QSA_PREFILL_KERNELS;
+use crate::codegen::{QSA_PREFILL_ATTENTION_MX8_KERNEL, QSA_PREFILL_KERNELS};
 use crate::fp4::{e4m3, e4m3_encode};
-use crate::input_prefill::Span;
+use crate::input_prefill::{Rows, Span};
 use crate::plan::{QsaPrefillPlan, QSA_PREFILL_TOKENS};
 use crate::qsa;
 use crate::qsa_prefill::{check_list, check_qsa, QsaCaches, QsaChunk, QsaPrefill, QsaWeights};
@@ -132,6 +133,8 @@ struct Device {
     list: CudaSlice<u32>,
     counts: CudaSlice<u32>,
     out: CudaSlice<u16>,
+    /// The output of the attention that writes MXFP8.
+    out_mx8: Mx8Rows,
 }
 
 /// What a call left behind.
@@ -153,7 +156,7 @@ impl Device {
             projection: s.memcpy_stod(&x.projection)?, norms: [norm(0)?, norm(1)?, norm(2)?, norm(3)?], ring: s.alloc_zeros((shape.ring + 1) * shape.id)?,
             compressed: s.alloc_zeros(positions / shape.r * shape.id)?, keys: s.alloc_zeros(positions * shape.cache_row())?, values: s.alloc_zeros(positions * shape.cache_row())?,
             index_queries: s.alloc_zeros(rows * shape.ih * shape.id)?, rope: s.alloc_zeros(rows * shape.half_rot)?, list: s.alloc_zeros(blocks * shape.width)?,
-            counts: s.alloc_zeros(blocks)?, out: s.alloc_zeros(rows * shape.q * shape.d)?,
+            counts: s.alloc_zeros(blocks)?, out: s.alloc_zeros(rows * shape.q * shape.d)?, out_mx8: Mx8Rows::new(s, rows, shape.q * shape.d)?,
         })
     }
 
@@ -168,6 +171,7 @@ impl Device {
         for b in [&mut self.rope, &mut self.list, &mut self.counts] {
             poison(s, b)?;
         }
+        self.out_mx8.reset(s)?;
         if start > 0 {
             let (groups, rows) = (start / shape.r * shape.id, start * shape.cache_row());
             s.memcpy_htod(&x.compressed[..groups], &mut self.compressed.slice_mut(..groups))?;
@@ -192,8 +196,13 @@ impl Device {
     fn chunk(&self, s: &CudaStream, shape: &Shape, at: usize) -> QsaChunk {
         QsaChunk {
             projection: from(span(s, &self.projection), at * shape.row * 2), index_queries: span(s, &self.index_queries), rope: span(s, &self.rope),
-            list: span(s, &self.list), counts: span(s, &self.counts), out: from(span(s, &self.out), at * shape.q * shape.d * 2),
+            list: span(s, &self.list), counts: span(s, &self.counts), out: Rows::Bf16(from(span(s, &self.out), at * shape.q * shape.d * 2)),
         }
+    }
+
+    /// [`Device::chunk`] with the MXFP8 output.
+    fn chunk_mx8(&self, s: &CudaStream, shape: &Shape, at: usize) -> QsaChunk {
+        QsaChunk { out: self.out_mx8.from(s, at), ..self.chunk(s, shape, at) }
     }
 
     fn read(&self, s: &Arc<CudaStream>) -> Result<Outputs> {
@@ -230,7 +239,7 @@ impl Ctx<'_> {
         let (p, g, e) = (self.p, self.g, self.e);
         let Some(plan) = p.qsa_prefill.as_ref() else { return Ok(()) };
         // A kernel missing from the manifest or the module gets no row, which `verify` fails.
-        if QSA_PREFILL_KERNELS.iter().any(|k| kernel(g, e, k).is_none()) {
+        if QSA_PREFILL_KERNELS.iter().chain([&QSA_PREFILL_ATTENTION_MX8_KERNEL]).any(|k| kernel(g, e, k).is_none()) {
             return Ok(());
         }
         let run = QsaPrefill::new(p, g, e)?;
@@ -241,16 +250,16 @@ impl Ctx<'_> {
         let mut dev = Device::new(&s, &host, &shape, longest)?;
         let mut all = 0f64;
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
-            let mut errs = [0f64; 3];
-            let mut what = [String::new(), String::new(), String::new()];
+            let mut errs = [0f64; 4];
+            let mut what = [String::new(), String::new(), String::new(), String::new()];
             for start in BTreeSet::from([0, later(&run, tokens)]) {
                 let (e, w) = self.qsa_against_f64(&run, &host, &mut dev, &shape, start, tokens)?;
-                for i in 0..3 {
+                for i in 0..4 {
                     errs[i] = errs[i].max(e[i]);
                     what[i] += &format!("; from {start}: {}", w[i]);
                 }
             }
-            for (i, name) in QSA_PREFILL_KERNELS.into_iter().enumerate() {
+            for (i, name) in QSA_PREFILL_KERNELS.into_iter().chain([QSA_PREFILL_ATTENTION_MX8_KERNEL]).enumerate() {
                 self.push(name, format!("{tokens} tok{}", what[i]), errs[i], None, 0.0);
             }
             all = errs.iter().fold(all, |a, &b| a.max(b));
@@ -265,9 +274,9 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// The errors of the three kernels over one chunk, and what each row reports. A value written
+    /// The errors of the three kernels and of the attention that writes MXFP8 over one chunk, and what each row reports. A value written
     /// outside the chunk's own makes its kernel's error infinite.
-    fn qsa_against_f64(&mut self, run: &QsaPrefill, x: &Host, dev: &mut Device, z: &Shape, start: usize, tokens: usize) -> Result<([f64; 3], [String; 3])> {
+    fn qsa_against_f64(&mut self, run: &QsaPrefill, x: &Host, dev: &mut Device, z: &Shape, start: usize, tokens: usize) -> Result<([f64; 4], [String; 4])> {
         let s = self.e.stream().clone();
         let m = &self.p.model;
         let inv = qsa::inv_freq(m.rope_theta, 2 * z.half_rot as u32);
@@ -383,10 +392,14 @@ impl Ctx<'_> {
         };
         let finite = par_map(tokens, |t| o.out[t * z.q * z.d..][..z.q * z.d].iter().all(|&v| bf2f(v).is_finite())).into_iter().all(|f| f);
         let union: u64 = counts[..blocks].iter().map(|&c| u64::from(c)).sum();
-        Ok(([prep, select, past(attention, finite && poisoned(&o.out[tokens * z.q * z.d..]))], [
+        // SAFETY: as above; the first call left the attention's inputs.
+        unsafe { run.attend(&dev.weights(&s), &dev.caches(&s), &dev.chunk_mx8(&s, z, 0), start as u32, tokens as u32)? };
+        let differ = dev.out_mx8.differ(&s, &o.out[..tokens * z.q * z.d])?;
+        Ok(([prep, select, past(attention, finite && poisoned(&o.out[tokens * z.q * z.d..])), exact(differ)], [
             format!("every value, {near} key codes one off, {ties} further at a rounding tie"),
             format!("{scored} tokens, {swapped} with a near tie, {:.0} groups read per token", union as f64 / tokens as f64),
             format!("{} tokens", rows.len()),
+            format!("{differ} bytes differ from the host quantizer of {}'s output", QSA_PREFILL_KERNELS[2]),
         ]))
     }
 
@@ -467,7 +480,14 @@ impl Ctx<'_> {
             }
             let err = if wrong == 0 && nans > 0 { 0.0 } else { f64::INFINITY };
             self.push(QSA_PREFILL_KERNELS[2], format!("{tokens} tok from {start}, {} NaN bytes in V: {nans} outputs are NaN, {wrong} wrong", bad.len()), err, None, 0.0);
-            all = all.max(err);
+            // A NaN in V also sends its block down the kernel's slow path, so this checks that path's store.
+            // SAFETY: as above.
+            unsafe { run.attend(&dev.weights(&s), &dev.caches(&s), &dev.chunk_mx8(&s, z, 0), start as u32, tokens as u32)? };
+            let differ = dev.out_mx8.differ(&s, &out[..tokens * z.q * z.d])?;
+            let from_kernel = dev.out_mx8.differ_from_kernel(self.e, &dev.out, tokens)?;
+            self.push(QSA_PREFILL_ATTENTION_MX8_KERNEL, format!("{tokens} tok from {start}, {} NaN bytes in V: of {}'s output, {differ} bytes differ from the host quantizer and {from_kernel} from quant_mx8_rows", bad.len(), QSA_PREFILL_KERNELS[2]),
+                exact(differ + from_kernel), None, 0.0);
+            all = all.max(err).max(exact(differ + from_kernel));
         }
         Ok(all)
     }
@@ -546,19 +566,28 @@ impl Ctx<'_> {
         for (tokens, mut cuts) in lengths {
             cuts.retain(|&c| c < tokens);
             let first = later(run, tokens);
-            let mut call = |parts: &[Range<usize>]| -> Result<Outputs> {
+            // The outputs of the parts, and the bytes that the attention writing MXFP8 has wrong after any of them.
+            let mut call = |parts: &[Range<usize>]| -> Result<(Outputs, usize)> {
                 dev.reset(&s, x, z, first)?;
+                let mut wrong = 0;
                 for part in parts {
-                    // SAFETY: the ranges are `dev`'s live allocations.
-                    unsafe { run.attention(&dev.weights(&s), &dev.caches(&s), &dev.chunk(&s, z, part.start), (first + part.start) as u32, part.len() as u32)? };
+                    let (w, c, start, n) = (dev.weights(&s), dev.caches(&s), (first + part.start) as u32, part.len() as u32);
+                    // SAFETY: the ranges are `dev`'s live allocations; the first call leaves the second one's inputs.
+                    unsafe {
+                        run.attention(&w, &c, &dev.chunk(&s, z, part.start), start, n)?;
+                        run.attend(&w, &c, &dev.chunk_mx8(&s, z, part.start), start, n)?;
+                    }
+                    // Every row so far: a part must also leave the ones before it alone, and those after it unwritten.
+                    wrong += dev.out_mx8.differ(&s, &s.memcpy_dtov(&dev.out.slice(..part.end * wide))?)?;
                 }
-                dev.read(&s)
+                Ok((dev.read(&s)?, wrong))
             };
-            let whole = call(&[0..tokens])?;
+            let (whole, mut mx8_wrong) = call(&[0..tokens])?;
             let mut err = 0f64;
             let mut differ = vec![];
             for (name, cut) in [("a second run".to_string(), 0)].into_iter().chain(cuts.iter().map(|&c| (format!("the split at {c}"), c))) {
-                let again = if cut == 0 { call(&[0..tokens])? } else { call(&[0..cut, cut..tokens])? };
+                let (again, wrong) = if cut == 0 { call(&[0..tokens])? } else { call(&[0..cut, cut..tokens])? };
+                mx8_wrong += wrong;
                 if cut % QSA_PREFILL_TOKENS as usize == 0 {
                     if again != whole {
                         differ.push(name);
@@ -575,7 +604,9 @@ impl Ctx<'_> {
             }
             self.push_covering(ROW, &QSA_PREFILL_KERNELS, format!("{tokens} tok run twice and split at {cuts:?}: {}",
                 if differ.is_empty() { "caches bitwise, output bitwise or, at a cut inside a block, in tolerance".into() } else { format!("{} DIFFERS", differ.join(", ")) }), err, None, 0.0);
-            all = all.max(err);
+            self.push(QSA_PREFILL_ATTENTION_MX8_KERNEL, format!("{tokens} tok run twice and split at {cuts:?}: {mx8_wrong} bytes differ from the host quantizer of {}'s output, after every part", QSA_PREFILL_KERNELS[2]),
+                exact(mx8_wrong), None, 0.0);
+            all = all.max(err).max(exact(mx8_wrong));
             if tokens == short {
                 all = all.max(self.qsa_against_decode(run, x, dev, z, &whole, tokens)?);
             }
@@ -616,7 +647,7 @@ impl Ctx<'_> {
             launch(prep, &[at(index), at(w.index_q_norm), at(w.index_k_norm), at(k.raw_ring), at(k.compressed), pos, index_q])?;
             launch(select, &[index_q, at(k.compressed), pos, span(&s, &scores).ptr, span(&s, &counter).ptr, chosen])?;
             launch(append, &[at(c.projection), at(w.q_norm), at(w.k_norm), pos, q, at(k.keys), at(k.values)])?;
-            let mut args = vec![q, at(c.projection), chosen, pos, at(k.keys), at(k.values), at(c.out)];
+            let mut args = vec![q, at(c.projection), chosen, pos, at(k.keys), at(k.values), span(&s, &dev.out).ptr + (t * z.q * z.d * 2) as u64];
             if tc {
                 args.extend([span(&s, &parts).ptr, span(&s, &attn_counter).ptr]);
             }
@@ -657,6 +688,10 @@ impl Ctx<'_> {
         let prep = time_us_cold(&s, ev, || unsafe { run.prep(&w, &k, &c.appended(), 0, tokens) })?;
         let select = time_us_cold(&s, ev, || unsafe { run.select(&k, &c, 0, tokens) })?;
         let attend = time_us_cold(&s, ev, || unsafe { run.attend(&w, &k, &c, 0, tokens) })?;
+        let q = dev.chunk_mx8(&s, z, 0);
+        check_qsa(run.plan, run.ring, &w, &k, &q, 0, tokens)?;
+        // SAFETY: as above.
+        let attend_mx8 = time_us_cold(&s, ev, || unsafe { run.attend(&w, &k, &q, 0, tokens) })?;
         let t = tokens as usize;
         let union: u64 = s.memcpy_dtov(&dev.counts.slice(..run.plan.blocks(tokens) as usize))?.iter().map(|&c| u64::from(c)).sum();
         // DRAM traffic: the projection's rows, the caches and the output. A block's K/V reads mostly hit
@@ -671,6 +706,9 @@ impl Ctx<'_> {
         for ((name, spread), bytes) in QSA_PREFILL_KERNELS.into_iter().zip([&prep, &select, &attend]).zip(bytes) {
             self.push(name, format!("{t} tok: bench, {spread}"), err, Some(spread.median), bytes as f64);
         }
+        let wide = z.q * z.d;
+        self.push(QSA_PREFILL_ATTENTION_MX8_KERNEL, format!("{t} tok: bench, {attend_mx8}"), err, Some(attend_mx8.median),
+            (bytes[2] - t * wide * 2) as f64 + crate::mx8::rows_bytes(t as u64, wide as u64) as f64);
         self.push_covering(ROW, &QSA_PREFILL_KERNELS, format!("{t} tok: bench, {:.0} groups read per token, one layer {:.2} ms, {layers} layers {:.3} s, {stage}",
             union as f64 / t as f64, stage.median / 1e3, stage.median * f64::from(layers) / 1e6), err, Some(stage.median), bytes.iter().sum::<usize>() as f64);
         Ok(())

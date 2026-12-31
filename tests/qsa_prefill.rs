@@ -1,9 +1,9 @@
 //! QSA at prefill (OpenSpec change `add-prefill-attention`), host side: the plan, the generated
 //! kernels and the checks before a launch.
 use serde_json::{json, Value};
-use sparkforge::codegen::{self, QSA_PREFILL_KERNELS};
+use sparkforge::codegen::{self, QSA_PREFILL_ATTENTION_MX8_KERNEL, QSA_PREFILL_KERNELS};
 use sparkforge::config::ModelSpec;
-use sparkforge::input_prefill::Span;
+use sparkforge::input_prefill::{Rows, Span};
 use sparkforge::plan::{self, Plan, PlanOpts, QsaPrefillPlan};
 use sparkforge::qsa_prefill::{check_append, QsaAppend, check_list, check_qsa, QsaCaches, QsaChunk, QsaWeights};
 use sparkforge::target::{Target, GB10};
@@ -45,8 +45,9 @@ fn the_kernels_are_generated_with_the_plans_launches() {
     let g = codegen::generate(&plan_on(&raw(), &GB10));
     let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
     let made: Vec<&str> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|k| k.starts_with("qsa_prefill")).collect();
-    assert_eq!(made, QSA_PREFILL_KERNELS);
-    for name in QSA_PREFILL_KERNELS {
+    let names: Vec<&str> = QSA_PREFILL_KERNELS.into_iter().chain([QSA_PREFILL_ATTENTION_MX8_KERNEL]).collect();
+    assert_eq!(made, names);
+    for name in names {
         let k = g.kernels.iter().find(|k| k.entry == name).unwrap();
         assert_eq!(k.status, "generated", "{name}");
         assert!(codegen::kernel_body(src, name).is_some(), "{name} has a body");
@@ -58,6 +59,7 @@ fn the_kernels_are_generated_with_the_plans_launches() {
     }
     let launch = |name: &str| { let k = g.kernels.iter().find(|k| k.entry == name).unwrap(); (k.grid, k.block) };
     assert_eq!((launch("qsa_prefill_select"), launch("qsa_prefill_attention")), (([4096, 1, 1], 512), ([4096, 2, 1], 192)));
+    assert_eq!(launch(QSA_PREFILL_ATTENTION_MX8_KERNEL), launch("qsa_prefill_attention"));
 }
 
 #[test]
@@ -110,7 +112,7 @@ fn operands(x: &QsaPrefillPlan, start: u64, t: u64) -> (QsaWeights, QsaCaches, Q
     let w = QsaWeights { q_norm: span(512), k_norm: span(512), index_q_norm: span(256), index_k_norm: span(256) };
     let caches = QsaCaches { raw_ring: span(4 * 256), compressed: span((end / 4).max(1) * 256), keys: span(end * 512), values: span(end * 512) };
     let [queries, rope, list, counts] = x.scratch(t as u32).map(|(_, bytes)| bytes);
-    let c = QsaChunk { projection: span(t * u64::from(x.projection_width) * 2), index_queries: span(queries), rope: span(rope), list: span(list), counts: span(counts), out: span(t * 6144 * 2) };
+    let c = QsaChunk { projection: span(t * u64::from(x.projection_width) * 2), index_queries: span(queries), rope: span(rope), list: span(list), counts: span(counts), out: Rows::Bf16(span(t * 6144 * 2)) };
     (w, caches, c)
 }
 
@@ -139,11 +141,18 @@ fn a_call_with_a_short_misaligned_or_shared_buffer_is_refused() {
     y.list.bytes -= 4;
     assert!(refused(&caches, &y, 8, 100).starts_with("the group lists holds"));
     y = c;
-    y.out.ptr += 8;
+    let Rows::Bf16(out) = c.out else { unreachable!() };
+    y.out = Rows::Bf16(Span { ptr: out.ptr + 8, ..out });
     assert!(refused(&caches, &y, 8, 100).ends_with("is not 16-byte aligned"));
     y = c;
-    y.out = y.projection;
+    y.out = Rows::Bf16(y.projection);
     assert_eq!(refused(&caches, &y, 8, 100), "the output is written and overlaps the projection");
+    // An MXFP8 output takes a byte a value and one a block of 32, in two buffers.
+    let far = |i: u64, bytes: u64| Span { ptr: (1 << 50) + (i << 32), bytes };
+    let mx8 = |values: u64, scales: u64| QsaChunk { out: Rows::Mx8([far(0, values), far(1, scales)]), ..c };
+    check_qsa(&x, 4, &w, &caches, &mx8(100 * 6144, 100 * 192), 8, 100).unwrap();
+    assert_eq!(refused(&caches, &mx8(100 * 6144 - 1, 100 * 192), 8, 100), "the quantized output holds 614399 bytes; 100 tokens need 614400");
+    assert_eq!(refused(&caches, &mx8(100 * 6144, 100 * 192 - 1), 8, 100), "the output's scales holds 19199 bytes; 100 tokens need 19200");
     let shared = QsaCaches { values: caches.keys, ..caches };
     assert_eq!(refused(&shared, &c, 8, 100), "the key cache is written and overlaps the value cache");
     // A verify pass's wider ring (SHA-775: 4 + 8 - 1 slots) needs that many slots, and no ring is

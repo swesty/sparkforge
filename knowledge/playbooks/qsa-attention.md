@@ -273,6 +273,10 @@ probes:runs/2026-12-28-SHA-757-qsa-prefill-16k-nan).
 | `qsa_prefill_attention` | 13.1 ms | query norm and rotation, attention, output gate |
 | one layer | 15.6 ms | the three together |
 
+SHA-1457 made the attention write its output in the MXFP8 that `gemm_qsa_o_proj` reads (`qsa_prefill_attention_mx8`): 13.52 ms against 13.35
+for the BF16 form, which also needed a 1.30 ms quantizer after it (measured: medians of 3, probes:runs/2026-12-31-SHA-1457-r1-* to `-r3-*`).
+See [prefill-gemm.md](prefill-gemm.md), "sparkforge MXFP8".
+
 SHA-1407 moved the attention's `log2(e) / 16` from the query to the FP32 score, as in decode. That costs nothing measurable:
 old and new alternated three times took 13.58, 13.52, 13.50 and 13.78, 13.45, 13.46 ms (measured:
 probes:SHA-1407-qsa-prefill-checks/time-pair.txt). Alone it took 13.2 ms, and the layer 15.8 (measured:

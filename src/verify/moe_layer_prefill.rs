@@ -334,7 +334,7 @@ impl Ctx<'_> {
         let mx8 = |b: &[CudaSlice<u8>; 2]| -> Result<[Vec<u8>; 2]> { Ok([s.memcpy_dtov(&b[0])?, s.memcpy_dtov(&b[1])?]) };
         let steps = Steps { x_mx8: mx8(&sep.x_mx8)?, gate_up: s.memcpy_dtov(&sep.gate_up)?, act: s.memcpy_dtov(&sep.act)?, act_mx8: mx8(&sep.act_mx8)?,
                             out: s.memcpy_dtov(&sep.out)?, gated: s.memcpy_dtov(&sep.gated)? };
-        drop((sep, experts));
+        drop(sep);
 
         // Each call's routing is the ordered call's, bitwise: each started from poisoned buffers, so a
         // stage one call skipped leaves its poison.
@@ -352,6 +352,7 @@ impl Ctx<'_> {
             self.step_rows(l, r, &x, &steps),
             self.folded_rows(&steps, &[("ordered", &out.shared, &ordered_seed), ("atomic", &atomic_shared, &seed)], tu),
             self.layer_rows(l, g, r, &x, &out, &acc_repeat, &acc_atomic, &seed)?,
+            self.quant_edges(e, l, sk, &w, scratch)?,
         ];
         Ok(errs.into_iter().fold(0.0, f64::max))
     }
@@ -441,11 +442,37 @@ impl Ctx<'_> {
         let cols = super::moe_prefill::distinct(&mut self.rng, g.inter as usize, SAMPLED_COLS);
         let c = mp::routed_check(&r.syn.bank(), x, r.syn.input_scale[0], &out.table, q, &out.inter, &tokens, &cols)?;
         let err_q = if c.quant_bad == 0 { 0.0 } else { f64::INFINITY };
-        self.push("quant_fp4_rows", format!("{tu} tok, in the layer call: {} bytes differ from the host quantizer", c.quant_bad), err_q, None, 0.0);
+        self.push("quant_mx8_fp4_rows_gate", format!("{tu} tok, in the layer call: {} bytes of the NVFP4 rows differ from the host quantizer", c.quant_bad), err_q, None, 0.0);
         let err_gu = if atomic_same { c.gate_up_err } else { f64::INFINITY };
         self.push("gemm_moe_gate_up_fp4", format!("{tu} tok, in the layer call: {} rows from the host's quantized x ({SAMPLED_TOKENS} tok every column, the rest at {SAMPLED_COLS}), {} saturated; atomic call's q and intermediate {}",
             c.rows, c.saturated, if atomic_same { "equal the ordered call's" } else { "DIFFER from the ordered call's" }), err_gu, None, 0.0);
         Ok(err_q.max(err_gu))
+    }
+
+    /// The merged quantizer against the two separate ones, byte for byte, on [`mx8::edge_activations`] and on
+    /// rows of random bits (any finite value, denormals included), one token more than a whole number of its
+    /// blocks of tokens, and nothing written past the last one.
+    fn quant_edges(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, sk: &mp::SharedKernels, w: &mp::LayerWeights, scratch: &mut mp::MoePrefillScratch) -> Result<f64> {
+        let (s, h) = (e.stream().clone(), l.hidden as usize);
+        let mut x = mx8::edge_activations(h);
+        let tokens = (x.len() / h + 2).next_multiple_of(8) + 1;
+        ensure!(tokens < l.tokens as usize, "a plan of {} tokens is too short for {tokens} edge rows", l.tokens);
+        x.extend((x.len()..tokens * h).map(|_| { let b = self.rng.next_u64() as u16; if b & 0x7f80 == 0x7f80 { b ^ 0x4000 } else { b } }));
+        let dx = s.memcpy_stod(&x)?;
+        poison(&s, scratch, l.topk as usize)?;
+        mp::shared_quant(e, sk, w, &dx, tokens as u32, scratch)?;
+        let (row, scales) = (crate::fp4::quant_row_bytes(h), h / mx8::BLOCK);
+        let got = [s.memcpy_dtov(&scratch.shared_x_values)?, s.memcpy_dtov(&scratch.shared_x_scales)?, s.memcpy_dtov(&scratch.q)?];
+        let gates = s.memcpy_dtov(&scratch.shared_gates)?;
+        poison(&s, scratch, l.topk as usize)?;
+        mp::separate_quantizers(e, sk, w, &dx, tokens as u32, scratch)?;
+        let want = [s.memcpy_dtov(&scratch.shared_x_values)?, s.memcpy_dtov(&scratch.shared_x_scales)?, s.memcpy_dtov(&scratch.q)?];
+        let n: Vec<usize> = got.iter().zip(&want).map(|(a, b)| differing(a, b)).collect();
+        let past = got.iter().zip([h, scales, row]).map(|(b, r)| b[tokens * r..].iter().filter(|&&v| v != 0xff).count()).sum::<usize>()
+            + gates[tokens..].iter().flat_map(|v| v.to_ne_bytes()).filter(|&v| v != 0xff).count();
+        let err = if n.iter().sum::<usize>() + past == 0 { 0.0 } else { f64::INFINITY };
+        self.push("quant_mx8_fp4_rows_gate", format!("{tokens} tok of edge values and random bits: {} MXFP8 bytes and {} NVFP4 bytes differ from the separate quantizers', {past} bytes of either or of the gates written past the last token", n[0] + n[1], n[2]), err, None, 0.0);
+        Ok(err)
     }
 
     /// The three folded kernels' outputs in each mode's call against the separate steps', byte for byte. The
@@ -454,7 +481,7 @@ impl Ctx<'_> {
         let mut worst = 0f64;
         for (mode, call, seed) in calls {
             for (kernel, what, n) in [
-                ("quant_mx8_rows_gate", "quantized x", differing_mx8(&call.x_mx8, &steps.x_mx8)),
+                ("quant_mx8_fp4_rows_gate", "MXFP8 x", differing_mx8(&call.x_mx8, &steps.x_mx8)),
                 ("gemm_shared_act", "quantized activation", differing_mx8(&call.act_mx8, &steps.act_mx8)),
                 ("gemm_shared_down_gated", "gated output", differing(&bytes_of_u16(seed), &bytes_of_u16(&steps.gated))),
             ] {
@@ -553,7 +580,7 @@ impl Ctx<'_> {
             }
         }
         let covers: Vec<&str> = MOE_LAYER_CALL_KERNELS.iter()
-            .chain(&["quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4_ordered", "moe_prefill_combine"])
+            .chain(&["gemm_moe_gate_up_fp4", "gemm_moe_down_fp4_ordered", "moe_prefill_combine"])
             .copied().collect();
         self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok, BM {}: ordered layer against f64 ({SAMPLED_TOKENS} tok every column, the rest at {SAMPLED_COLS}){}",
             g.bm, first.unwrap_or_default()), err, None, 0.0);
@@ -661,12 +688,13 @@ impl Ctx<'_> {
         let tf = |n: u32, k: u32, us: f64| 2.0 * f64::from(t) * f64::from(n) * f64::from(k) / (us * 1e-6) / 1e12;
         self.push("gemm_moe_router", format!("{t} tok: bench, {:.0} TFLOP/s, {rc} weight copies", tf(l.router.n, l.router.k, router_us)), check_err, Some(router_us), 0.0);
         self.push("moe_prefill_topk", format!("{t} tok: bench"), check_err, Some(topk_us), (tu * l.experts as usize * 4) as f64);
-        self.push("quant_mx8_rows_gate", format!("{t} tok: bench, x to MXFP8 and the gates"), check_err, Some(quant_us), (tu * h) as f64 * (2.0 + 1.0 + 1.0 / mx8::BLOCK as f64));
+        self.push("quant_mx8_fp4_rows_gate", format!("{t} tok: bench, x to MXFP8 and NVFP4, and the gates"), check_err, Some(quant_us),
+            (tu * h * 2 + tu * crate::fp4::quant_row_bytes(h)) as f64 + mx8::rows_bytes(tu as u64, h as u64) as f64);
         for (name, tile, us) in [("gemm_shared_act", &l.shared_gate_up, act_us), ("gemm_shared_down_gated", &l.shared_down, down_us)] {
             self.push(name, format!("{t} tok: bench, {:.0} TFLOP/s, {sc} weight copies", tf(tile.n, tile.k, us)), check_err, Some(us), 0.0);
         }
-        self.push_covering(BENCH_ROW, &["quant_mx8_rows_gate", "gemm_shared_act", "gemm_shared_down_gated"],
-            format!("{t} tok: shared expert (quantize x with the gates, gate·up to MXFP8 activation, gated down) {:.3} ms, {sc} weight copies", shared_us / 1e3), check_err, Some(shared_us), 0.0);
+        self.push_covering(BENCH_ROW, &["quant_mx8_fp4_rows_gate", "gemm_shared_act", "gemm_shared_down_gated"],
+            format!("{t} tok: shared expert (quantize x for both experts with the gates, gate·up to MXFP8 activation, gated down) {:.3} ms, {sc} weight copies", shared_us / 1e3), check_err, Some(shared_us), 0.0);
 
         // The replayed layers: tables first (the copies the routed stages rotate over depend on the
         // experts the busiest layer touches), then each layer's table and routed stages.
@@ -702,18 +730,18 @@ impl Ctx<'_> {
             let mut time = |stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
                 super::time_us_rotated(&s, self.ev()?, iters, |i| stage(&mut mp::Grouped::bind(e, g, &layers[i as usize % copies], t, routes, &mut a, Combine::Atomic)?))
             };
-            let lt = mp::LayerTimes { layer: *layer, table_us, quant_us: time(|g| g.quant())?, gate_up_us: time(|g| g.gate_up())?, down_us: time(|g| g.down())?,
-                routed_us: time(|g| g.run())? };
+            let lt = mp::LayerTimes { layer: *layer, table_us, gate_up_us: time(|g| g.gate_up())?, down_us: time(|g| g.down())?,
+                routed_us: time(|g| g.run_quantized())? };
             let err = check_err.max(table_err);
             worst = worst.max(err);
             let floor = mp::weight_floor_ms(host.touched(), g.hidden, g.inter);
-            self.push_covering(BENCH_ROW, &["moe_route_count", "moe_route_scan", "moe_route_scatter", "quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4"],
+            self.push_covering(BENCH_ROW, &["moe_route_count", "moe_route_scan", "moe_route_scatter", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4"],
                 format!("{}, floor {floor:.2} ms ({} experts)", lt.line(), host.touched()), err, Some(lt.routed_us + lt.table_us), 0.0);
             rows.push(lt);
         }
         let sums = mp::BenchSums::new(&rows, &once, self.p.model.layers)?;
         let covers: Vec<&str> = MOE_LAYER_CALL_KERNELS.iter()
-            .chain(&["quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4"]).copied().collect();
+            .chain(&["gemm_moe_gate_up_fp4", "gemm_moe_down_fp4"]).copied().collect();
         self.push_covering(BENCH_ROW, &covers, sums.line(t), worst, Some(sums.total_ms * 1e3), 0.0);
         Ok(())
     }

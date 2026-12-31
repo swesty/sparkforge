@@ -443,11 +443,12 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         let ys = u64::from(codegen::hc_down_stride(&round_plan)) * 2;
         assert_eq!(StreamsOut::sizes(&pr, &chunk, prompt).unwrap(), [100 * row, u64::from(chunk.tokens()) * ys, 8 * row]);
         let extra = chunk.bytes().unwrap() + gather_bytes(&round.weights().ple_table, Some(&chunk)).unwrap() + StreamsOut::bytes(&pr, &chunk, prompt).unwrap();
-        // The MTP prefill's blocks fit in the memory the chunk frees before they run.
+        // The MTP prefill's blocks run in the memory the chunk frees, and only what they need beyond it is added.
         let blocks = sparkforge::engine::mtp_blocks::block_bytes(&round_plan, prompt).unwrap();
-        assert!(blocks > 64 * 2 * row && blocks <= chunk.bytes().unwrap(), "{blocks} bytes of blocks");
+        let beyond = blocks.saturating_sub(chunk.bytes().unwrap());
+        assert!(blocks > 64 * 2 * row && beyond > 0, "{blocks} bytes of blocks, {beyond} beyond the chunk's");
         let chunked = DecodeMemory::prepare_round_chunked(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity, chunk, prompt).unwrap();
-        assert_eq!(chunked.total_bytes(), round.total_bytes() + extra);
+        assert_eq!(chunked.total_bytes(), round.total_bytes() + extra + beyond);
         assert_eq!((chunked.weights().bytes, chunked.arena().bytes()), (round.weights().bytes, round.arena().bytes()));
         assert_eq!(chunked.chunk().map(|c| c.tokens()), Some(64));
     }

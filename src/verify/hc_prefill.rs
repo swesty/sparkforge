@@ -2,12 +2,13 @@
 //! gpu-verification): every kernel against f64, each from the device's output of the kernel before
 //! it; a split chunk against a whole one; and both against the one-token decode kernels.
 use super::moe_prefill::par_map;
+use super::mx8_rows::{exact, Mx8Rows};
 use super::{cfg, gemm_row, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
 use crate::bf12::{self, Layout};
-use crate::codegen::{hc_prefill_entries, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL};
+use crate::codegen::{hc_prefill_entries, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
 use crate::hc::{bf16_round, bf2f, f2bf};
 use crate::hc_prefill::{DownWeights, HcPrefill, MixerChunk, MixerWeights, PackedRows, Pending};
-use crate::input_prefill::Span;
+use crate::input_prefill::{Rows, Span};
 use crate::plan::HcPrefillPlan;
 use anyhow::{ensure, Result};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg};
@@ -105,6 +106,8 @@ struct Device {
     activated: CudaSlice<u16>,
     injection_out: CudaSlice<u16>,
     out: CudaSlice<u16>,
+    /// The output of the kernel that writes MXFP8, if the plan has it.
+    out_mx8: Option<Mx8Rows>,
 }
 
 /// Fills a buffer with [`POISON`].
@@ -139,6 +142,7 @@ impl Device {
             state_out: s.alloc_zeros(rows * shape.wide())?, factors: s.alloc_zeros(rows * shape.s)?,
             partials: s.alloc_zeros(plan.partial_bytes(call) as usize / 4 + spare)?,
             activated: s.alloc_zeros(rows * shape.l)?, injection_out: s.alloc_zeros(rows * shape.s)?, out: s.alloc_zeros(rows * shape.h)?,
+            out_mx8: plan.quantize.then(|| Mx8Rows::new(s, rows, shape.h)).transpose()?,
         })
     }
 
@@ -158,7 +162,7 @@ impl Device {
             state: row(&self.state, shape.wide()),
             pending: (kind != Kind::First).then(|| Pending { block: row(&self.block, shape.h), injection: row(&self.injection, shape.s) }),
             state_out: row(&self.state_out, shape.wide()), factors: from(span(s, &self.factors), at * shape.s * 4), partials: span(s, &self.partials),
-            activated: row(&self.activated, shape.l), injection_out: (kind != Kind::Final).then(|| row(&self.injection_out, shape.s)), out: row(&self.out, shape.h),
+            activated: row(&self.activated, shape.l), injection_out: (kind != Kind::Final).then(|| row(&self.injection_out, shape.s)), out: Rows::Bf16(row(&self.out, shape.h)),
         }
     }
 
@@ -168,6 +172,7 @@ impl Device {
         }
         poison(s, &mut self.factors)?;
         poison(s, &mut self.partials)?;
+        self.out_mx8.as_mut().map_or(Ok(()), |b| b.reset(s))?;
         self.packed.as_mut().map_or(Ok(()), |(_, weights)| poison(s, weights))
     }
 
@@ -251,11 +256,13 @@ impl Ctx<'_> {
         let mut all = 0f64;
         let (combine, down) = if run.one_pass { (HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_KERNEL) } else { ("hc_prefill_combine", "hc_prefill_down") };
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
-            let mut errs = [0f64; 4];
+            let (mut errs, mut differ) = ([0f64; 5], 0);
             for kind in [Kind::First, Kind::Combining, Kind::Final] {
-                for (a, b) in errs.iter_mut().zip(self.mixer_against_f64(run, host, dev, shape, tokens, kind)?) {
+                let (e, wrong) = self.mixer_against_f64(run, host, dev, shape, tokens, kind)?;
+                for (a, b) in errs.iter_mut().zip(e) {
                     *a = a.max(b);
                 }
+                differ += wrong;
             }
             let case = |what: &str| format!("{tokens} tok, first, combining and final mixer: {what}");
             if plan.unpack {
@@ -264,6 +271,9 @@ impl Ctx<'_> {
             self.push(combine, case("every value and factor"), errs[1], None, 0.0);
             self.push(down, case("sampled rows and columns"), errs[2], None, 0.0);
             self.push("hc_prefill_up", case("sampled rows and columns"), errs[3], None, 0.0);
+            if plan.quantize {
+                self.push(HC_PREFILL_UP_MX8_KERNEL, case(&format!("{differ} bytes differ from the host quantizer of hc_prefill_up's output")), errs[4], None, 0.0);
+            }
             all = errs.iter().fold(all, |a, &b| a.max(b));
         }
         all = all.max(self.mixer_exact_buffers(run, host, shape)?);
@@ -304,9 +314,9 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// The errors of the unpack, combine, down and up kernels over one chunk. A value written outside
-    /// the chunk's rows makes its kernel's error infinite.
-    fn mixer_against_f64(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape, tokens: usize, kind: Kind) -> Result<[f64; 4]> {
+    /// The errors of the unpack, combine, down and up kernels, and of the up that writes MXFP8, over one
+    /// chunk, and that last one's wrong bytes. A value written outside the chunk's rows makes its kernel's error infinite.
+    fn mixer_against_f64(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape, tokens: usize, kind: Kind) -> Result<([f64; 5], usize)> {
         let s = self.e.stream().clone();
         let (h, sn, l, wide, eps) = (shape.h, shape.s, shape.l, shape.wide(), self.p.model.rms_eps);
         dev.reset(&s)?;
@@ -314,6 +324,14 @@ impl Ctx<'_> {
         unsafe { run.mixer(&dev.weights(&s, kind), &dev.chunk(&s, shape, 0, kind), tokens as u32)? };
         let (o, clean) = dev.read(&s, run.plan, shape, tokens, tokens, kind)?;
         let row = |v: &[u16], t: usize, width: usize| v[t * width..][..width].to_vec();
+        let mx8 = match &dev.out_mx8 {
+            Some(rows) => {
+                // SAFETY: as above; the call left every input of the up kernel.
+                unsafe { run.up(&dev.weights(&s, kind), &MixerChunk { out: rows.from(&s, 0), ..dev.chunk(&s, shape, 0, kind) }, tokens as u32)? };
+                rows.differ(&s, &o.out[..tokens * h])?
+            }
+            None => 0,
+        };
 
         let unpack = match &dev.packed {
             Some((_, weights)) => {
@@ -403,7 +421,7 @@ impl Ctx<'_> {
             max_err_scaled(&to_f32(&got), &want)
         });
         up = up.max(worst(every));
-        Ok([past(unpack, clean[0]), past(combine, clean[1]), past(down, clean[2]), past(up, clean[3])])
+        Ok(([past(unpack, clean[0]), past(combine, clean[1]), past(down, clean[2]), past(up, clean[3]), exact(mx8)], mx8))
     }
 
     /// One token and two token tiles, the second of one row, in buffers of exactly those rows, on states
@@ -411,7 +429,7 @@ impl Ctx<'_> {
     /// at elements 0, 8, 16 and 24, and 1/256 elsewhere.
     fn mixer_exact_buffers(&mut self, run: &HcPrefill, x: &Host, shape: &Shape) -> Result<f64> {
         let s = self.e.stream().clone();
-        let covers = run.names();
+        let covers: Vec<_> = run.names().into_iter().chain(run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).collect();
         let mut all = 0f64;
         for tokens in [1, run.plan.down.tokens as usize + 1].into_iter().filter(|&t| t <= run.plan.tokens as usize) {
             let host = Host {
@@ -420,11 +438,12 @@ impl Ctx<'_> {
                 w_down: x.w_down.clone(), w_inject: x.w_inject.clone(), w_up: x.w_up.clone(),
             };
             let mut dev = Device::new(&s, &host, shape, run.plan, tokens, tokens as u32, 0)?;
-            let mut err = 0f64;
+            let (mut err, mut differ) = (0f64, 0);
             for kind in [Kind::First, Kind::Combining, Kind::Final] {
-                err = worst(self.mixer_against_f64(run, &host, &mut dev, shape, tokens, kind)?.to_vec()).max(err);
+                let (e, wrong) = self.mixer_against_f64(run, &host, &mut dev, shape, tokens, kind)?;
+                (err, differ) = (worst(e.to_vec()).max(err), differ + wrong);
             }
-            self.push_covering(ROW, &covers, format!("{tokens} tok in buffers of exactly that size, large and tiny squares: every stage"), err, None, 0.0);
+            self.push_covering(ROW, &covers, format!("{tokens} tok in buffers of exactly that size, large and tiny squares: every stage, {differ} MXFP8 bytes wrong"), err, None, 0.0);
             all = all.max(err);
         }
         Ok(all)
@@ -435,7 +454,7 @@ impl Ctx<'_> {
     /// decode kernels run token by token.
     fn mixer_split(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape) -> Result<f64> {
         let s = self.e.stream().clone();
-        let covers = run.names();
+        let (covers, folded) = (run.names(), run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL));
         let longest = run.plan.tokens as usize;
         let short = longest.min(DECODED);
         let mut lengths = vec![(short, vec![1, 37, 99])];
@@ -458,6 +477,14 @@ impl Ctx<'_> {
                     if clean.contains(&false) {
                         return Ok(None);
                     }
+                    if let Some(rows) = &dev.out_mx8 {
+                        // SAFETY: as above; the call left every input of the up kernel.
+                        unsafe { run.up(&dev.weights(&s, Kind::Combining), &MixerChunk { out: rows.from(&s, part.start), ..dev.chunk(&s, shape, part.start, Kind::Combining) }, part.len() as u32)? };
+                        // Every row so far: a part must also leave the ones before it alone.
+                        if rows.differ(&s, &o.out[..part.end * shape.h])? > 0 {
+                            return Ok(None);
+                        }
+                    }
                     last = Some(o);
                 }
                 Ok(last)
@@ -474,7 +501,8 @@ impl Ctx<'_> {
                 }
             }
             let err = if differ.is_empty() { 0.0 } else { f64::INFINITY };
-            self.push_covering(ROW, &covers, format!("{tokens} tok run twice and split at {cuts:?}: {}",
+            let both: Vec<_> = covers.iter().copied().chain(folded).collect();
+            self.push_covering(ROW, &both, format!("{tokens} tok run twice and split at {cuts:?}: {}",
                 if differ.is_empty() { "every output bitwise".into() } else { format!("{} DIFFERS or writes past its rows", differ.join(", ")) }), err, None, 0.0);
             all = all.max(err);
             let (true, Some(whole)) = (tokens == short, whole) else { continue };
@@ -488,7 +516,7 @@ impl Ctx<'_> {
                 let c = dev.chunk(&s, shape, t, Kind::Combining);
                 let w = dev.weights(&s, Kind::Combining);
                 let pending = c.pending.expect("a combining mixer");
-                let (row, normed) = (from(span(&s, &y), t * stride * 2), span(&s, &normed));
+                let (row, normed, out) = (from(span(&s, &y), t * stride * 2), span(&s, &normed), from(span(&s, &dev.out), t * shape.h * 2));
                 let down_weights: Vec<u64> = match &w.down {
                     DownWeights::Bf16 { down, inject } => vec![down.ptr, inject.expect("not the final mixer").ptr],
                     DownWeights::Packed { down, inject, .. } => [*down, inject.expect("not the final mixer")].iter().flat_map(|p| [p.rows.ptr, p.table.ptr, p.escapes.ptr]).collect(),
@@ -501,7 +529,7 @@ impl Ctx<'_> {
                     }
                     b.arg(&c.state.ptr).arg(&pending.block.ptr).arg(&pending.injection.ptr).arg(&w.norm.ptr).arg(&c.state_out.ptr).arg(&normed.ptr).arg(&row.ptr)
                         .launch(cfg(down.0.grid, down.0.block, down.0.dyn_smem))?;
-                    s.launch_builder(up.1).arg(&w.up.ptr).arg(&row.ptr).arg(&normed.ptr).arg(&c.out.ptr).launch(cfg(up.0.grid, up.0.block, up.0.dyn_smem))?;
+                    s.launch_builder(up.1).arg(&w.up.ptr).arg(&row.ptr).arg(&normed.ptr).arg(&out.ptr).launch(cfg(up.0.grid, up.0.block, up.0.dyn_smem))?;
                 }
                 s.synchronize()?;
             }
@@ -560,6 +588,14 @@ impl Ctx<'_> {
             bytes += combined + read;
         }
         self.push("hc_prefill_up", format!("{t} tok: bench, {:.1} TFLOP/s, {up}", tflops(shape.l, wide, up.median)), err, Some(up.median), up_bytes as f64);
+        if let Some(rows) = &dev.out_mx8 {
+            let q = MixerChunk { out: rows.from(&s, 0), ..c };
+            crate::hc_prefill::check_mixer(run.plan, &w, &q, tokens)?;
+            // SAFETY: the ranges are `dev`'s live allocations, checked above.
+            let up = time_us_cold(&s, ev, || unsafe { run.up(&w, &q, tokens) })?;
+            let written = crate::mx8::rows_bytes(t as u64, h as u64) as usize;
+            self.push(HC_PREFILL_UP_MX8_KERNEL, format!("{t} tok: bench, {:.1} TFLOP/s, {up}", tflops(shape.l, wide, up.median)), err, Some(up.median), (up_bytes - t * h * 2 + written) as f64);
+        }
         bytes += up_bytes;
         let mixers = self.p.model.hybrid.as_ref().expect("a mixer prefill plan has a hybrid model").hc_mixers() - 1;
         let covers = run.names();

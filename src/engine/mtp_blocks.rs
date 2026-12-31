@@ -84,6 +84,7 @@ mod device {
     use crate::engine::memory::{DecodeMemory, DeviceMemory};
     use crate::engine::program::{DecodeProgram, MtpPart, Stage};
     use crate::hc_prefill::{DownWeights, HcPrefill, MixerChunk, MixerWeights};
+    use crate::input_prefill::Rows;
     use crate::prefill::{gemm_raw, Buf, Gemm};
     use crate::qsa_prefill::{QsaAppend, QsaCaches, QsaPrefill, QsaWeights};
     use crate::runtime::Engine;
@@ -217,7 +218,7 @@ mod device {
                 s.launch_builder(f).arg(&b.ptr).arg(&e.ptr).arg(&a.ptr).launch(grid(k))?;
                 self.mixers.mixer(&self.mixer, &MixerChunk {
                     state: a, pending: None, state_out: b, factors: at("factors")?, partials: at("partials")?, activated: at("activated")?,
-                    injection_out: None, out: mixed,
+                    injection_out: None, out: Rows::Bf16(mixed),
                 }, count)?;
                 gemm_raw(s, &self.qsa_in_proj, buf(mixed), buf(self.in_proj), buf(projection), count as usize)?;
                 self.qsa.append(&self.attention, &self.caches, &QsaAppend { projection, index_queries: at("index_queries")?, rope: at("rope")? }, start, count)

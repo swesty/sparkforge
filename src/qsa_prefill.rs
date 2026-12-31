@@ -2,7 +2,7 @@
 //! between the input and output projections: the K/V append and the index's queries and compressed
 //! keys, each token's selected groups, then the gated attention. A chunk leaves the four caches as
 //! decode would. Every buffer is checked before the first launch.
-use crate::input_prefill::{check, Span, Use};
+use crate::input_prefill::{check, Rows, Span, Use};
 use crate::plan::QsaPrefillPlan;
 use anyhow::{ensure, Result};
 use std::collections::BTreeSet;
@@ -39,8 +39,8 @@ pub struct QsaChunk {
     pub rope: Span,
     pub list: Span,
     pub counts: Span,
-    /// BF16 `[tokens][heads][head_dim]`, written: the `qsa_o_proj` GEMM's input.
-    pub out: Span,
+    /// `[tokens][heads x head_dim]`, written: the `qsa_o_proj` GEMM's input.
+    pub out: Rows,
 }
 
 /// The buffers of a chunk's cache writes alone ([`QsaPrefill::append`]), sized as [`QsaChunk`]'s.
@@ -63,11 +63,12 @@ impl QsaChunk {
 /// raw key ring's slot count the kernels were generated for (`codegen::qsa_prefill_ring`).
 pub fn check_qsa(plan: &QsaPrefillPlan, ring: u32, w: &QsaWeights, caches: &QsaCaches, x: &QsaChunk, start: u32, tokens: u32) -> Result<()> {
     let [_, _, list, counts] = plan.scratch(tokens.min(plan.tokens)).map(|(_, bytes)| bytes);
-    check_uses(plan, ring, w, caches, &x.appended(), start, tokens, vec![
+    let mut rest = vec![
         Use("the group lists", x.list, list, 16, true),
         Use("the group counts", x.counts, counts, 4, true),
-        Use("the output", x.out, u64::from(tokens) * u64::from(plan.heads * plan.head_dim) * 2, 16, true),
-    ])
+    ];
+    rest.extend(x.out.uses(u64::from(tokens) * u64::from(plan.heads * plan.head_dim)));
+    check_uses(plan, ring, w, caches, &x.appended(), start, tokens, rest)
 }
 
 /// [`check_qsa`] for the cache writes alone.
@@ -123,7 +124,7 @@ pub use device::QsaPrefill;
 #[cfg(feature = "cuda")]
 mod device {
     use super::*;
-    use crate::codegen::{Generated, KernelEntry, QSA_PREFILL_KERNELS};
+    use crate::codegen::{Generated, KernelEntry, QSA_PREFILL_ATTENTION_MX8_KERNEL, QSA_PREFILL_KERNELS};
     use crate::plan::Plan;
     use crate::runtime::Engine;
     use anyhow::Context;
@@ -135,7 +136,8 @@ mod device {
         /// Slots of the raw key ring the kernels index (`codegen::qsa_prefill_ring`).
         pub(crate) ring: u32,
         engine: &'a Engine,
-        kernels: [(&'a KernelEntry, &'a CudaFunction); QSA_PREFILL_KERNELS.len()],
+        /// [`QSA_PREFILL_KERNELS`], then the attention that writes MXFP8.
+        kernels: [(&'a KernelEntry, &'a CudaFunction); QSA_PREFILL_KERNELS.len() + 1],
     }
 
     impl<'a> QsaPrefill<'a> {
@@ -143,7 +145,7 @@ mod device {
         pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine) -> Result<Self> {
             crate::prefill::check_origin(p, g, e)?;
             let plan = p.qsa_prefill.as_ref().context("the plan has no QSA prefill")?;
-            let found = QSA_PREFILL_KERNELS.iter().map(|&name| {
+            let found = QSA_PREFILL_KERNELS.into_iter().chain([QSA_PREFILL_ATTENTION_MX8_KERNEL]).map(|name| {
                 let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
                 anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
             }).collect::<Result<Vec<_>>>()?;
@@ -203,12 +205,15 @@ mod device {
         }
 
         pub(crate) unsafe fn attend(&self, w: &QsaWeights, caches: &QsaCaches, x: &QsaChunk, start: u32, tokens: u32) -> Result<()> {
-            let (k, f) = self.kernels[2];
+            let (k, f) = self.kernels[if matches!(x.out, Rows::Mx8(_)) { 3 } else { 2 }];
             let (first, count) = (start as i32, tokens as i32);
-            unsafe {
-                self.engine.stream().launch_builder(f).arg(&x.projection.ptr).arg(&w.q_norm.ptr).arg(&x.rope.ptr).arg(&caches.keys.ptr).arg(&caches.values.ptr)
-                    .arg(&x.list.ptr).arg(&x.counts.ptr).arg(&first).arg(&x.out.ptr).arg(&count).launch(Self::config(k, [self.plan.blocks(tokens), self.plan.kv_heads, 1]))?
+            let mut b = self.engine.stream().launch_builder(f);
+            b.arg(&x.projection.ptr).arg(&w.q_norm.ptr).arg(&x.rope.ptr).arg(&caches.keys.ptr).arg(&caches.values.ptr).arg(&x.list.ptr).arg(&x.counts.ptr).arg(&first);
+            match &x.out {
+                Rows::Bf16(out) => b.arg(&out.ptr),
+                Rows::Mx8([values, scales]) => b.arg(&values.ptr).arg(&scales.ptr),
             };
+            unsafe { b.arg(&count).launch(Self::config(k, [self.plan.blocks(tokens), self.plan.kv_heads, 1]))? };
             Ok(())
         }
     }

@@ -3,7 +3,7 @@
 //! low-rank rows and the next mixer's injection, and the up product gates and averages the streams.
 //! Every buffer is checked before the first launch.
 use crate::bf12;
-use crate::input_prefill::{check, Span, Use};
+use crate::input_prefill::{check, Rows, Span, Use};
 use crate::plan::HcPrefillPlan;
 use anyhow::{ensure, Result};
 
@@ -59,8 +59,8 @@ pub struct MixerChunk {
     pub activated: Span,
     /// BF16 `[tokens][S]`, written: the next mixer's injection. None for the final mixer.
     pub injection_out: Option<Span>,
-    /// BF16 `[tokens][H]`, written.
-    pub out: Span,
+    /// `[tokens][H]`, written. Only a plan with `quantize` has the kernel for MXFP8.
+    pub out: Rows,
 }
 
 /// Fails unless every buffer holds `tokens` tokens and is aligned for the kernels, no written buffer
@@ -77,8 +77,9 @@ pub fn check_mixer(plan: &HcPrefillPlan, w: &MixerWeights, x: &MixerChunk, token
         Use("the norm factors", x.factors, t * s * 4, 4, true),
         Use("the partial sums", x.partials, plan.partial_bytes(tokens), 16, true),
         Use("the activated rows", x.activated, t * l * 2, 16, true),
-        Use("the output", x.out, t * h * 2, 16, true),
     ];
+    uses.extend(x.out.uses(t * h));
+    ensure!(plan.quantize || matches!(x.out, Rows::Bf16(_)), "the plan has no kernel that writes a mixer's output in MXFP8");
     let inject = match &w.down {
         DownWeights::Bf16 { down, inject } => {
             uses.push(Use("the down matrix", *down, l * wide * 2, 16, false));
@@ -116,7 +117,7 @@ pub use device::HcPrefill;
 #[cfg(feature = "cuda")]
 mod device {
     use super::*;
-    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL};
+    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
     use crate::plan::{Plan, HC_PREFILL_UP_COLUMNS};
     use crate::runtime::Engine;
     use anyhow::Context;
@@ -131,7 +132,7 @@ mod device {
         engine: &'a Engine,
         /// Whether a mixer runs `hc_prefill_combine_down`, else the exact combine and down.
         pub(crate) one_pass: bool,
-        /// That mixer's, in launch order, then any unpack.
+        /// That mixer's, in launch order, then the MXFP8 form of its up and any unpack.
         kernels: Vec<Kernel<'a>>,
     }
 
@@ -154,13 +155,13 @@ mod device {
                 anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
             };
             let mixer = if one_pass { hc_prefill_launches(plan) } else { HC_PREFILL_KERNELS.to_vec() };
-            let kernels = mixer.into_iter().chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).map(find).collect::<Result<_>>()?;
+            let kernels = mixer.into_iter().chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).map(find).collect::<Result<_>>()?;
             Ok(Self { plan, engine: e, one_pass, kernels })
         }
 
-        /// The names of the kernels it launches.
+        /// The names of the kernels a mixer with a BF16 output launches.
         pub(crate) fn names(&self) -> Vec<&'a str> {
-            self.kernels.iter().map(|(k, _)| k.entry.as_str()).collect()
+            self.kernels.iter().map(|(k, _)| k.entry.as_str()).filter(|&k| k != HC_PREFILL_UP_MX8_KERNEL).collect()
         }
 
         fn kernel(&self, name: &str) -> Result<Kernel<'a>> {
@@ -258,13 +259,16 @@ mod device {
         }
 
         pub(crate) unsafe fn up(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
-            let (k, f) = self.kernel(HC_PREFILL_KERNELS[2])?;
+            let (k, f) = self.kernel(if matches!(x.out, Rows::Mx8(_)) { HC_PREFILL_UP_MX8_KERNEL } else { HC_PREFILL_KERNELS[2] })?;
             let grid = [self.plan.hidden / HC_PREFILL_UP_COLUMNS, tokens.div_ceil(self.plan.up.tokens), 1];
             let count = tokens as i32;
-            unsafe {
-                self.engine.stream().launch_builder(f).arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&w.up.ptr).arg(&x.activated.ptr)
-                    .arg(&x.out.ptr).arg(&count).launch(Self::config(k, grid))?
+            let mut b = self.engine.stream().launch_builder(f);
+            b.arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&w.up.ptr).arg(&x.activated.ptr);
+            match &x.out {
+                Rows::Bf16(out) => b.arg(&out.ptr),
+                Rows::Mx8([values, scales]) => b.arg(&values.ptr).arg(&scales.ptr),
             };
+            unsafe { b.arg(&count).launch(Self::config(k, grid))? };
             Ok(())
         }
     }
