@@ -3,13 +3,13 @@
 ## 1. Drafter and planning
 
 - [ ] 1.1 Write each draft's confidence from the selector kernel, with an f64 reference and a planted fault that counts the draft in the sum; verify with `cargo test` and `verify --drafter` on spark-5
-- [ ] 1.2 Plan the four verify widths over one set of per-row buffers sized for 8 rows, and generate an accept kernel per count with one ring stride; verify with unit tests that every shared buffer has one address for all four counts and that a fixed count's plan, sources and launches are unchanged
+- [x] 1.2 Plan the four verify widths over one set of per-row buffers sized for 8 rows, and generate an accept kernel per count with one ring stride; verify with unit tests that every shared buffer has one address for all four counts and that a fixed count's plan, sources and launches are unchanged
 
 ## 2. Rounds with a read after each
 
-- [ ] 2.1 Capture the first draft and one graph per count that ends with the next round's drafts, and run them with the counts taken from a given list, reading each round's result; verify with `cargo check --features cuda --tests` and unit tests of the host loop on made-up rounds
-- [ ] 2.2 Check changing counts on the small checkpoint: every ordered pair after no, some and all drafts accepted, rows past the width filled, plus a planted stale read that must fail; verify on spark-5 with `cargo test --release --features cuda --test block_round -- --ignored`
-- [ ] 2.3 Make the recording run's three fixes (compare tokens, name the head, mark the draft's score), each with a test that fails without it; verify with `cargo test --test drafter --test speculation --test block_round`
+- [x] 2.1 Capture the first draft and one graph per count that ends with the next round's drafts, and run them with the counts taken from a given list, reading each round's result; verify with `cargo check --features cuda --tests` and unit tests of the host loop on made-up rounds
+- [x] 2.2 Check changing counts on the small checkpoint: every ordered pair after no, some and all drafts accepted, rows past the width filled, plus a planted stale read that must fail; verify on spark-5 with `cargo test --release --features cuda --test block_round -- --ignored`
+- [x] 2.3 Make the recording run's three fixes (compare tokens, name the head, mark the draft's score), each with a test that fails without it; verify with `cargo test --test drafter --test speculation --test block_round`
 
 ## 3. First measurement, in the one approved lane stop (about 30 minutes)
 

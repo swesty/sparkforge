@@ -599,6 +599,10 @@ impl<'a> Bench<'a> {
         self.write("candidate_logits", 0, &le(&logits))?;
         self.set("selector_hidden", &vec![0; d * s.selector_rank as usize])?;
         self.walk(&launches[2..], shape, 0, 0, "tied scores")?;
+        // A best score 5 or 120 above the next, and that one far above the rest.
+        let logits: Vec<u32> = (0..d * k).map(|i| match i % k { 3 => if (i / k).is_multiple_of(2) { 5f32 } else { 120.0 }, 8 => 0.0, _ => -100.0 }.to_bits()).collect();
+        self.write("candidate_logits", 0, &le(&logits))?;
+        self.walk(&launches[2..], shape, 0, 0, "a clear best score")?;
         // The check itself: right drafts and one more than were asked for must fail.
         let four = BlockShape::new(4, None)?;
         let mut over = self.pass.draft(four, 0)?.into_iter().find(|l| l.step == Step::Select).context("no selector launch")?;
