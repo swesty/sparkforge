@@ -142,11 +142,16 @@ nothing else on the GPU or CPU, the page cache not dropped (probes `runs/2026-12
   and 4.2% at 16K (arithmetic).
 - The totals before are from an older `main`, whose prompt chunk was slower too; only the MTP part is this change's.
 - `2f4c448` is older than SHA-1457, which took about 0.1 s off a 16K prompt. The totals here have not been timed since, so compare them only with each other.
-- **The drafts are as good.** On the checkpoint (`589810d`), after a 4,096-token prompt, blocks and one position at a time gave the
-  same 1,023 greedy tokens, with acceptance 0.992 / 0.870 / 0.820 / 0.598 over 239 rounds against 0.992 / 0.867 / 0.808 / 0.596 over
-  240. Cached values differ in their last bits: 1.8% of the keys and 1.3% of the values, each by at most one FP8 code beside a
-  tolerance of 0.01 of the rms.
-- **Caveat:** one earlier run of that check, at `a3f66e7`, had 2 of 2,110,976 values past the tolerance; the three runs since had none.
+- **The drafts are as good.** On the checkpoint (`4782af0`), after a 4,096-token prompt, blocks and one position at a time gave the
+  same 1,023 greedy tokens, with acceptance 0.961 / 0.905 / 0.861 / 0.701 against 0.965 / 0.905 / 0.866 / 0.693, both over
+  231 rounds. Plain decode gives the same tokens. Cached values differ in their last bits: 1.8% of the keys and 1.3% of the
+  values, each by at most one FP8 code beside a tolerance of 0.01 of the rms.
+- **These rates compare the two prefills and say little about real answers.** The run ignores stop tokens, so most of the text comes
+  after the answer has ended. In that run the first 24 tokens accepted 0.636 / 0.182 / 0.182 / 0.091 and the first 512
+  0.928 / 0.816 / 0.752 / 0.592. The text also changes between runs, because prompt chunks are not bit-repeatable by default: a run at
+  `9afa76f` read 0.531 / 0.071 / 0.009 / 0.005 in blocks and 0.532 / 0.074 / 0.010 / 0.005 by position. Its text was not kept, so the cause of
+  that low reading is not confirmed. For acceptance on answers use the A/B prompts.
+- **Caveat:** one earlier run of that check, at `a3f66e7`, had 2 of 2,110,976 values past the tolerance; the five runs since had none.
 
 ### Other engines (self-reported, not reproduced here)
 
