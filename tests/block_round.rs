@@ -214,7 +214,7 @@ fn both_models_are_admitted_together() {
 fn a_round_matches_plain_decode_on_gb10() {
     use sparkforge::drafter::{codegen as drafter_codegen, BlockShape};
     use sparkforge::runtime::Engine;
-    use sparkforge::verify::{block_round, compare_runs, Models};
+    use sparkforge::verify::{block_round, compare_runs, recorded_drafts_are_the_rounds, Models};
     use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
     const INCLUDE: &str = "/usr/local/cuda/include";
     let dir = resolve_checkpoint_dir(&common::random_checkpoint_of("block_round", common::tiny_chunk_config())).unwrap();
@@ -251,30 +251,30 @@ fn a_round_matches_plain_decode_on_gb10() {
             Ok(())
         }).unwrap();
         assert_eq!(ran, 2);
+        // What the recording saves at each position is what a round there drafts and accepts.
+        let (wrong, rounds) = recorded_drafts_are_the_rounds(&models, &prompt, 23).unwrap();
+        println!("recorded drafts, {drafts} from {rows} rows: {rounds} rounds compared, {} differ", wrong.len());
+        assert!(rounds > 0);
+        failed.extend(wrong);
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// The real models' rounds against plain decode, prompt by prompt, over one load. It needs the memory of both, so nothing
-/// else may be loaded. Run it with `--ignored`; it fails unless all of these are set: `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and
-/// `SPARKFORGE_DFLASH2_CHECKPOINT` name the two checkpoints' directories, `SPARKFORGE_BLOCK_PROMPTS` a JSON list of
-/// `{"name", "ids"}`, and `SPARKFORGE_BLOCK_SHAPE` is the drafts a round and the block's rows (`5,8`).
-/// `SPARKFORGE_BLOCK_FULL_HEAD=1` scores drafts with the full `lm_head`, as vLLM does, instead of its 4-bit copy. Prompts of
-/// more than 1,024 tokens go in as chunks, shorter ones token by token.
+/// Loads what the runs on the real models need and calls `run` with the models, the prompts, their ids and whether drafts are
+/// scored with the 4-bit head. It needs the memory of both models, so nothing else may be loaded. It fails unless all of these are
+/// set: `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and `SPARKFORGE_DFLASH2_CHECKPOINT` name the two checkpoints' directories,
+/// `SPARKFORGE_BLOCK_PROMPTS` a JSON list of `{"name", "ids"}`, and `SPARKFORGE_BLOCK_SHAPE` is the drafts a round and the
+/// block's rows (`5,8`). `SPARKFORGE_BLOCK_FULL_HEAD=1` scores drafts with the full `lm_head`, as vLLM does, instead of its
+/// 4-bit copy.
 #[cfg(feature = "cuda")]
-#[test]
-#[ignore = "needs a GB10 with nothing else loaded, the target, the drafter and prompts (see the comment)"]
-fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
+fn on_the_checkpoints(run: impl FnOnce(&sparkforge::verify::Models<'_>, &[serde_json::Value], &[Vec<u32>], bool)) {
     use sparkforge::drafter::{codegen as drafter_codegen, BlockShape};
     use sparkforge::runtime::Engine;
-    use sparkforge::speculation::SpecReport;
-    use sparkforge::verify::{compare_runs, Models};
+    use sparkforge::verify::Models;
     use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     let (target, drafter) = (var("SPARKFORGE_FLASH_NEXT_CHECKPOINT"), var("SPARKFORGE_DFLASH2_CHECKPOINT"));
     const INCLUDE: &str = "/usr/local/cuda/include";
-    const STEPS: usize = 384;
-    const CHUNKS_FROM: usize = 1024;
     let prompts: Vec<serde_json::Value> = serde_json::from_str(&read(&var("SPARKFORGE_BLOCK_PROMPTS"))).unwrap();
     let ids: Vec<Vec<u32>> = prompts.iter().map(|p| serde_json::from_value(p["ids"].clone()).unwrap()).collect();
     let shape = var("SPARKFORGE_BLOCK_SHAPE");
@@ -295,16 +295,58 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
         plan: &plan, generated: &generated, engine: &engine, checkpoint: &checkpoint, drafter_plan: &drafter_plan, drafter_generated: &drafter_generated,
         drafter_engine: &drafter_engine, drafter: &drafter, shape,
     };
-    let mut differ = vec![];
-    compare_runs(&models, &ids, STEPS, CHUNKS_FROM, |i, c| {
-        let (name, n) = (prompts[i]["name"].as_str().unwrap(), ids[i].len());
-        let report = SpecReport::new(drafts, false, draft_head, 0.0, None, n, c.rounds.ttft_secs * 1e3, None, c.rounds.first, &c.rounds.outcome, c.rounds.decode_secs)
-            .with_block(rows, n > CHUNKS_FROM);
-        let same = report.output.iter().zip(&c.plain).take_while(|(a, b)| a == b).count();
-        let equal = report.output == c.plain;
-        println!("{}", serde_json::json!({ "name": name, "equal": equal, "plain_tok_s": (c.plain.len() - 1) as f64 / c.plain_secs, "report": report }));
-        if !equal { differ.push(format!("{name}: the first {same} tokens agree, then {:?} against plain decode's {:?}", report.output.get(same), c.plain.get(same))); }
-        Ok(())
-    }).unwrap();
-    assert!(differ.is_empty(), "{differ:#?}");
+    run(&models, &prompts, &ids, draft_head);
+}
+
+/// Output tokens of a run on the real models, and the prompt length above which a prompt goes in as chunks.
+#[cfg(feature = "cuda")]
+const STEPS: usize = 384;
+#[cfg(feature = "cuda")]
+const CHUNKS_FROM: usize = 1024;
+
+/// The real models' rounds against plain decode, prompt by prompt, over one load ([`on_the_checkpoints`]). Run it with
+/// `--ignored`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GB10 with nothing else loaded, the target, the drafter and prompts (see the comment)"]
+fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
+    use sparkforge::speculation::SpecReport;
+    on_the_checkpoints(|models, prompts, ids, draft_head| {
+        let mut differ = vec![];
+        sparkforge::verify::compare_runs(models, ids, STEPS, CHUNKS_FROM, |i, c| {
+            let (name, n) = (prompts[i]["name"].as_str().unwrap(), ids[i].len());
+            let report = SpecReport::new(models.shape.drafts, false, draft_head, 0.0, None, n, c.rounds.ttft_secs * 1e3, None, c.rounds.first, &c.rounds.outcome, c.rounds.decode_secs)
+                .with_block(models.shape.rows, n > CHUNKS_FROM);
+            let same = report.output.iter().zip(&c.plain).take_while(|(a, b)| a == b).count();
+            let equal = report.output == c.plain;
+            println!("{}", serde_json::json!({ "name": name, "equal": equal, "plain_tok_s": (c.plain.len() - 1) as f64 / c.plain_secs, "report": report }));
+            if !equal { differ.push(format!("{name}: the first {same} tokens agree, then {:?} against plain decode's {:?}", report.output.get(same), c.plain.get(same))); }
+            Ok(())
+        }).unwrap();
+        assert!(differ.is_empty(), "{differ:#?}");
+    });
+}
+
+/// Saves the real drafter's scores and accepted counts at every output position (OpenSpec change `record-draft-scores`): one JSON
+/// line a prompt, `{"name", "drafts", "block_rows", "recorded"}`, over one load ([`on_the_checkpoints`]). Its times mean nothing.
+/// The records go to standard output, which the test harness hides without `--nocapture`. With that comment's variables set, keep them with
+///
+/// ```sh
+/// cargo test --release --features cuda --test block_round the_checkpoints_draft_scores_on_gb10 -- --ignored --exact --nocapture > scores.log
+/// ```
+///
+/// and read the lines that start with `{`, one for each prompt.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GB10 with nothing else loaded, the target, the drafter and prompts (see the comment)"]
+fn the_checkpoints_draft_scores_on_gb10() {
+    on_the_checkpoints(|models, prompts, ids, _| {
+        sparkforge::verify::record_scores(models, ids, STEPS, CHUNKS_FROM, |i, mut r| {
+            assert_eq!((r.output.len(), r.blocks.len()), (STEPS, STEPS - 1));
+            // The scores are f32 on the device; more digits only make the file larger.
+            r.blocks.iter_mut().flat_map(|b| b.scores.iter_mut().flatten()).for_each(|v| *v = (*v * 1e4).round() / 1e4);
+            println!("{}", serde_json::json!({ "name": prompts[i]["name"], "drafts": models.shape.drafts, "block_rows": models.shape.rows, "recorded": r }));
+            Ok(())
+        }).unwrap();
+    });
 }

@@ -26,7 +26,7 @@ use std::sync::Arc;
 /// BF16 NaN: what the cache holds where no row may read.
 const NAN: u16 = 0x7fc0;
 /// Selector scores this close may rank either way in the kernel's f32.
-const SCORE_ROUNDING: f64 = 1e-4;
+pub(super) const SCORE_ROUNDING: f64 = 1e-4;
 /// Rows before and after the token tables that no kernel may read.
 const GUARD: usize = 1;
 /// Overlapped passes compared at each block size: a kernel that reads too early does so only on some runs.

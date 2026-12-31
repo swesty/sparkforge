@@ -8,6 +8,18 @@ use sparkforge::speculation::{check_first_token, choose, choose_block, drafting_
 
 const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
 
+#[test]
+fn drafts_agree_up_to_the_first_other_token_or_the_outputs_end() {
+    let of = |next: &[u32]| sparkforge::speculation::agreed(&[5, 6, 7, 8], next);
+    assert_eq!(of(&[5, 6, 7, 8]), (4, false));
+    assert_eq!(of(&[5, 6, 9, 8]), (2, false));
+    assert_eq!(of(&[9, 6, 7, 8]), (0, false));
+    // Three tokens before the end: all agree, and the fourth draft is not known to be wrong.
+    assert_eq!(of(&[5, 6, 7]), (3, true));
+    assert_eq!(of(&[5, 9, 7]), (1, false));
+    assert_eq!(of(&[]), (0, true));
+}
+
 fn spec_of(text: &str) -> ModelSpec {
     ModelSpec::from_json(text, None).unwrap()
 }

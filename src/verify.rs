@@ -54,7 +54,7 @@ fn gcd(a: usize, b: usize) -> usize {
 }
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
-pub use block_round::{block_round, compare_runs, Models};
+pub use block_round::{block_round, compare_runs, record_scores, recorded_drafts_are_the_rounds, Models, Recorded, Scored};
 pub use mtp_layer::mtp_layer;
 pub use mtp_prefill::mtp_prefill;
 pub use round_graph::round_graph;

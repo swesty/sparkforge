@@ -451,6 +451,49 @@ fn the_selector_follows_the_token_it_chose() {
     }
 }
 
+/// The scores a draft count could be chosen from: every candidate's, best first, after the drafts that were made.
+#[test]
+fn scores_follow_the_drafts_made() {
+    let (s, _) = small(8);
+    let (mut a, mut b) = (vec![0u16; 32 * 16], vec![0u16; 32 * 16]);
+    // Token 9 is followed by 12.
+    (a[9 * 16], b[12 * 16]) = (f2bf(1.0), f2bf(1.0));
+    let candidates = [vec![(4, 2.0), (9, 1.5)], vec![(11, 0.5), (12, 0.25)]];
+    let hidden = bf(&[1.0; 32]);
+    let after = |hidden: &[u16], got: &[u32]| dref::scores(&s, &candidates, hidden, &a, &b, 0, got);
+    assert_eq!(after(&hidden, &[4, 11]), [[2.0, 1.5], [0.5, 0.25]]);
+    assert_eq!(after(&hidden, &[9, 12]), [[2.0, 1.5], [1.25, 0.5]]);
+    // Another position's hidden states change the scores, and the draft is then no longer their choice.
+    let other = bf(&[-1.0; 32]);
+    assert_eq!(after(&other, &[9, 12])[1], [0.5, -0.75]);
+    assert_eq!(dref::misselected(&s, &candidates[1..], &other[16..], &a, &b, 9, &[12], 1e-4), Some(0));
+    assert_eq!(dref::misselected(&s, &candidates[1..], &hidden[16..], &a, &b, 9, &[12], 1e-4), None);
+}
+
+/// Hidden states of another position can leave every draft the choice and still change its score.
+#[test]
+fn hidden_states_of_another_row_are_found_when_the_choice_stays() {
+    let (s, w) = small(8);
+    let projection = w.get("selector_hidden").unwrap();
+    let rows = Rng(11).bf16_scaled(3 * 64, 1.0);
+    let hidden = dref::round(&dref::project(projection, 16, &rows));
+    let off = |hidden: &[u16]| dref::misprojected(&s, projection, &rows, hidden, 1.0 / 64.0);
+    assert_eq!(off(&hidden), None);
+    // Row 0's states at row 1. Without a pair term the candidates' logits alone choose, so the choice cannot show it.
+    let mut other = hidden.clone();
+    other.copy_within(..16, 16);
+    let zero = vec![0u16; 32 * 16];
+    let candidates = [vec![(4, 2.0), (9, 1.5)], vec![(11, 0.5), (12, 0.25)], vec![(3, 1.0), (5, 0.0)]];
+    assert_eq!(dref::misselected(&s, &candidates, &other, &zero, &zero, 0, &[4, 11, 3], 1e-4), None);
+    assert_eq!(off(&other), Some(1));
+    // The right row at twice its size, and a NaN.
+    let twice: Vec<u16> = hidden.iter().enumerate().map(|(i, &v)| if i >= 32 { f2bf(2.0 * bf2f(v)) } else { v }).collect();
+    assert_eq!(off(&twice), Some(2));
+    let mut nan = hidden;
+    nan[5] = 0x7fc0;
+    assert_eq!(off(&nan), Some(0));
+}
+
 #[test]
 fn a_close_choice_excuses_only_the_other_close_candidate() {
     let (s, _) = small(8);

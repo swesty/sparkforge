@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: DFlash2 block drafter (Flash Next)
 
-Last checked: 2026-12-31 (sparkforge `ba47f7f` and `21ee622`, for "In `generate`"; the kernels at `7fc8566` plus SHA-1483's guards; published work looked
+Last checked: 2026-12-31 (sparkforge `ba47f7f` and `21ee622`, for "In `generate`"; `8804dac` for the draft scores; the kernels at `7fc8566` plus SHA-1483's guards; published work looked
 up 2026-12-28, from 2025-01-01). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
 
@@ -75,6 +75,12 @@ A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-
 - **5 drafts of the trained 8-row block are the default.** One more draft costs 3.6 to 4.1 ms a round.
 - **The count to use depends on the text.** Code and arithmetic do best with 5 to 7 drafts, prose and chat with 3. The best count for each
   prompt after the fact gives 66.6 tok/s (measured, same logs).
+- **The drafter's own scores say which drafts will be accepted.** Confidence q is the softmax share of a draft's selector score among its 16 candidates. An
+  accepted draft has more of it than a refused one in 91.8% of pairs, and sigmoid(-0.53 + 0.71 logit q) is within 0.03 of the accepted share in every
+  group of 12,679 drafts (measured: probes:SHA-1545-draft-scores/README.md, spark-5, the 8 prompts, greedy).
+- **Choosing the count from those scores each round should give about 68.9 tok/s, 8.0% over 5 drafts** (unverified: a replay of measured scores, acceptance and
+  round times, each prompt fitted on the other seven, with 0.5 ms a round assumed for the host to read the scores). It gains on all 8 prompts and 7.8% on six long
+  ones. A rule on recent acceptance gains 1.5%, and knowing every count beforehand 20.8% (same replay).
 - **The output is plain decode's.** All 14 prompts at 5 and 7 drafts, up to 16,000 tokens, and the 8 short ones at the other shapes (measured, same logs).
 - **The drafter accepts what it does in vLLM.** With 7 drafts and the full `lm_head` for them, as in vLLM, the 8 prompts take 869 rounds, inside the 826 to 876 of vLLM's
   four passes (measured: probes:SHA-884-generate/logs-2, probes:SHA-884-dflash2-acceptance runs 4 and 6). Compare whole passes: vLLM's text changes from pass to
@@ -136,8 +142,9 @@ probes:SHA-884-dflash2-reference/README.md).
 
 ## Open questions
 
-- **Can the count be chosen during a run?** At most 4% over 5 drafts if one count is kept per prompt. Decision experiment: replay the
-  accepted count of each round (`accepted_by_round`, saved in probes:SHA-884-generate/logs-2) through a rule before writing engine code (SHA-1545).
+- **What does a host read between the draft pass and the verify pass cost?** Choosing the count from the scores needs one a round. The predicted 8.0% stays above 4%
+  up to between 2 and 3 ms a round and is gone at 5 (unverified, probes:SHA-1545-draft-scores/results-times.txt). Decision experiment: rounds of a fixed 5 drafts
+  as one captured graph against the same rounds as two graphs with the read between them (SHA-1545).
 - **Why do direct reads slow an overlapped pass?** Every drafter GEMV tried is slower with them in the graph, though most are
   faster alone. Decision experiment: Nsight Systems node traces of the two passes at 7 rows, to see which nodes lengthen.
 - **Does the target's verify pass gain from the same shape?** Its 2,560-row projections (`gemv_gdn_out_proj`,
