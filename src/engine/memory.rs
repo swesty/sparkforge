@@ -171,6 +171,12 @@ impl DecodeMemory {
         Ok(memory)
     }
 
+    /// This memory with `bytes` more admitted beside it, for what a check keeps while the model is loaded.
+    pub fn with_overhead(mut self, bytes: u64) -> Result<Self> {
+        self.overhead = self.overhead.checked_add(bytes).context("the admitted memory overflows")?;
+        Ok(self)
+    }
+
     pub fn arena(&self) -> &Arena {
         &self.arena
     }

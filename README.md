@@ -258,8 +258,8 @@ numbers recorded in the PR. CI has no GPU: it runs only
   (`incoai/Qwen3.8-Flash-Next-DFlash2`) instead of the MTP layer (SHA-884). The two options exclude each other.
   - `--drafts K` (1 to 7, default 5) is the drafts a round checks, and `--drafter-block ROWS` (K + 1 to 8, default 8, as trained) the rows
     of the drafter's block. Code and arithmetic do best with 5 to 7 drafts, prose and chat with 3.
-  - Greedy output is plain decode's from the same prompt state, checked on the real checkpoint by the ignored-unless-configured test
-    `the_checkpoints_rounds_match_plain_decode_on_gb10` in `tests/block_round.rs`. As with `--mtp`, two runs with the prompt in chunks can
+  - Greedy output is plain decode's from the same prompt state, checked on the real checkpoint by
+    `the_checkpoints_rounds_match_plain_decode_on_gb10` (run with `--ignored`) in `tests/block_round.rs`. As with `--mtp`, two runs with the prompt in chunks can
     differ at a near tie.
   - Filling the drafter's cache from the prompt takes milliseconds, where the MTP prefill takes seconds on a long prompt: a
     16,000-token prompt reached its first token in 2.8 s with `--drafter` and 7.0 s with `--mtp 3`.

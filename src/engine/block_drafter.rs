@@ -92,6 +92,13 @@ pub fn window_part(chunk: &std::ops::Range<usize>, prompt: usize, window: usize)
     chunk.start.max(prompt.saturating_sub(window)).min(chunk.end)..chunk.end
 }
 
+/// Tokens of the prompt that `verify::block_round` takes in chunks of `per_chunk`: 5 more than the whole chunks that hold a
+/// window of `window` positions, and at least two chunks. So the window always ends before the prompt begins and lies in
+/// more than one chunk (for a window of more than 5 positions).
+pub fn chunked_check_tokens(per_chunk: usize, window: usize) -> usize {
+    window.div_ceil(per_chunk).max(2) * per_chunk + 5
+}
+
 #[cfg(feature = "cuda")]
 pub use device::{capture, finish, ingest, prompt, run, set_up, Drafter, Programs, Prompted};
 

@@ -509,7 +509,8 @@ experts are read a quarter as often as with 4K chunks.
   at each draft position; README's Flash Next notes list every field. The resident PLE table it needs takes about
   105 GB, so it runs with the vLLM lane stopped. With DFlash2, `--drafter <dir>` in place of `--mtp 4`.
 - **Speculative decode against plain decode (SHA-884):** `SHA-884-generate/run-lane-series.sh` in `sparkforge-probes`, or by hand
-  `cargo test --release --features cuda --test block_round the_checkpoints_rounds_match_plain_decode_on_gb10` with the variables its comment names.
+  `cargo test --release --features cuda --test block_round the_checkpoints_rounds_match_plain_decode_on_gb10 -- --ignored --nocapture`
+  with the variables its comment names; it fails if one is missing.
 
 **Things that make rows incomparable.** Session bandwidth varies by a few percent (the Llama `lm_head` read 235–251 GB/s on
 different days). The MoE layer bench moved to DRAM-rotated weight sets in PR #45 and the QSA select bench to L2-evicted keys

@@ -17,7 +17,7 @@ use super::Row;
 use crate::codegen::Generated;
 use crate::drafter::pass::{Launch, Memory, Pass};
 use crate::drafter::{plan::DrafterPlan, weights::DrafterCheckpoint, BlockShape};
-use crate::engine::block_drafter::{self as block, window_part, Drafter, Prompted};
+use crate::engine::block_drafter::{self as block, chunked_check_tokens, window_part, Drafter, Prompted};
 use crate::engine::graph::{DecodeGraph, Part};
 use crate::engine::{binding::Buffer, chunk::ChunkRunner, memory::DecodeMemory, ple::PleHash, prefill::ChunkPlan, speculate::{Chunked, Sampled}};
 use crate::engine::program::{DecodeProgram, Stage};
@@ -143,7 +143,7 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
     let (model, window, n) = (&p.model, dp.longest_context() as usize, prompt.len());
     ensure!(n > window && prompt.iter().all(|&t| t < model.vocab), "the check needs a prompt of more than {window} tokens of the vocabulary");
     let per_chunk = p.moe_layer_prefill.as_ref().context("the plan has no MoE-layer prefill")?.tokens as usize;
-    let long: Vec<u32> = prompt.iter().copied().cycle().take(2 * per_chunk + 5).collect();
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(chunked_check_tokens(per_chunk, window)).collect();
     // Each forced round emits j + 1 tokens and each whole one at most k + 1, and the last still verifies k + 1 rows.
     let steps = STEPS.max((k + 1) * (k + 2) / 2 + (k + 1) * (k + 1) + k + 2);
     let capacity = u32::try_from((n + steps).max(long.len() + STEPS))?;
@@ -331,6 +331,9 @@ pub fn compare_runs(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_f
     let chunk = if longest > chunks_from { Some(ChunkPlan::new(&program, &step, u32::try_from(longest)?).and_then(|c| c.require_complete().map(|()| c))?) } else { None };
     let bound = program.bind_block_speculation(g, &program.drafter_places(dp)?, false)?;
     let memory = DecodeMemory::prepare_block_round(&program, &bound, ck, u32::try_from(longest + steps - 1)?, chunk, (m.drafter, dp), m.shape.rows)?;
+    // Beside what a run needs, the host's copy of the arena that both decodes start from.
+    let snapshot = memory.arena().bytes();
+    let memory = memory.with_overhead(snapshot)?;
     // Held to the end: every chunked prompt allocates the chunks' memory anew.
     let admission = memory.admit()?;
     let s = e.stream().clone();

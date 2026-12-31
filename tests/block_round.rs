@@ -8,7 +8,7 @@ use sparkforge::drafter::plan::DrafterPlan;
 use sparkforge::drafter::weights::DrafterCheckpoint;
 use sparkforge::drafter::{DrafterSpec, MAX_DRAFTS};
 use sparkforge::engine::binding::Buffer;
-use sparkforge::engine::block_drafter::window_part;
+use sparkforge::engine::block_drafter::{chunked_check_tokens, window_part};
 use sparkforge::engine::program::{DecodeProgram, Stage};
 use sparkforge::plan::{self, Bf16Storage, Plan, PlanOpts};
 use sparkforge::target::GB10;
@@ -142,6 +142,14 @@ fn only_the_prompts_last_window_goes_to_the_drafter() {
         assert_eq!(taken, (prompt.saturating_sub(window)..prompt).collect::<Vec<_>>(), "{prompt} tokens in chunks of {chunk}, window {window}");
     }
     assert_eq!(parts(16_384, 2048, 2048).last(), Some(&(14_336..16_384)));
+    // The GPU check's chunked prompt is longer than the window, however many chunks the window takes, so its cache
+    // comparison never runs over nothing, and the window lies in more than one chunk.
+    for (chunk, window) in [(64, 32), (64, 100), (64, 128), (64, 129), (64, 256), (2048, 2048), (16_384, 2048)] {
+        let prompt = chunked_check_tokens(chunk, window);
+        let used: Vec<_> = parts(prompt, chunk, window).into_iter().filter(|p| !p.is_empty()).collect();
+        assert!(prompt > window && used.len() >= 2 && used.iter().map(|p| p.len()).sum::<usize>() == window, "chunks of {chunk}, window {window}: {prompt} tokens, {used:?}");
+    }
+    assert_eq!(chunked_check_tokens(64, 32), 133);
 }
 
 /// One admission covers both models, before either is copied.
@@ -174,7 +182,14 @@ fn both_models_are_admitted_together() {
     let lock = common::dir("block_admission").join("admission.lock");
     let e = both.admit_in(&lock, || Some(target.total_bytes() + HEADROOM_BYTES)).map(drop).unwrap_err().to_string();
     assert!(e.starts_with("refusing to copy"), "{e}");
-    drop(both.admit_in(&lock, || Some(both.total_bytes() + HEADROOM_BYTES)).unwrap());
+    let enough = both.total_bytes() + HEADROOM_BYTES;
+    drop(both.admit_in(&lock, || Some(enough)).unwrap());
+    // `verify::compare_runs` also keeps a copy of the arena: memory for a run alone is refused.
+    let copy = both.arena().bytes();
+    let compared = both.with_overhead(copy).unwrap();
+    let e = compared.admit_in(&lock, || Some(enough + copy - 1)).map(drop).unwrap_err().to_string();
+    assert!(e.starts_with("refusing to copy"), "{e}");
+    drop(compared.admit_in(&lock, || Some(enough + copy)).unwrap());
     // A block needs all its rows below the last position either model has.
     let last = drafter_plan.max_pos - 8;
     let e = prepare(last + 1, None).map(drop).unwrap_err().to_string();
@@ -233,19 +248,22 @@ fn a_round_matches_plain_decode_on_gb10() {
 }
 
 /// The real models' rounds against plain decode, prompt by prompt, over one load. It needs the memory of both, so nothing
-/// else may be loaded. `SPARKFORGE_BLOCK_PROMPTS` names a JSON list of `{"name", "ids"}`, `SPARKFORGE_BLOCK_SHAPE` the drafts a
-/// round and the block's rows (`4,8`). `SPARKFORGE_BLOCK_FULL_HEAD=1` scores drafts with the full `lm_head`, as vLLM does,
-/// instead of its 4-bit copy. Prompts of more than 1,024 tokens go in as chunks, shorter ones token by token.
+/// else may be loaded. Run it with `--ignored`; it fails unless all of these are set: `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and
+/// `SPARKFORGE_DFLASH2_CHECKPOINT` name the two checkpoints' directories, `SPARKFORGE_BLOCK_PROMPTS` a JSON list of
+/// `{"name", "ids"}`, and `SPARKFORGE_BLOCK_SHAPE` is the drafts a round and the block's rows (`5,8`).
+/// `SPARKFORGE_BLOCK_FULL_HEAD=1` scores drafts with the full `lm_head`, as vLLM does, instead of its 4-bit copy. Prompts of
+/// more than 1,024 tokens go in as chunks, shorter ones token by token.
 #[cfg(feature = "cuda")]
 #[test]
+#[ignore = "needs a GB10 with nothing else loaded, the target, the drafter and prompts (see the comment)"]
 fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
     use sparkforge::drafter::{codegen as drafter_codegen, BlockShape};
     use sparkforge::runtime::Engine;
     use sparkforge::speculation::SpecReport;
     use sparkforge::verify::{compare_runs, Models};
     use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
-    let Some(target) = std::env::var_os("SPARKFORGE_FLASH_NEXT_CHECKPOINT").filter(|_| std::env::var_os("SPARKFORGE_DFLASH2_CHECKPOINT").is_some()) else { return };
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let (target, drafter) = (var("SPARKFORGE_FLASH_NEXT_CHECKPOINT"), var("SPARKFORGE_DFLASH2_CHECKPOINT"));
     const INCLUDE: &str = "/usr/local/cuda/include";
     const STEPS: usize = 384;
     const CHUNKS_FROM: usize = 1024;
@@ -255,7 +273,7 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
     let (drafts, rows) = shape.split_once(',').map(|(k, b)| (k.parse().unwrap(), b.parse().unwrap())).expect("SPARKFORGE_BLOCK_SHAPE is <drafts>,<block rows>");
     let dir = resolve_checkpoint_dir(target.as_ref()).unwrap();
     let (spec, checkpoint) = (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap());
-    let drafter = DrafterCheckpoint::open(var("SPARKFORGE_DFLASH2_CHECKPOINT").as_ref()).unwrap();
+    let drafter = DrafterCheckpoint::open(drafter.as_ref()).unwrap();
     let shape = BlockShape::new(drafts, Some(rows)).unwrap();
     let draft_head = std::env::var("SPARKFORGE_BLOCK_FULL_HEAD").as_deref() != Ok("1");
     let ctx = (ids.iter().map(Vec::len).max().unwrap() + STEPS - 1) as u32 + rows;
