@@ -244,15 +244,17 @@ fn a_window_of_one_block_is_planned() {
 #[test]
 fn checked_rounds_fit_the_positions() {
     let target = target(TARGET, Bf16Storage::Auto);
-    for (window, max_pos) in [(8, 16), (8, 17), (8, 262_144), (2048, 16), (2048, 2048), (2048, 2049), (2048, 4100), (2048, 262_144)] {
+    for (window, max_pos) in [(8, 16), (8, 17), (8, 262_144), (2048, 16), (2048, 2048), (2048, 2049), (2048, 2055), (2048, 3000), (2048, 4100), (2048, 262_144)] {
         let mut c = config();
         (c["sliding_window"], c["max_position_embeddings"]) = (json!(window), json!(max_pos));
         let p = DrafterPlan::new(&DrafterSpec::from_json(&c.to_string()).unwrap(), &target).unwrap();
         assert_eq!(p.max_pos, max_pos);
-        assert!(p.check_start(0) + p.longest_context() <= max_pos);
+        assert!(p.check_start(p.longest_context()) + p.longest_context() <= max_pos);
         for rows in 2..=8 {
             let start = p.check_start(rows);
             assert!(rows <= start && start + rows <= max_pos, "{rows} rows at {start}, window {window}, {max_pos} positions");
+            // The first row's lowest position is hidden from the others wherever the model has room for that.
+            assert!(start + 1 >= window || max_pos < window + rows - 1, "{rows} rows at {start} hide nothing, {max_pos} positions");
         }
     }
     let p = DrafterPlan::new(&spec(), &target).unwrap();
@@ -470,6 +472,12 @@ fn a_close_choice_excuses_only_the_other_close_candidate() {
     let near = [vec![(4, 2.0), (7, 1.99995), (9, 1.99995)]];
     let after = |got| dref::misselected(&s, &near, &[0; 16], &a, &b, 0, &[got], 1e-4);
     assert_eq!((after(4), after(7), after(9)), (None, None, Some(0)));
+    // Zeros of either sign are equal. An anchor outside the vocabulary and successors of -1 leave the logits' signs.
+    let zeros = [vec![(4, -0.0), (9, 0.0)]];
+    let (hidden, minus) = (bf(&[1.0; 16]), bf(&[-1.0; 32 * 16]));
+    let signed = |got| dref::misselected(&s, &zeros, &hidden, &a, &minus, u32::MAX, &[got], 1e-4);
+    assert_eq!((signed(4), signed(9)), (None, Some(0)));
+    assert_eq!(dref::select(&s, &zeros, &hidden, &a, &minus, u32::MAX)[0].token, 4);
     // Scores that are exactly equal leave no choice.
     let tied = [vec![(9, 1.0), (4, 1.0)]];
     let wrong = |got| dref::misselected(&s, &tied, &[0; 16], &a, &b, 0, &[got], 1e-4);

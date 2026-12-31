@@ -224,7 +224,7 @@ impl<'a> Bench<'a> {
         }
         let memory = Memory { weights: spans, buffers: buffers.iter().map(|(n, b)| (*n, span(&s, b))).collect(), embedding: inside(&s, &table, guard * h * 2), head: head_spans, head_scratch };
         let pass = Pass::new(plan, g, tg, memory)?;
-        Ok(Self { plan, s, engine, target, pass, weights, head, anchor: 0, embedded: [vec![], vec![]], tables: [table, predecessors], position: plan.check_start(0), buffers, _held: held, worst: vec![] })
+        Ok(Self { plan, s, engine, target, pass, weights, head, anchor: 0, embedded: [vec![], vec![]], tables: [table, predecessors], position: plan.check_start(plan.longest_context()), buffers, _held: held, worst: vec![] })
     }
 
     fn set_anchor(&mut self, anchor: u32) -> Result<()> {
@@ -771,7 +771,8 @@ pub fn run(plan: &DrafterPlan, g: &Generated, engine: &Engine, p: &Plan, tg: &Ge
         for at in [0, 1, 100, plan.spec.window - 1, plan.spec.window, wrap] {
             if at <= plan.max_pos - rows { b.attention_edge(rng, rows, at, 0)?; }
         }
-        for from in 1..rows { b.attention_edge(rng, rows, start, from)?; }
+        // Not from `start`, which leaves room for a context: every row's window may reach position 0 there.
+        for from in 1..rows { b.attention_edge(rng, rows, plan.check_start(rows), from)?; }
     }
     for rows in 2..=MAX_BLOCK_ROWS { b.overlapped(rng, g, tg, rows)?; }
     b.ties(rng)?;

@@ -138,7 +138,9 @@ fn ranked(s: &DrafterSpec, row: &[(u32, f32)], hidden: &[u16], predecessors: &[u
     let a = if before < s.vocab { &predecessors[before as usize * rank..][..rank] } else { &vec![0; rank] };
     let mut scored: Vec<(u32, f64)> = row.iter().map(|&(id, logit)| {
         let b = &successors[id as usize * rank..][..rank];
-        (id, logit as f64 + (0..rank).map(|r| bf2f(a[r]) as f64 * bf2f(hidden[r]) as f64 * bf2f(b[r]) as f64).sum::<f64>())
+        let sum: f64 = (0..rank).map(|r| bf2f(a[r]) as f64 * bf2f(hidden[r]) as f64 * bf2f(b[r]) as f64).sum();
+        // Adding 0 turns -0 into 0, which `total_cmp` would rank above it.
+        (id, logit as f64 + sum + 0.0)
     }).collect();
     scored.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
     scored

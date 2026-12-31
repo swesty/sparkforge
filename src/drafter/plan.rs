@@ -181,12 +181,10 @@ impl DrafterPlan {
     /// The most positions one context appends.
     pub fn longest_context(&self) -> u32 { self.spec.window.min(self.max_pos) }
 
-    /// Where a check puts a block that follows a context of `before` positions: past the first wrap of the ring, with
-    /// a whole window on both sides, as far as the model has positions. `before` is at most a block, and both fit
-    /// in any plan with two blocks of positions.
-    pub fn check_start(&self, before: u32) -> u32 {
-        (2 * self.ring).max(5000).min(self.max_pos - self.longest_context()).max(before)
-    }
+    /// Where a check starts that uses `rows` positions from there on: past the first wrap of the ring with a whole
+    /// window before it, or as close to that as the model's positions allow. With two blocks of positions, a block
+    /// has room for as many rows before it.
+    pub fn check_start(&self, rows: u32) -> u32 { (2 * self.ring).max(5000).min(self.max_pos - rows) }
 
     /// Plans `spec` for the target model planned in `target`, on the same GPU.
     pub fn new(spec: &DrafterSpec, target: &Plan) -> Result<Self> {
