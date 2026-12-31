@@ -662,6 +662,12 @@ impl<'a> HybridErrors<'a> {
     fn push(&mut self, path: impl Into<String>, msg: String) {
         self.out.push((path.into(), msg));
     }
+    /// Refuses an explicit null, which [`Self::get`] can't tell from an absent key.
+    fn refuse_null(&mut self, path: &str) {
+        if path.split('.').try_fold(self.body, |v, k| v.get(k)).is_some_and(|v| v.is_null()) {
+            self.push(path, format!("{path} null is not supported: leave the key out or give it a value"));
+        }
+    }
     /// A present `RawHybrid` field's value, or `None` when it is absent or of the wrong type. A
     /// wrong type is an item of its own, with the message `RawHybrid` deserialization gives, so it
     /// is reported even when parsing stops before it reaches that deserialization.
@@ -836,6 +842,14 @@ pub(crate) fn hybrid_errors(body: &serde_json::Value, layers: Option<u32>, head_
 /// and absence only where the absent default is that value; any other value is an error naming
 /// the key and the value.
 fn single_value_errors(e: &mut HybridErrors, mtp_layers: u32) {
+    // An explicit null is not absence for these (SHA-1538). transformers (`ecff27c`,
+    // `Qwen4ExpTextConfig`) refuses a null hidden_act, and neither it nor vLLM (`b923a4f`) reads the
+    // MTP keys for this model type, so nothing says what null asks for. The other two are handled
+    // below: null is a missing mamba_ssm_dtype, and mtp_use_hidden_state_from_layer's implemented
+    // value.
+    for path in ["hidden_act", "mtp_use_dedicated_embeddings", "mtp.hybrid", "mtp.layer_types", "mtp.rope_theta"] {
+        e.refuse_null(path);
+    }
     // The routed and shared experts' gate is SiLU (`silu_mul_bf16`, `SILU_MUL` in codegen). The
     // Gated DeltaNet output gate is `output_gate_type`'s, not this key's. Absent, `qwen4_exp`
     // defaults it to "silu" (mlx-vlm 0.7.9 `ModelArgs`).
@@ -870,7 +884,7 @@ fn single_value_errors(e: &mut HybridErrors, mtp_layers: u32) {
             "mtp.mtp_use_hidden_state_from_layer {l} is not supported: the MTP layer takes the last layer's hidden state (null)"));
     }
     // The MTP layer's attention runs the model's one `qsa_qk_norm_rope_kv_append`, whose
-    // frequencies come from the model's rope_theta.
+    // frequencies come from the model's rope_theta. Compared as f64, the precision both are used at.
     let main = main_rope_theta(e.body);
     if let Some(t) = e.opt::<f64>("mtp.rope_theta").filter(|&t| t != main) {
         e.push("mtp.rope_theta", format!("mtp.rope_theta {t} is not supported: the MTP layer rotates with the model's rope_theta {main}"));

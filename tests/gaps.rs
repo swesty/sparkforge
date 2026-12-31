@@ -708,6 +708,46 @@ fn single_value_keys_may_be_absent_where_the_default_is_the_implemented_value() 
 }
 
 #[test]
+fn an_explicit_null_is_refused_where_no_reference_gives_it_a_meaning() {
+    // codex-review fp:b1d1616f033f: null is not absence for these five. transformers refuses a null
+    // hidden_act, and no reference reads the other four.
+    let keys = ["hidden_act", "mtp_use_dedicated_embeddings", "mtp.hybrid", "mtp.layer_types", "mtp.rope_theta"];
+    let mut all = config("configs/qwen3.8-flash-next-nvfp4.json");
+    for k in keys {
+        let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+        set_text(&mut v, k, Value::Null);
+        set_text(&mut all, k, Value::Null);
+        let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).expect_err(k));
+        assert!(err.starts_with(&format!("{k} null is not supported")), "{k}: {err}");
+        let r = gaps_of(&v);
+        let rejected: Vec<_> = r.gaps.iter().filter(|g| g.kind == GapKind::Rejected).collect();
+        assert_eq!(rejected.len(), 1, "{k}: {:?}", r.gaps);
+        assert_eq!((rejected[0].path.as_str(), &rejected[0].reason), (format!("text_config.{k}").as_str(), &err), "{k}");
+        assert_eq!(rejected[0].value, Value::Null, "{k}");
+    }
+    // All five at once: one record each.
+    let r = gaps_of(&all);
+    let mut got = r.paths(GapKind::Rejected);
+    got.sort();
+    let mut want = keys.map(|k| format!("text_config.{k}"));
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn null_keeps_its_meaning_for_the_other_two_single_value_keys() {
+    // Null is the implemented value of the hidden-state source, and a missing state dtype.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    set_text(&mut v, "mtp.mtp_use_hidden_state_from_layer", Value::Null);
+    ModelSpec::from_json(&v.to_string(), None).unwrap();
+    assert!(gaps_of(&v).paths(GapKind::Rejected).is_empty());
+    set_text(&mut v, "mamba_ssm_dtype", Value::Null);
+    let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+    assert_eq!(err, "qwen4_exp config is missing mamba_ssm_dtype");
+    assert_eq!(gaps_of(&v).paths(GapKind::Rejected), ["text_config.mamba_ssm_dtype"]);
+}
+
+#[test]
 fn mtp_layer_types_must_name_each_mtp_layer_once() {
     // One MTP layer: two entries disagree with the count even when both are full_attention.
     let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
@@ -725,4 +765,20 @@ fn mtp_rope_theta_follows_the_models_own() {
     assert!(err.contains("mtp.rope_theta 10000000 is not supported: the MTP layer rotates with the model's rope_theta 1000000"), "{err}");
     set_text(&mut v, "mtp.rope_theta", json!(1_000_000));
     assert!(ModelSpec::from_json(&v.to_string(), None).is_ok());
+}
+
+#[test]
+fn rotary_bases_are_compared_at_the_precision_the_planner_stores() {
+    // codex-review fp:20c1c31db749: 2^53 and 2^53 + 1 are one f64, so both layers would rotate with
+    // the same frequencies. The next f64, 2^53 + 2, is another base.
+    let base = 1u64 << 53;
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    set_text(&mut v, "rope_parameters.rope_theta", json!(base));
+    set_text(&mut v, "mtp.rope_theta", json!(base + 1));
+    assert_eq!(ModelSpec::from_json(&v.to_string(), None).unwrap().rope_theta, base as f64);
+    assert!(gaps_of(&v).paths(GapKind::Rejected).is_empty());
+    set_text(&mut v, "mtp.rope_theta", json!(base + 2));
+    let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+    assert!(err.starts_with("mtp.rope_theta 9007199254740994 is not supported"), "{err}");
+    assert_eq!(gaps_of(&v).paths(GapKind::Rejected), ["text_config.mtp.rope_theta"]);
 }

@@ -18,6 +18,10 @@ pub const LAYER_TOL: f64 = 1.0 / 16.0;
 pub const BLOCK_TOL: f64 = 1.0 / 4.0;
 /// A draft may differ from the recorded one where the reference's two best scores are this close.
 pub const SCORE_TOL: f64 = 0.25;
+/// The largest difference allowed between a candidate's logit and the recorded one, over the row's largest
+/// recorded logit, from the reference's hidden states: one BF16 step of it, for a sum that rounds the other way.
+/// The 16 recorded blocks differ by none (sparkforge-probes `runs/2026-12-30-SHA-1483-recorded`).
+pub const LOGIT_TOL: f64 = 1.0 / 128.0;
 
 /// The inputs of one recorded block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,10 +35,16 @@ pub struct Run {
 }
 
 impl Run {
-    /// Whether the drafter `s` can draft it: its rows, positions and anchor are ones the kernels take.
+    /// What the context depends on: its taps come from the seed, and its keys are rotated to their positions.
+    pub fn context_key(&self) -> (u64, u32, u32) { (self.seed, self.start, self.context) }
+
+    /// Whether the drafter `s` can draft it: its rows, positions and anchor are ones the kernels take, and its
+    /// context fills every position before the block that a row reads.
     pub fn check(&self, s: &DrafterSpec) -> Result<()> {
         ensure!((2..=MAX_BLOCK_ROWS).contains(&self.rows), "a block has 2 to {MAX_BLOCK_ROWS} rows");
         ensure!((1..=s.window).contains(&self.context) && self.context <= self.start, "the context is 1 to {} positions, none before 0", s.window);
+        let reads = self.start.min(s.window - 1);
+        ensure!(self.context >= reads, "its first row reads the {reads} positions before {}, and the context has {}", self.start, self.context);
         ensure!(self.start.checked_add(self.rows).is_some_and(|end| end <= s.max_pos), "the last position is {}", s.max_pos - 1);
         ensure!(self.anchor < s.vocab, "the vocabulary has {} tokens", s.vocab);
         Ok(())
@@ -94,18 +104,26 @@ pub fn swapped(want: &[(u32, f32)], got: &[(u32, f32)]) -> Option<usize> {
     (want.len() == got.len() && distinct(want) && distinct(got) && dropped.iter().chain(&added).all(|v| *v == cutoff)).then_some(added.len())
 }
 
+/// The worst difference between the logits of the candidates both lists hold, over the largest recorded one.
+pub fn logit_error(want: &[(u32, f32)], got: &[(u32, f32)]) -> f64 {
+    let (g, w): (Vec<f32>, Vec<f64>) = want.iter().filter_map(|w| got.iter().find(|g| g.0 == w.0).map(|g| (g.1, f64::from(w.1)))).unzip();
+    max_err_scaled(&g, &w)
+}
+
 /// A block compared twice.
 pub struct Compared {
     /// Each layer from the reference's output of the one before, and the drafts from its candidates.
     pub alone: Comparison,
     /// Candidates at the cutoff that differ, from the reference's hidden states; None if any other does.
     pub swapped: Option<usize>,
+    /// The worst [`logit_error`] of its rows' candidates.
+    pub logits: f64,
     /// The block run through. Its drafts are counted, not judged: the reference's own change with rounding.
     pub through: Comparison,
 }
 
 impl Compared {
-    pub fn passes(&self) -> bool { self.swapped.is_some() && self.alone.wrong.is_none() && self.alone.worst() <= LAYER_TOL && self.through.worst() <= BLOCK_TOL }
+    pub fn passes(&self) -> bool { self.swapped.is_some() && self.logits <= LOGIT_TOL && self.alone.wrong.is_none() && self.alone.worst() <= LAYER_TOL && self.through.worst() <= BLOCK_TOL }
 }
 
 /// Value `counter` of the seeded stream: splitmix64.
