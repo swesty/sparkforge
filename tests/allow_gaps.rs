@@ -673,7 +673,7 @@ const VECTOR_WEIGHT_ARGS: [&str; 16] =
 const FILTER_WEIGHT_ARGS: [&str; 2] = ["filter", "conv_w"];
 const MATRIX_WEIGHT_ARGS: [&str; 19] = ["W", "SF", "gscale", "S", "W_down", "W_inject", "W_up", "Wd", "Wgu", "Ws", "Ss", "g", "table", "rows", "global_scale",
     "ws2", "input_scale", "SW", "mapW"];
-const NO_WEIGHT_ARGS: [&str; 99] = [
+const NO_WEIGHT_ARGS: [&str; 104] = [
     "A", "C", "M", "v", "partials", "n", "flag", "gate_up", "seed", "rng_offset", "x", "y", "out", "logits", "token",
     "pos", "history", "wide", "part_ml", "part_acc", "q", "k_cache", "v_cache", "pos_p", "scale", "qkv", "start",
     "scale_log2", "v_bad", "experts", "partial", "count", "in", "state_in", "state_out", "conv_in", "conv_out",
