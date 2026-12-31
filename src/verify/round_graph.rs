@@ -91,7 +91,7 @@ pub fn round_graph(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     unsafe { graph.replay_also(ri) }.context("the warm-up round")?;
     let start = graph.read_arena()?;
     // The j the warm-up left; the forced case below needs a different one, and every j in
-    // 0..=k has a state slot, so k = 1 (where k - 1 = 0) still gets one.
+    // 0..=k has a history slot, so k = 1 (where k - 1 = 0) still gets one.
     let j0 = i32s(&graph.read(Buffer::Scratch("accepted"))?)[0];
 
     // Captured, then the same rounds as plain launches from the same state.

@@ -23,7 +23,9 @@
 //!    the device in the resident table (D5).
 //! 6. **Accept** (D4): `accept_greedy` on the rows' argmax, or `sample_rows_partials` and
 //!    `accept_sampled`. It moves the header, writes the result ring, j and the next catch-up's tokens.
-//! 7. **Select** (D3): `state_select` copies the state of verify row j into the committed slots.
+//! 7. **Select** (D3): `state_select` copies the conv and PLE histories of verify row j into the
+//!    committed slots, and the count of kept rows, j + 1, to where the next round's verify pass reads
+//!    how many logged updates `gdn_recurrence_m<M>` applies to each GDN state first.
 //!
 //! The host writes the round's tables once ([`write_round_tables`]); the first round's inputs (the
 //! prefill's last streams and position, y, j = 0) are [`super::mtp_prefill::MtpPrefill::first_round`]'s.
@@ -174,8 +176,8 @@ impl DecodeProgram<'_> {
     }
 }
 
-/// The tables the round reads, written once before its first replay: both `state_select` tables,
-/// the stop tokens (unused slots -1), "no draft" in the verify pass's last draft slot (which
+/// The tables the round reads, written once before its first replay: both `state_select` tables, the
+/// counts of kept rows (none kept yet), the stop tokens (unused slots -1), "no draft" in the verify pass's last draft slot (which
 /// `sample_rows_partials` reads for row k), and the device PLE rows' multipliers, head sizes and
 /// first rows and shard addresses.
 #[cfg(feature = "cuda")]
@@ -197,6 +199,7 @@ pub fn write_round_tables(
     let (rows, rows_count) = table(program.row_copies(memory.arena(), base)?);
     graph.write(Scratch("select_copies"), &select)?;
     graph.write(Scratch("select_copy_count"), &select_count)?;
+    graph.write(Scratch("gdn_accepted"), &DecodeProgram::accepted_counts())?;
     graph.write(Scratch("row_copies"), &rows)?;
     graph.write(Scratch("row_copy_count"), &rows_count)?;
     let stops: Vec<u8> = (0..STOP_TOKEN_SLOTS as usize)

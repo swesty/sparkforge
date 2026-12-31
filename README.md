@@ -54,11 +54,11 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
   Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
   seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
-- **Speculative decoding** (SHA-775, SHA-1484, SHA-1432): on the fleet's 8 A/B prompts, with the prompt fed token by token,
-  `generate --mtp 3` decodes at 53.3 tok/s (41.0 to 65.4 by prompt), `--mtp 4` at 52.6 and `--mtp 2` at 51.6, with the same
-  output ids as plain decode (31.3). vLLM's native MTP k=4 does 51.6 on the same prompts at best in three sessions. Its rate
-  includes HTTP streaming and sparkforge's does not. With its DFlash2 drafter vLLM is still faster (60.6). Timed at `f9eb3e1`;
-  the default, prompt chunks, has not been timed on that build ([docs/performance.md](docs/performance.md), section 1).
+- **Speculative decoding** (SHA-775, SHA-1484, SHA-1432, SHA-1493): on the fleet's 8 A/B prompts, with the prompt fed token by token,
+  `generate --mtp 3` decodes at 55.8 tok/s (43.0 to 68.4 by prompt) and `--mtp 4` at 55.3, with the same output ids as plain decode
+  (31.3). vLLM's native MTP k=4 does 51.6 on the same prompts at best in three sessions. Its rate includes HTTP streaming and
+  sparkforge's does not. With its DFlash2 drafter vLLM is still faster (60.6). Timed at `e8149f9`; the build before it did 53.3 and 52.4.
+  The default, prompt chunks, has not been timed on either build ([docs/performance.md](docs/performance.md), section 1).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and MTP
   speculative decoding (SHA-775).

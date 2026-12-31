@@ -127,8 +127,8 @@ tasks. Each record has a kind, a dotted path, the value and a reason:
 - **The command exits 0 whatever it finds** (code: observed for all four shipped configs at `bcc88bb`); read
   `blocking` from the records, or from the JSON that `--json <path>` writes.
 
-Actual output for the shipped Flash Next config (code: `sparkforge gaps` at `bcc88bb` on a host without a GPU,
-2026-12-02; three of the seven `unread` lines kept, each line shortened after the value):
+Output for the shipped Flash Next config before SHA-946 (code: `sparkforge gaps` at `bcc88bb` on a host without a
+GPU, 2026-12-02; three of the seven `unread` lines kept, each line shortened after the value):
 
 ```
 $ sparkforge gaps configs/qwen3.8-flash-next-nvfp4.json
@@ -139,9 +139,11 @@ configs/qwen3.8-flash-next-nvfp4.json: family "qwen4_exp_text" (supported), pars
   info     out_of_scope   vision_config = {"deepstack_visual_indexes":[],"depth":27,...: the vision tower: ...
 ```
 
-Even a supported family with GB10-verified kernels has blocking `unread` records: the parser assumes SiLU and an FP32
-recurrent state rather than reading `hidden_act` and `mamba_ssm_dtype`. Llama 3.1 8B reports `no gaps`; Qwen3-30B-A3B
-reports one `info flagged` record for q/k norm (same runs). An agent should treat each `unread` record as a
+Even a supported family with GB10-verified kernels had blocking `unread` records: the parser assumed SiLU and an FP32
+recurrent state rather than reading `hidden_act` and `mamba_ssm_dtype`. SHA-946 settled all seven by reading each and
+rejecting any value the kernels don't implement, so the same command now prints only the `vision_config` line (code:
+SHA-946 branch, 2026-12-30). Llama 3.1 8B reports `no gaps`; Qwen3-30B-A3B reports one `info flagged` record for q/k
+norm (2026-12-02 runs). An agent should treat each `unread` record as a
 question to settle (read it, reject it, or argue it decode-neutral in the parser), not as noise.
 
 A gap fix that adds a RoPE scheme (a new `rope_type`, a partial rotary factor on the dense path) adds the scheme's
