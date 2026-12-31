@@ -605,3 +605,89 @@ fn a_speculative_run_matches_plain_decode_on_gb10() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// On a GB10, `generate --repeatable` on the tiny checkpoint with random weights. With the experts' rows added in a fixed
+/// order, every speculative run of one chunked prompt leaves the same bits in the whole decode arena; the default
+/// order is run beside it and only reported. Then the command itself, plain, speculative and sampled: three
+/// processes each give the same ids.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_repeatable_run_leaves_the_same_bits_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_SPECULATE").is_none() {
+        return;
+    }
+    use sparkforge::engine::{memory::DecodeMemory, prefill::ChunkPlan, speculate};
+    use sparkforge::moe_prefill::Combine;
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    const STEPS: usize = 24;
+    const RUNS: usize = 5;
+    let dir = random_checkpoint_of("repeatable", tiny_chunk_config());
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
+    let ck = Checkpoint::open_dir(&resolved).unwrap();
+    // Two whole chunks and a short one.
+    let prompt: Vec<u32> = (0..133u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
+    let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
+    let g = codegen::generate(&plan);
+    {
+        let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+        // SAFETY: everything below runs on the engine's one new stream.
+        unsafe { e.ctx().disable_event_tracking() };
+        let e = e.on_new_stream().unwrap();
+        let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+        let step = program.bind_with_sampling(&g, false).unwrap();
+        let all = program.bind_speculation(&g, false, true).unwrap();
+        let (tokens, capacity) = (prompt.len() as u32, (prompt.len() + STEPS - 1) as u32);
+        for mode in [Combine::Atomic, Combine::Ordered] {
+            let chunk = ChunkPlan::new(&program, &step, tokens).unwrap().with_combine(mode);
+            let memory = DecodeMemory::prepare_round_chunked(&program, &all, &ck, capacity, chunk, tokens).unwrap();
+            let device = memory.allocate(e.stream(), &ck, &memory.admit().unwrap()).unwrap();
+            let mut differ = vec![];
+            // SAFETY: the plan, source, engine and memory belong together, and the graph has the memory to itself.
+            unsafe {
+                let (mut graph, programs) = speculate::capture(&e, e.stream().clone(), &program, &g, &memory, device, false, true, true).unwrap();
+                let mut run = || {
+                    let mut chunked = speculate::Chunked { engine: &e, generated: &g, step: &step, admission: None };
+                    let run = speculate::run(&mut graph, programs, &program, &memory, &ck, &prompt, STEPS, None, &[], Some(&mut chunked)).unwrap();
+                    assert_eq!(run.outcome.tokens.len(), STEPS - 1);
+                    (run.first, run.outcome.tokens, graph.read_arena().unwrap())
+                };
+                let first = run();
+                for i in 1..RUNS {
+                    let again = run();
+                    if again != first {
+                        let bytes = again.2.iter().zip(&first.2).filter(|(a, b)| a != b).count();
+                        differ.push(format!("run {i}: {bytes} bytes, {} ids", if (again.0, &again.1) == (first.0, &first.1) { "same" } else { "other" }));
+                    }
+                }
+            }
+            println!("{mode:?}: {} of {} runs left another arena: {differ:?}", differ.len(), RUNS - 1);
+            assert!(mode == Combine::Atomic || differ.is_empty(), "a fixed order left other bits: {differ:?}");
+        }
+    }
+    let run = |options: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("generate").arg(&dir)
+        .args(["--tokens", &prompt.iter().map(u32::to_string).collect::<Vec<_>>().join(","), "--steps", "24", "--repeatable"]).args(options).output().unwrap();
+    let drafter = common::random_drafter("repeatable_drafter", &common::tiny_drafter_config());
+    let drafter = drafter.to_str().unwrap();
+    // The 4-bit draft head would have 8 splits on this small model, and the drafter takes one.
+    let block = ["--drafter", drafter, "--drafts", "4", "--mtp-draft-head", "off"];
+    let sampled = ["--temperature", "0.7", "--seed", "7"];
+    for options in [&[][..], &["--mtp", "4"], &block, &sampled, &[&block[..], &sampled].concat()] {
+        let ids: Vec<String> = (0..3).map(|_| {
+            let out = run(options);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{options:?}: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+            text.lines().find(|l| l.starts_with("output ids: ")).unwrap_or_else(|| panic!("{options:?}: no ids in {text}")).to_string()
+        }).collect();
+        println!("{options:?}: {}", ids[0]);
+        assert!(ids.iter().all(|i| *i == ids[0]), "{options:?}: {ids:#?}");
+    }
+    // Where it would change nothing, it is refused.
+    // --serve-steps also refuses --tokens and --steps, so it is asked without them.
+    let serve = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("generate").arg(&dir).args(["--repeatable", "--serve-steps"]).output().unwrap();
+    for (out, options) in [(run(&["--token-by-token"]), ["--repeatable", "--token-by-token"]), (serve, ["--repeatable", "--serve-steps"])] {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("cannot be used with") && options.iter().all(|o| err.contains(o)), "{options:?}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

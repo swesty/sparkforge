@@ -114,6 +114,14 @@ A node-level trace of the prose prompt at `f0842da` (`ckpt-16k-prose-nsys`; one 
 
 - **Conclusion:** the 1.5 s target needs kernels about twice as fast. Better scheduling cannot help, because some kernel runs for
   all but 0.1 ms of the 2,909 ms in that trace.
+- **What `--repeatable` costs** (SHA-1546, `0f44e72`, the harness prompt at 16,384 tokens, cold, the PLE table on disk, alternating pairs in one
+  session): 3,271, 3,274 and 3,282 ms to the first token against 2,634 and 2,636, so 0.64 s, and decode stays at 30.7 to 30.8 tok/s against 30.6 and 30.9.
+  The third default run (2,635 ms) had a CPU reading of 1.0 core from another process, so it is not cited. Asked twice, 30 of 30 questions gave
+  the same tokens, against 16 of 30 by default, and `--mtp 4` gave the same 64 tokens twice.
+- **Its answers are as good as the default's, as far as tested.** Two of those 30 ran to the 1,024-token limit with it and none by default, so 120 other
+  long questions were asked in both modes, with the rule fixed first: 0 cut off in either, 91 right with it and 89 by default. One of the two
+  also reached 858 and 1,008 tokens in two of five default runs. The other, a loop on one number, did not come back in five default runs and is unexplained;
+  on its prompt every MoE layer matches decode's kernels with the same rounding (probes:SHA-1546-repeatable, runs `2026-12-31-SHA-1546-*`).
 - **PLE rows stay on the SSD by default.** The read costs at most 0.22 s. `--ple resident` saves it (SHA-1458: 2,605 and 2,685 ms
   against 2,811 to 2,815 on disk) but takes 26.8 GiB more memory and about 25 s more load. On disk, a prompt of one chunk waits
   for the whole read before its first kernel, though only layer 1 needs the rows; overlapping them could hide only the
@@ -247,7 +255,7 @@ The rest of this section is about the `55547ff` runs and the traces behind them.
   speed to quote, and they used the full head for drafts.
 - **Direct observation:** on the two prose prompts (2.3 tokens a round) `--mtp 4` decoded at 36.2 and 35.4 tok/s at `55547ff`, faster than plain
   decode (31.3). With the full head it was slower (29.8 and 29.7).
-- **Caveat:** chunked prompts are not bit-repeatable (the MoE down adds rows with atomics), so chunked output can differ
+- **Caveat:** chunked prompts are not bit-repeatable without `--repeatable` (the MoE down adds rows with atomics), so chunked output can differ
   from plain decode's at near ties; the token-by-token rows are the exact ones.
 
 ## 2. How the decode step got from 57 ms to 32 ms

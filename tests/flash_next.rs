@@ -1688,6 +1688,11 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     assert_eq!(chunk.moe_scratch(), scratch);
     // No second copy of any weight.
     assert_eq!(chunk.bytes().unwrap(), peak + scratch);
+    // `generate --repeatable` also holds an F32 row per routed row, and admission counts it.
+    use sparkforge::moe_prefill::Combine;
+    assert_eq!(chunk.combine(), Combine::Atomic);
+    let chunk = chunk.with_combine(Combine::Ordered);
+    assert_eq!((chunk.combine(), chunk.moe_scratch(), chunk.bytes().unwrap()), (Combine::Ordered, scratch + 163_840 * 2560 * 4, peak + scratch + 163_840 * 2560 * 4));
 
     // A shorter prompt sizes the values for its own length.
     let short = ChunkPlan::new(&program, &bound, 100).unwrap();
