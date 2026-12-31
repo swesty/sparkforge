@@ -449,8 +449,12 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   (sparkforge-probes `SHA-1430-one-pass-accuracy/checkpoint-prompts.log`, `checkpoint-layers.log`). The 7 more tokens after a longer prompt have only run on the small random model.
 
   **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
-  the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The likely cause is `gemm_moe_down_fp4`,
-  which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`; not confirmed with `Combine::Ordered`; SHA-1477).
+  the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The cause is `gemm_moe_down_fp4`,
+  which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`), rounding at each add (SHA-1477, `1f3d365`).
+  At 100, 1,024 and 4,096 tokens, in 3 processes, all 81 repeats differed from their process's first run with atomic adds, and none of 81 with
+  `Combine::Ordered`, which changes nothing else in the chunk. In all 36 atomic repeats that were read layer by layer the first difference was
+  layer 0's MoE output, on equal inputs (sparkforge-probes `SHA-1477-fixed-order-down/repeats.txt`; the test is
+  `a_chunk_repeats_exactly_if_the_experts_rows_are_added_in_a_fixed_order`). `ChunkRunner::set_combine` picks the order; `generate` always uses atomics.
 
 - `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
   (SHA-757), between the MXFP8 GEMMs of its projections. `prep` appends K and V in FP8 and writes the index queries and the
@@ -600,6 +604,17 @@ grouped kernels take 16.81 ms. Before SHA-1455 they took 8.05 ms at 4,096 tokens
 `down` to its own adds' rounding bound around the ordered output, and the ordered output to 1/64 of the f64 reference. The quantizer is bitwise
 equal to the host's, `gate_up`'s intermediate is exact up to its half code step, and the ordered combine repeats
 bitwise. Every kernel has 0 bytes of spill and local memory at BM 64 and 128.
+
+**What a fixed order costs** (SHA-1477, `1f3d365`, same command and routes, medians of 3 runs, probes:runs/2026-12-31-SHA-1477-down-1 to -3). The
+ordered time is `gemm_moe_down_fp4_ordered` and `moe_prefill_combine` together:
+
+| tokens | atomic `down` µs | ordered µs | extra per layer |
+|---|---|---|---|
+| 4,096 | 2,503 | 6,095 | 3.59 ms |
+| 16,384 | 7,833 | 21,129 | 13.30 ms |
+
+Over 48 layers like this one the ordered path would add about 0.64 s to a 16K prompt (an estimate: only layer 47's routes were timed). It writes
+each routed row as f32 and reads it back, 1.68 GB each way per layer at 16K; at 262.6 GB/s that traffic alone takes 12.8 ms.
 
 **Prefill GEMMs** (`verify --bench`, spark-5, CUDA 13.0, 2026-11-26, with a vLLM engine resident and idle; M = 2048):
 

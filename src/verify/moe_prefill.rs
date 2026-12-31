@@ -252,8 +252,8 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Times one chunk's atomic path stage by stage and whole, and the ordered `down` with its combine, from DRAM: when a timed stage's
-    /// touched weights are under 3 x L2 bytes, the launches rotate over copies of the expert table,
+    /// Times one chunk's atomic path stage by stage and whole, and the ordered `down` with its
+    /// combine, from DRAM: when a timed stage's touched weights are under 3 x L2 bytes, the launches rotate over copies of the expert table,
     /// as many as the `down` stage, which reads least, needs ([`mp::bench_stage_copies`]).
     #[allow(clippy::too_many_arguments)]
     fn moe_prefill_bench(&mut self, e: &Engine, gp: &MoePrefillPlan, inp: &Inputs, table: &RouteTable, w: &mp::LayerExperts, routes: &mp::DeviceRoutes,

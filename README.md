@@ -49,7 +49,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
-  chunk. A prompt's output can differ from run to run at temperature 0, most likely because the routed experts' rows are added in the order they finish in (not confirmed).
+  chunk. A prompt's output can differ from run to run at temperature 0, because the routed experts' rows are added in the order they finish in. On a small random model a fixed order gives the same bits in every run,
+  but `down` then takes 21.1 ms a layer at 16K instead of 7.8 (SHA-1477), so it is not the default and `generate` has no option for it.
 - **Decode checked against Hugging Face's model code** (SHA-1225, `660cca7`): `sparkforge gate` passes on both prompt sets, 12 prompts
   and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
   Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of

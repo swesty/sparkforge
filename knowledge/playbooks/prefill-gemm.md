@@ -502,7 +502,13 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
 
 - **Closed (SHA-759): combine with atomics, or in a fixed order?** Production uses BF16 atomics in N-group order;
   `verify` uses an ordered path (f32 rows summed in slot order, one BF16 rounding) that repeats bitwise. Timings under
-  "Tried".
+  "Tried". The finishing order is why repeated prompts differ (measured on the small random model, SHA-1477: 81 of 81 repeats differ with
+  atomics, 0 of 81 with the ordered path; probes:SHA-1477-fixed-order-down/repeats.txt). The ordered path takes 21.13 ms a layer at 16K
+  against 7.83 (measured: probes:runs/2026-12-31-SHA-1477-down-1 to -3, medians).
+- **Can `down` repeat exactly at close to the atomic path's time?** Integer adds give the same sum in any order, so atomics on a
+  fixed-point accumulator would repeat (unverified, not tried on GB10). Open: a scale that neither overflows nor loses precision,
+  and the L2 traffic of 4-byte elements. Decision experiment: `down` with `red.add.s32` into a `[T][H]` accumulator and one pass to
+  round it to BF16, timed with `verify --bench` on the 16K routes; it is only worth building if a fixed order is wanted.
 - **Closed (SHA-759, again in SHA-1323): BM = 64 or 128?** The 256-rows-per-expert threshold holds on replayed routes,
   with one block per SM and with two; timings under "Tried".
 - **Closed (SHA-1314): why is the grouped layer 4.5× its weight floor at 16K?** `down` re-reads a token index before every
