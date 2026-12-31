@@ -410,16 +410,17 @@ pub fn record_scores(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_
         if weights.is_none() { weights = Some(Weights::read_only(m.drafter, tables)?); }
         let weights = weights.as_ref().context("just read")?;
         let (before, after) = (weights.get("predecessors")?, weights.get("successors")?);
-        let (s, block, n) = (graph.stream().clone(), l.drafter.draft()?, prompts[i].len());
+        let (s, block, context, n) = (graph.stream().clone(), l.drafter.draft()?, l.drafter.step_context_as_a_round()?, prompts[i].len());
         let (count, k) = (m.shape.drafts as usize, spec.top_k as usize);
         let held = |name: &str, len: usize| -> Result<Vec<u8>> { Ok(read(&s, l.drafter.memory().buffers[name])?[..len].to_vec()) };
         let mut blocks = vec![];
         let output = plain_on_watched(graph, l.memory, m.checkpoint, &m.plan.model, prompts[i].iter().copied().chain([prompted.first]).collect(), steps, |graph, pending, pos| {
             if pos > n {
                 graph.write(context_position(m.shape.drafts + 1), &u32::try_from(pos - 1)?.to_le_bytes())?;
-                unsafe { graph.replay_also(l.programs.step_context) }.with_context(|| format!("the drafter's context at {}", pos - 1))?;
+                // SAFETY: this stream alone uses the models' memory, and the step's streams are still in place.
+                unsafe { l.drafter.launch(&s, &context) }.with_context(|| format!("the drafter's context at {}", pos - 1))?;
             }
-            // SAFETY: this stream alone uses the models' memory, and the header holds the pending token and its position.
+            // SAFETY: as above, and the header holds the pending token and its position.
             unsafe { l.drafter.launch(&s, &block) }.with_context(|| format!("the block at {pos}"))?;
             let (ids, logits) = (words(&held("candidate_ids", count * k * 4)?), words(&held("candidate_logits", count * k * 4)?));
             let candidates: Vec<Vec<(u32, f32)>> = ids.chunks(k).zip(logits.chunks(k)).map(|(i, l)| i.iter().zip(l).map(|(&i, &l)| (i, f32::from_bits(l))).collect()).collect();

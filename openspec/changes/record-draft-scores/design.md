@@ -7,7 +7,7 @@ See proposal.md for why. What the design rests on:
 - **Code:** after a block, the drafter's `candidate_ids`, `candidate_logits` (7 rows of 16) and `selector_hidden` buffers keep their values until the next block.
   `dflash_select` keeps its scores in shared memory only, but the CPU reference already computes the same scores from those buffers and the
   checkpoint's codebooks (`drafter::reference::ranked`).
-- **Code:** a decode step's context program (`Programs::step_context`) already appends a plain step's position to the drafter's cache.
+- **Code:** `Pass::context` sends one row through the prompt's GEMMs and 2 to 8 rows through GEMVs. The two may differ in the last bits.
 - **Measured** (sparkforge-probes `SHA-1545-draft-count-rules`): greedy output is the same at every count, and two runs that start a round at the same
   position accept the same drafts (1,484 of 1,484 positions). So the accepted count belongs to the position, not to the run.
 - **Measured** (same place): saved rounds give the accepted count at only 1,004 of 3,064 positions, and the present replay draws the rest from nearby rounds.
@@ -31,6 +31,10 @@ engine that chooses the count needs that, and the replay should say first whethe
 **D3. A run of its own, not a part of `compare_runs`.** Recording appends contexts past the prompt to the drafter's ring, which would overwrite
 positions that the rounds after a long prompt still read. The ring is not in the arena that `compare_runs` restores. Each prompt therefore starts from
 its own ingest. The small-checkpoint check runs its rounds from a second ingest, token by token, which repeats bit for bit.
+
+**D3a. Append each step's context through a round's kernels.** The first version used the decode step's own context program, which takes one row, and the
+small-checkpoint check failed: one recorded block a shape differed from the round there (sparkforge-probes `SHA-1545-draft-scores`,
+`logs/small-check-1.out`). The recording appends k + 1 rows, the step's first and old ones after it, which the next block overwrites.
 
 **D4. Save all 16 scores, not a chosen measure.** The lead over the second candidate, a softmax and a product over the block can all be computed later. Seven rows of
 16 numbers at 5,362 positions are a few megabytes of JSON.

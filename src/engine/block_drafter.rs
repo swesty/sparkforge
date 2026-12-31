@@ -206,6 +206,15 @@ mod device {
         /// The context of the position a decode step has just run. The host sets `context_position`.
         pub fn step_context(&self) -> Result<Vec<Launch>> { self.follow(&self.step, 1) }
 
+        /// The context of the position a decode step has just run, through the kernels a round's context takes, so that the
+        /// cache gets a round's bits: one row alone goes through others ([`Pass::context`]). Appends the k positions after it
+        /// too, from old rows; the next block overwrites them before it reads any. The host sets `context_position`.
+        pub fn step_context_as_a_round(&self) -> Result<Vec<Launch>> {
+            let mut v = self.step.iter().zip(0..).map(|(&s, tap)| self.pass.tap(s, tap, 1)).collect::<Result<Vec<_>>>()?;
+            v.extend(self.pass.context(self.shape.drafts + 1, 0)?);
+            Ok(v)
+        }
+
         /// `launches` for [`DecodeGraph::capture_parts`].
         pub fn part<'p>(&self, launches: &'p [Launch]) -> Part<'p, 'a> {
             Part::Drafter { generated: self.generated, engine: self.engine, target: self.target, launches }
