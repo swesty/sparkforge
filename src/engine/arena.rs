@@ -290,6 +290,16 @@ impl DecodeProgram<'_> {
             Scratch("token_history" | "output_tokens") => cap * 4,
             Scratch("qsa_scores") => (cap / u(indexer()?.compress_ratio)) * 4,
             Scratch("qsa_counter" | "router_counter") => 4,
+            // The tensor-core QSA attention's split partials and counters, sized for its largest
+            // launch: the verify pass's rows over the MTP drafts' longer shared list.
+            Scratch("qsa_attn_partials" | "qsa_attn_counter") => {
+                let (rows, extra) = crate::codegen::qsa_tc_scratch_rows(p);
+                if matches!(arg, Scratch("qsa_attn_counter")) {
+                    u(rows) * u(m.kv_heads) * 4
+                } else {
+                    u128::from(crate::codegen::qsa_tc_partial_bytes(rows, m.kv_heads, m.heads, m.head_dim, indexer()?.width + extra))
+                }
+            }
             Scratch("router_logits") => u(router()?.experts) * 4,
             Scratch("moe_gate_up_partials") => u128::from(mixed()?.gu_workspace_bytes),
             Scratch("moe_gate_up_counters") => u128::from(mixed()?.gu_counter_bytes),

@@ -29,7 +29,8 @@ fn entries<'a>(bound: &'a BoundDecode<'_>, stage: Stage) -> Vec<&'a str> {
 
 /// Every width GEMV class runs once at five rows; the kernels with no width form run once per row,
 /// in row order: the GDN recurrence once for all rows, each QSA layer's indexer row
-/// by row, then every row's K/V append before any row attends, and each PLE row's history saved
+/// by row, then every row's K/V append before the rows attend in one tensor-core launch
+/// (`qsa_sparse_attention_rows`, SHA-1315), and each PLE row's history saved
 /// after its convolution. Nothing reads or writes a plain decode buffer, under both BF16 storages.
 #[test]
 fn flash_next_binds_the_verify_pass_row_by_row() {
@@ -47,7 +48,7 @@ fn flash_next_binds_the_verify_pass_row_by_row() {
             ["gemv_gdn_in_proj_m5", "gdn_recurrence_m5", "gemv_gdn_out_proj_m5"]);
         let per_row = ["qsa_index_prep", "qsa_index_select"].repeat(5);
         assert_eq!(entries(&bound, Stage::Qsa { layer: qsa }), [&["gemv_qsa_in_proj_m5"][..], &per_row,
-            &["qsa_qk_norm_rope_kv_append"; 5], &["qsa_sparse_attention"; 5], &["gemv_qsa_o_proj_m5"]].concat());
+            &["qsa_qk_norm_rope_kv_append"; 5], &["qsa_sparse_attention_rows", "gemv_qsa_o_proj_m5"]].concat());
         assert_eq!(entries(&bound, Stage::Ple { layer: 1 }), [&["ple_ngram_gather"; 5][..], &["gemv_ple_key_proj_m5", "gemv_ple_value_proj_m5"],
             &["ple_conv_norm_apply", "ple_history_save"].repeat(5)].concat());
         assert_eq!(entries(&bound, Stage::Moe { layer: 0 }), ["moe_router_m5", "moe_mixed_gate_up_m5", "moe_mixed_down_m5"]);
@@ -77,8 +78,12 @@ fn flash_next_binds_the_verify_pass_row_by_row() {
         let prep: Vec<_> = bound.launches.iter().filter(|l| l.stage == st && l.kernel.entry == "qsa_index_prep").collect();
         assert_eq!(prep[3].args[0], Buffer::RowView(st, "projection", 5, 3 * 27_904 + 26_624));
         assert_eq!(prep[3].args[5], Buffer::RowView(Stage::Embed, "positions", 5, 3 * 16));
-        let attention: Vec<_> = bound.launches.iter().filter(|l| l.stage == st && l.kernel.entry == "qsa_sparse_attention").collect();
-        assert_eq!(attention[2].args[2], Buffer::RowView(st, "selected", 5, 2 * 8_208));
+        // The rows attend in one launch: 17 splits of 128 slots, both KV heads, five rows, reading the
+        // rows' buffers whole at their strides, with the split partials and counters in scratch.
+        let attention = bound.launches.iter().find(|l| l.stage == st && l.kernel.entry == "qsa_sparse_attention_rows").unwrap();
+        assert_eq!(attention.grid, [17, 2, 5]);
+        assert_eq!(&attention.args[2..4], [Buffer::Wide(st, "selected", 5), Buffer::Wide(Stage::Embed, "positions", 5)]);
+        assert_eq!(&attention.args[7..], [Buffer::Scratch("qsa_attn_partials"), Buffer::Scratch("qsa_attn_counter")]);
 
         // PLE row 3 reads the injection logits after the 320 low-rank values of the MoE mixer's
         // row 3 (324 values a row), and saves the ring into history block 3.

@@ -140,13 +140,16 @@ impl Ctx<'_> {
         let last = positions as i32 - 1;
         // A reused selection as the draft selection writes it: a full row, then the tail.
         let reused: Vec<i32> = shuffled[..width].iter().copied().chain(last - tail as i32 + 1..=last).collect();
+        // The tensor-core form (SHA-1315) also takes its split partials and counters.
+        let part_bytes = crate::codegen::qsa_tc_partial_bytes(1, kv as u32, h as u32, d as u32, shared as u32) as usize;
         let run = |entry: (&crate::codegen::KernelEntry, &cudarc::driver::CudaFunction), list: &[i32], pos: i32| -> Result<Vec<u16>> {
             let (dsel, dpos) = (s.memcpy_stod(list)?, s.memcpy_stod(&[pos])?);
             let mut dout = s.alloc_zeros::<u16>(h * d)?;
-            unsafe {
-                s.launch_builder(entry.1).arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout)
-                    .launch(cfg(entry.0.grid, entry.0.block, entry.0.dyn_smem))?
-            };
+            let (mut dpart, mut dcnt) = (s.alloc_zeros::<u8>(part_bytes)?, s.alloc_zeros::<u32>(kv)?);
+            let mut b = s.launch_builder(entry.1);
+            b.arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout);
+            if entry.0.args == crate::codegen::QSA_TC_ARGS { b.arg(&mut dpart).arg(&mut dcnt); }
+            unsafe { b.launch(cfg(entry.0.grid, entry.0.block, entry.0.dyn_smem))? };
             Ok(s.memcpy_dtov(&dout)?)
         };
         let mut what = vec![];
@@ -167,11 +170,12 @@ impl Ctx<'_> {
         let us = if self.o.bench {
             let (dsel, dpos) = (s.memcpy_stod(&shuffled[..shared])?, s.memcpy_stod(&[last])?);
             let mut dout = s.alloc_zeros::<u16>(h * d)?;
+            let (mut dpart, mut dcnt) = (s.alloc_zeros::<u8>(part_bytes)?, s.alloc_zeros::<u32>(kv)?);
             Some(time_us(&s, 200, |_| {
-                unsafe {
-                    s.launch_builder(f).arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout)
-                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
-                };
+                let mut b = s.launch_builder(f);
+                b.arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout);
+                if k.args == crate::codegen::QSA_TC_ARGS { b.arg(&mut dpart).arg(&mut dcnt); }
+                unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
                 Ok(())
             })?)
         } else { None };
