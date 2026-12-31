@@ -613,6 +613,11 @@ impl Ctx<'_> {
         let mut pos = s.alloc_zeros::<i32>(1)?;
         let (index_q, q) = (s.alloc_zeros::<u16>(z.ih * z.id)?, s.alloc_zeros::<u16>(z.q * z.d)?);
         let (scores, counter, chosen) = (s.alloc_zeros::<f32>(((first + tokens) / z.r).max(1))?, s.alloc_zeros::<u32>(1)?, s.alloc_zeros::<i32>(positions)?);
+        // The tensor-core attention's split partials and counters (SHA-1315).
+        let tc = attend.0.args == crate::codegen::QSA_TC_ARGS;
+        let m = &self.p.model;
+        let part_bytes = crate::codegen::qsa_tc_partial_bytes(1, m.kv_heads, m.heads, m.head_dim, positions as u32) as usize;
+        let (parts, attn_counter) = (s.alloc_zeros::<u8>(part_bytes.max(1))?, s.alloc_zeros::<u32>(m.kv_heads as usize)?);
         for t in 0..tokens {
             s.memcpy_htod(&[(first + t) as i32], &mut pos)?;
             let (w, k, c) = (dev.weights(&s), dev.caches(&s), dev.chunk(&s, z, t));
@@ -631,7 +636,11 @@ impl Ctx<'_> {
             launch(prep, &[at(index), at(w.index_q_norm), at(w.index_k_norm), at(k.raw_ring), at(k.compressed), pos, index_q])?;
             launch(select, &[index_q, at(k.compressed), pos, span(&s, &scores).ptr, span(&s, &counter).ptr, chosen])?;
             launch(append, &[at(c.projection), at(w.q_norm), at(w.k_norm), pos, q, at(k.keys), at(k.values)])?;
-            launch(attend, &[q, at(c.projection), chosen, pos, at(k.keys), at(k.values), span(&s, &dev.out).ptr + (t * z.q * z.d * 2) as u64])?;
+            let mut args = vec![q, at(c.projection), chosen, pos, at(k.keys), at(k.values), span(&s, &dev.out).ptr + (t * z.q * z.d * 2) as u64];
+            if tc {
+                args.extend([span(&s, &parts).ptr, span(&s, &attn_counter).ptr]);
+            }
+            launch(attend, &args)?;
             s.synchronize()?;
         }
         let one = dev.read(&s)?;
