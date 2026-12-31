@@ -285,7 +285,7 @@ mod device {
     use super::*;
     use cudarc::driver::{result, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
     use sparkforge::engine::{chunk::ChunkRunner, graph::DecodeGraph, memory::DeviceMemory, ple::PleHash};
-    use sparkforge::moe_prefill::nvfp4_round_bf16;
+    use sparkforge::moe_prefill::{nvfp4_round_bf16, Combine};
     use sparkforge::mx8::{decode_rows, quantize_block, BLOCK};
     use sparkforge::reference::{bf2f, f64_to_bf16};
     use sparkforge::runtime::Engine;
@@ -986,6 +986,86 @@ mod device {
                 assert!(experts.is_empty() || far > 2.0 * MAX_W4A4, "{stage:?}, tokens {range:?}: W4A16 experts differ by only {far:.4}, so this could not tell them from W4A4");
             }
         }) }
+    }
+
+    /// Runs the first `n` tokens of `prompt`, for each of `lengths`, [`REPEATS`] times as `generate` does and as often stopping
+    /// after every stage, and says for each way of adding the experts' rows how many runs left other bits than the first (logits,
+    /// state, position and history), and the first MoE stage whose input or output rows did. Gives the lengths at which a
+    /// fixed order did not repeat.
+    fn repeats(setup: &Setup<'_>, prompt: &[u32], lengths: &[usize], say: &dyn Fn(String)) -> Vec<String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let hash = |bytes: &[u8]| { let mut h = DefaultHasher::new(); bytes.hash(&mut h); h.finish() };
+        let stream = setup.engine.stream().clone();
+        let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
+        let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
+        let at = setup.addresses(&stream, &device);
+        let left: Vec<Buffer> = [LOGITS, Buffer::Header("position"), Buffer::Scratch("token_history")].into_iter().chain(state_buffers(setup.bound)).collect();
+        let mut wrong = vec![];
+        for (mode, &n) in [Combine::Atomic, Combine::Ordered].iter().flat_map(|mode| lengths.iter().map(move |n| (*mode, n))) {
+            runner.set_combine(mode).unwrap();
+            let (prompt, width) = (&prompt[..n], setup.spec.hidden as usize * 2);
+            let mut run = |watched: bool| {
+                let mut moe: Vec<(Stage, [u64; 2])> = vec![];
+                // SAFETY: nothing else uses the memory, which holds the state of the positions before each chunk, and each
+                // read waits for the work before it.
+                unsafe {
+                    runner.clear().unwrap();
+                    for range in ranges(&planned(setup, n)) {
+                        let (tokens, start, rows, last) = (&prompt[range.clone()], range.start as u32, setup.gather(prompt, range.clone()), range.end == n);
+                        if !watched {
+                            runner.run(tokens, start, &rows, last).unwrap();
+                            continue;
+                        }
+                        runner.run_watched(tokens, start, &rows, last, |stage, buffers| {
+                            if let Stage::Moe { .. } = stage {
+                                let (x, out) = buffers.moe(stage)?;
+                                moe.push((stage, [x, out].map(|span| hash(&read::<u8>(&stream, span.ptr, range.len() * width)))));
+                            }
+                            Ok(())
+                        }).unwrap();
+                    }
+                    let state: Vec<u64> = left.iter().map(|&b| {
+                        let range = setup.memory.arena().range(b).unwrap();
+                        hash(&read::<u8>(&stream, at(b), (range.end - range.start) as usize))
+                    }).collect();
+                    (state, moe)
+                }
+            };
+            let first = run(true);
+            assert!(!first.1.is_empty(), "no MoE stage ran");
+            let again: Vec<_> = (1..2 * REPEATS).map(|i| run(i < REPEATS)).collect();
+            let other = again.iter().filter(|r| r.0 != first.0).count();
+            // The first stage of each watched run whose rows differ, and whether its input already did.
+            let begins: Vec<String> = again.iter().filter_map(|r| r.1.iter().zip(&first.1).find(|(a, b)| a != b))
+                .map(|((stage, a), (_, b))| format!("{stage:?} {}", if a[0] == b[0] { "on equal inputs" } else { "with other inputs" })).collect();
+            say(format!("{mode:?}, {n} tokens: {other} of {} runs left other bits than the first; first different MoE rows: {begins:?}", again.len()));
+            if mode == Combine::Ordered && (other > 0 || !begins.is_empty()) {
+                wrong.push(format!("{n} tokens"));
+            }
+        }
+        wrong
+    }
+
+    /// Runs of each kind that [`repeats`] makes.
+    const REPEATS: usize = 5;
+
+    /// The order in which the routed experts' rows are added is all that differs between two runs of a prompt chunk: with a
+    /// fixed one every run leaves the same bits. The default adds them in the order they finish in, and mostly does not.
+    #[test]
+    fn a_chunk_repeats_exactly_if_the_experts_rows_are_added_in_a_fixed_order() {
+        with_sizes("chunk_repeats", Bf16Storage::Checkpoint, false, &[0, 1, 2, 3], [4096, 4160], 4096, |setup, prompt| {
+            let wrong = repeats(setup, prompt, &[100, 1024, 4096], &|text| println!("{text}"));
+            assert!(wrong.is_empty(), "a fixed order of addition gave other bits: {wrong:?}");
+        });
+    }
+
+    /// The same on the real checkpoint.
+    #[test]
+    fn the_checkpoint_repeats_exactly_if_the_experts_rows_are_added_in_a_fixed_order() {
+        with_real_checkpoint("100,1024,16384", |setup, prompt, points, say| {
+            let wrong = repeats(setup, prompt, points, say);
+            assert!(wrong.is_empty(), "a fixed order of addition gave other bits: {wrong:?}");
+        });
     }
 
     /// The same through to the logits at a prompt's last token, as a part of what the experts add to them: medians over

@@ -327,6 +327,7 @@ mod device {
         /// By layer: the routed experts, the router and shared gate, and the shared expert.
         experts: Vec<(GroupedLayer<'a, CudaSlice<u8>>, [&'a CudaSlice<u8>; 2], SharedWeights<'a>)>,
         scratch: MoePrefillScratch,
+        combine: Combine,
         rows: CudaSlice<u8>,
         /// `hc_down_pre_m8`'s grid and block, when the plan has it (speculation, task 5.5).
         pre: Option<([u32; 3], u32)>,
@@ -391,7 +392,23 @@ mod device {
             scratch.routes = Some(DeviceRoutes::empty(s, layer, grouped)?);
             let pre_entry = crate::codegen::hc_down_pre_entry(STREAM_ROWS);
             let pre = generated.kernels.iter().find(|k| k.entry == pre_entry && k.status == "generated").map(|k| (k.grid, k.block));
-            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, rows, pre, _values: values })
+            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, combine: Combine::Atomic, rows, pre, _values: values })
+        }
+
+        /// Chooses how the chunks after this call add the routed experts' rows: [`Combine::Atomic`] unless it is called.
+        /// [`Combine::Ordered`] adds them in the same order in every run, and holds one F32 row per routed row
+        /// (1.68 GB for Flash Next at 16K).
+        pub fn set_combine(&mut self, mode: Combine) -> Result<()> {
+            let s = self.engine.stream();
+            // A queued chunk may still use the rows that this frees.
+            s.synchronize()?;
+            self.scratch.down_rows = None;
+            if mode == Combine::Ordered {
+                let l = self.buffers.program.plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
+                self.scratch.down_rows = Some(s.alloc_zeros(l.tokens as usize * l.topk as usize * l.hidden as usize)?);
+            }
+            self.combine = mode;
+            Ok(())
         }
 
         /// Zeroes the decode memory's state: no position is ingested, and every header field is zero.
@@ -751,7 +768,7 @@ mod device {
             let (x, mut out) = unsafe { (Borrowed::new(s, x), Borrowed::new(s, out)) };
             let (experts, [router, gate], shared) = &self.experts[layer];
             let w = LayerWeights { router, gate, shared: *shared, experts };
-            moe_prefill::layer(self.engine, l, g, &self.shared, &w, x.get(), tokens, &mut self.scratch, out.get_mut(), Combine::Atomic)
+            moe_prefill::layer(self.engine, l, g, &self.shared, &w, x.get(), tokens, &mut self.scratch, out.get_mut(), self.combine)
         }
 
         /// `stage`'s decode launches on token `row` of the chunk.

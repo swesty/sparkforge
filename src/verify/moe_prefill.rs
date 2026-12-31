@@ -241,6 +241,8 @@ impl Ctx<'_> {
             self.push("quant_fp4_rows", format!("{label}: bench"), err_quant, Some(b.quant_us), (tu * h * 2 + tu * qh) as f64);
             self.push("gemm_moe_gate_up_fp4", format!("{label}: bench, {gu_tf:.0} TFLOP/s ({:.0}% of peak)", pct(gu_tf)), err_gu, Some(b.gate_up_us), 0.0);
             self.push("gemm_moe_down_fp4", format!("{label}: bench atomic, {dn_tf:.0} TFLOP/s ({:.0}% of peak)", pct(dn_tf)), err_down, Some(b.down_us), 0.0);
+            self.push_covering("gemm_moe_down_fp4_ordered", &["gemm_moe_down_fp4_ordered", "moe_prefill_combine"],
+                format!("{label}: bench ordered with its combine, {:.2}x the atomic", b.ordered_us / b.down_us), max_err_scaled(&ordered, &want), Some(b.ordered_us), 0.0);
             let floor = mp::weight_floor_ms(b.touched, gp.hidden, gp.inter);
             let copies = if b.copies > 1 { format!(", {} copies", b.copies) } else { String::new() };
             self.push_covering("grouped moe layer", &["quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4"],
@@ -250,7 +252,7 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Times one chunk's atomic path stage by stage and whole, from DRAM: when a timed stage's
+    /// Times one chunk's atomic path stage by stage and whole, and the ordered `down` with its combine, from DRAM: when a timed stage's
     /// touched weights are under 3 x L2 bytes, the launches rotate over copies of the expert table,
     /// as many as the `down` stage, which reads least, needs ([`mp::bench_stage_copies`]).
     #[allow(clippy::too_many_arguments)]
@@ -276,18 +278,20 @@ impl Ctx<'_> {
         let iters = (10usize.div_ceil(copies) * copies) as u32;
         let name = format!("random experts on layer {ROUTE_LAYER}'s routes");
         let layers: Vec<mp::GroupedLayer<CudaSlice<u8>>> = ws.iter().map(|w| mp::GroupedLayer::read_back(&s, gp, &name, w)).collect::<Result<_>>()?;
-        let mut a = mp::Activations { x, q, inter, acc, down_rows: None };
-        let mut time = |stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
+        let mut down_rows = s.alloc_zeros::<f32>(table.rows() * gp.hidden as usize)?;
+        let mut a = mp::Activations { x, q, inter, acc, down_rows: Some(&mut down_rows) };
+        let mut time = |mode: Combine, stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
             super::time_us_rotated(&s, self.ev()?, iters, |i| {
-                let mut g = mp::Grouped::bind(e, gp, &layers[i as usize % copies], gp.tokens, routes, &mut a, Combine::Atomic)?;
+                let mut g = mp::Grouped::bind(e, gp, &layers[i as usize % copies], gp.tokens, routes, &mut a, mode)?;
                 stage(&mut g)
             })
         };
         Ok(Bench {
-            quant_us: time(|g| g.quant())?,
-            gate_up_us: time(|g| g.gate_up())?,
-            down_us: time(|g| g.down())?,
-            layer_us: time(|g| g.run())?,
+            quant_us: time(Combine::Atomic, |g| g.quant())?,
+            gate_up_us: time(Combine::Atomic, |g| g.gate_up())?,
+            down_us: time(Combine::Atomic, |g| g.down())?,
+            layer_us: time(Combine::Atomic, |g| g.run())?,
+            ordered_us: time(Combine::Ordered, |g| { g.down()?; g.combine() })?,
             touched,
             copies,
         })
@@ -300,6 +304,8 @@ struct Bench {
     gate_up_us: f64,
     down_us: f64,
     layer_us: f64,
+    /// The ordered `down` and `moe_prefill_combine`, which do what `down_us` times.
+    ordered_us: f64,
     touched: usize,
     copies: usize,
 }
