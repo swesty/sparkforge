@@ -7,6 +7,7 @@ pub mod pass;
 pub mod plan;
 pub mod recorded;
 pub mod reference;
+pub mod score_records;
 pub mod weights;
 
 use crate::config::ModelSpec;

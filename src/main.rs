@@ -567,7 +567,7 @@ fn draft_flash_next(
     }
     let sampled = seed.map(|seed| speculate::Sampled { temperature: f64::from(sampling.temperature), seed });
     // The capacity holds the prompt and every output token, and the memory a round's provisional positions past them.
-    let run = unsafe { block_drafter::run(&mut graph, programs, &loaded, &program, &memory, checkpoint, prompt, steps, sampled, &[], Some(&mut chunked)) }?;
+    let run = unsafe { block_drafter::run(&mut graph, programs, &loaded, &program, &memory, checkpoint, prompt, steps, sampled, &[], Some(&mut chunked), None) }?;
     let mut report = sparkforge::speculation::SpecReport::new(shape.drafts, false, draft_head, sampling.temperature, seed, prompt.len(),
         run.ttft_secs * 1e3, None, run.first, &run.outcome, run.decode_secs).with_block(shape.rows, !token_by_token);
     for line in report.lines() {

@@ -187,7 +187,7 @@ fn the_ple_mode_defaults_to_resident_when_drafting_and_disk_without() {
 // of the accept kernel's `finish` in place of the device.
 mod rounds {
     use sparkforge::engine::round::ROUND_BATCH;
-    use sparkforge::speculation::{batch_rounds, run_rounds, Batch, Rounds, SpecReport};
+    use sparkforge::speculation::{batch_rounds, run_chosen_rounds, run_rounds, Batch, ChosenRounds, Chooser, Rounds, SpecReport};
 
     const K: u32 = 4;
     const VOCAB: u32 = 1000;
@@ -395,6 +395,86 @@ mod rounds {
                             ([2, 1, 0, 1], "the ring shows 0 before the last"), ([3, 1, 0, 0], "the ring shows 1 before the last")] {
             let e = run_rounds(&mut Fixed(two.clone(), bad.to_vec(), 2), K, 6, VOCAB, &[5]).unwrap_err().to_string();
             assert!(e.contains(want), "{bad:?}: {e}");
+        }
+    }
+
+    /// A device of rounds whose counts are chosen: each accepts `script`'s (accepted, tokens), and leaves the drafts of the next as sure
+    /// as `sure` says. It keeps the counts it was asked for.
+    struct Choosing {
+        dev: Device,
+        most: u32,
+        sure: Vec<f32>,
+        asked: Vec<u32>,
+    }
+
+    impl ChosenRounds for Choosing {
+        fn first(&mut self) -> anyhow::Result<Vec<f32>> {
+            assert!(self.asked.is_empty(), "the first block comes before any round");
+            Ok(vec![self.sure.remove(0); self.most as usize])
+        }
+
+        fn round(&mut self, drafts: u32) -> anyhow::Result<(Batch, Vec<f32>)> {
+            self.asked.push(drafts);
+            Ok((self.dev.batch(1)?, vec![self.sure.remove(0); self.most as usize]))
+        }
+
+        fn counters(&mut self) -> anyhow::Result<(Vec<u64>, u64)> { self.dev.counters() }
+    }
+
+    /// Takes `counts` in order and keeps what it is told.
+    struct Listed {
+        counts: Vec<u32>,
+        picked: Vec<(f32, usize)>,
+        saw: Vec<(u32, usize)>,
+    }
+
+    impl Chooser for Listed {
+        fn pick(&mut self, confidence: &[f32], left: usize) -> u32 {
+            self.picked.push((confidence[0], left));
+            self.counts[self.picked.len() - 1]
+        }
+
+        fn saw(&mut self, drafts: u32, emitted: usize) { self.saw.push((drafts, emitted)); }
+    }
+
+    fn listed(counts: &[u32]) -> Listed { Listed { counts: counts.to_vec(), picked: vec![], saw: vec![] } }
+
+    /// The host picks each round's count from the confidences the one before left, and reads every round's tokens.
+    #[test]
+    fn rounds_take_the_counts_they_are_given() {
+        let script = vec![(2, vec![1, 2, 3]), (1, vec![4, 5]), (3, vec![6, 7, 8, 9])];
+        let mut dev = Choosing { dev: Device::new(8, &[], script), most: K, sure: vec![0.1, 0.2, 0.3, 0.4], asked: vec![] };
+        let mut chooser = listed(&[2, 4, 3]);
+        let out = run_chosen_rounds(&mut dev, &mut chooser, K, 8, VOCAB, &[]).unwrap();
+        assert_eq!(out.tokens, (1..=8).collect::<Vec<u32>>());
+        assert_eq!((dev.asked, &out.verified_by_round), (vec![2, 4, 3], &vec![2, 4, 3]));
+        assert_eq!((out.rounds, out.replays, out.accepted_by_round), (3, 3, vec![2, 1, 3]));
+        assert_eq!(chooser.picked, [(0.1, 8), (0.2, 5), (0.3, 3)]);
+        // The budget cut the last round's fourth token.
+        assert_eq!(chooser.saw, [(2, 3), (4, 2), (3, 3)]);
+        // A stop token ends the run at its round.
+        let mut dev = Choosing { dev: Device::new(100, &[5], vec![(1, vec![4, 5])]), most: K, sure: vec![0.1, 0.2], asked: vec![] };
+        let out = run_chosen_rounds(&mut dev, &mut listed(&[2]), K, 100, VOCAB, &[5]).unwrap();
+        assert_eq!((out.tokens, out.rounds), (vec![4, 5], 1));
+        // No budget, no block.
+        let mut dev = Choosing { dev: Device::new(0, &[], vec![]), most: K, sure: vec![], asked: vec![] };
+        assert_eq!(run_chosen_rounds(&mut dev, &mut listed(&[]), K, 0, VOCAB, &[]).unwrap().rounds, 0);
+    }
+
+    #[test]
+    fn a_chosen_round_that_does_not_add_up_is_refused() {
+        let run = |script, sure: Vec<f32>, counts: &[u32]| {
+            let mut dev = Choosing { dev: Device::new(100, &[], script), most: K, sure, asked: vec![] };
+            run_chosen_rounds(&mut dev, &mut listed(counts), K, 100, VOCAB, &[]).unwrap_err().to_string()
+        };
+        let e = run(vec![(2, vec![1, 2, 3])], vec![0.1, f32::NAN], &[2, 2]);
+        assert!(e.contains("round 2 has no usable confidence"), "{e}");
+        // More tokens than the round verified rows.
+        let e = run(vec![(3, vec![1, 2, 3, 4])], vec![0.1, 0.1], &[2]);
+        assert!(e.contains("emitted 4 tokens, outside 1..=3"), "{e}");
+        for count in [0, 5] {
+            let e = run(vec![], vec![0.1], &[count]);
+            assert!(e.contains(&format!("{count} drafts were chosen for round 1, outside 1..=4")), "{e}");
         }
     }
 

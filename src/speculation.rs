@@ -127,6 +127,26 @@ pub trait Rounds {
     fn counters(&mut self) -> Result<(Vec<u64>, u64)>;
 }
 
+/// The device side of a run that chooses each round's draft count: every round leaves the next one's drafts, and how sure the
+/// drafter is of each.
+pub trait ChosenRounds {
+    /// Draft the first round's block. The drafts' confidences.
+    fn first(&mut self) -> Result<Vec<f32>>;
+    /// Replay one round that verifies `drafts` of the drafts there are, then read what it left ([`Batch`] of one round) and the
+    /// confidences of the drafts it made for the next one.
+    fn round(&mut self, drafts: u32) -> Result<(Batch, Vec<f32>)>;
+    /// As [`Rounds::counters`].
+    fn counters(&mut self) -> Result<(Vec<u64>, u64)>;
+}
+
+/// Chooses how many drafts each round verifies.
+pub trait Chooser {
+    /// The count for a round whose drafts have these confidences, with `left` tokens of the budget left.
+    fn pick(&mut self, confidence: &[f32], left: usize) -> u32;
+    /// The round just run verified `drafts` drafts and emitted `emitted` tokens.
+    fn saw(&mut self, drafts: u32, emitted: usize);
+}
+
 /// How many of `drafts` in a row equal the tokens `next` that plain decode emits from the first draft's position on, and
 /// whether the output ended (`next` is shorter than `drafts`) before a draft disagreed, so that the count is only a least.
 pub fn agreed(drafts: &[u32], next: &[u32]) -> (usize, bool) {
@@ -161,6 +181,8 @@ pub struct Outcome {
     pub replays: u64,
     pub accepted: Vec<u64>,
     pub accepted_by_round: Vec<u32>,
+    /// Drafts each round verified.
+    pub verified_by_round: Vec<u32>,
 }
 
 /// Runs rounds in batches ([`batch_rounds`]) until the device says the run finished, reading the
@@ -176,19 +198,63 @@ pub struct Outcome {
 /// exactly count - 1 drafts and the last at least that many. `accepted` has one entry per draft
 /// position, zeros when no round ran.
 pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32, stops: &[u32]) -> Result<Outcome> {
-    let stride = drafts as usize + 2;
-    let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![0; drafts as usize], accepted_by_round: vec![] };
-    let mut counts = vec![];
-    // The run's end as the device's bookkeeping reaches it: the budget spent or a stop token emitted.
-    let mut ended = budget == 0;
-    while !ended {
-        let n = batch_rounds(budget - out.tokens.len(), drafts);
+    let mut run = Tally::new(drafts, budget, vocab, stops);
+    while !run.ended {
+        let n = batch_rounds(run.left(), drafts);
         let b = dev.batch(n)?;
+        run.take(&b, n, drafts)?;
+    }
+    run.finish(|| dev.counters())
+}
+
+/// [`run_rounds`] one round at a time, each verifying as many of its block's `most` drafts as `chooser` picks. The device's results
+/// are held to the same bookkeeping. A confidence that is not a number means that the drafter's state is broken, and fails the run.
+pub fn run_chosen_rounds(dev: &mut impl ChosenRounds, chooser: &mut dyn Chooser, most: u32, budget: usize, vocab: u32, stops: &[u32]) -> Result<Outcome> {
+    let mut run = Tally::new(most, budget, vocab, stops);
+    let mut confidence = if run.ended { vec![] } else { dev.first()? };
+    while !run.ended {
+        let at = run.out.rounds + 1;
+        anyhow::ensure!(confidence.len() == most as usize && !confidence.iter().any(|c| c.is_nan()), "round {at} has no usable confidence in its {most} drafts: {confidence:?}");
+        let drafts = chooser.pick(&confidence, run.left());
+        anyhow::ensure!((1..=most).contains(&drafts), "{drafts} drafts were chosen for round {at}, outside 1..={most}");
+        let before = run.out.tokens.len();
+        let (b, next) = dev.round(drafts)?;
+        run.take(&b, 1, drafts)?;
+        chooser.saw(drafts, run.out.tokens.len() - before);
+        confidence = next;
+    }
+    run.finish(|| dev.counters())
+}
+
+/// The rounds of a run as the host reads them, held to the accept kernel's bookkeeping ([`run_rounds`]).
+struct Tally<'s> {
+    out: Outcome,
+    counts: Vec<usize>,
+    /// The run's end as the device's bookkeeping reaches it: the budget spent or a stop token emitted.
+    ended: bool,
+    /// The most drafts a round verifies, which sets the ring's stride.
+    most: u32,
+    budget: usize,
+    vocab: u32,
+    stops: &'s [u32],
+}
+
+impl<'s> Tally<'s> {
+    fn new(most: u32, budget: usize, vocab: u32, stops: &'s [u32]) -> Self {
+        let out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![0; most as usize], accepted_by_round: vec![], verified_by_round: vec![] };
+        Tally { out, counts: vec![], ended: budget == 0, most, budget, vocab, stops }
+    }
+
+    fn left(&self) -> usize { self.budget - self.out.tokens.len() }
+
+    /// Takes what a batch of `n` rounds of `drafts` drafts left.
+    fn take(&mut self, b: &Batch, n: u32, drafts: u32) -> Result<()> {
+        let (stride, budget, vocab, stops, out) = (self.most as usize + 2, self.budget, self.vocab, self.stops, &mut self.out);
         out.replays += u64::from(n);
         anyhow::ensure!(b.slots <= n as usize && b.ring.len() >= b.slots * stride, "a batch of {n} rounds filled {} ring slots", b.slots);
         anyhow::ensure!(b.finished || b.slots > 0, "a batch of {n} rounds emitted nothing and did not finish");
         for slot in b.ring.chunks(stride).take(b.slots) {
-            anyhow::ensure!(!ended, "a round filled a ring slot after the run's end (budget spent or a stop token emitted)");
+            anyhow::ensure!(!self.ended, "a round filled a ring slot after the run's end (budget spent or a stop token emitted)");
             let left = budget - out.tokens.len();
             let count = usize::try_from(slot[0]).ok().filter(|&c| (1..=drafts as usize + 1).contains(&c))
                 .ok_or_else(|| anyhow::anyhow!("a round emitted {} tokens, outside 1..={}", slot[0], drafts + 1))?;
@@ -198,36 +264,44 @@ pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32,
                 anyhow::ensure!(i + 1 == count || !stops.contains(&t), "a round emitted tokens past stop token {t}");
                 out.tokens.push(t);
             }
-            ended = count == left || out.tokens.last().is_some_and(|t| stops.contains(t));
+            self.ended = count == left || out.tokens.last().is_some_and(|t| stops.contains(t));
             out.rounds += 1;
-            counts.push(count);
+            out.verified_by_round.push(drafts);
+            self.counts.push(count);
         }
+        let ended = self.ended;
         anyhow::ensure!(b.finished == ended, "after {} of {budget} tokens the device {} the run, but {}", out.tokens.len(),
             if b.finished { "finished" } else { "did not finish" },
             if ended { "the budget is spent or a stop token was emitted" } else { "the budget is not spent and no stop token was emitted" });
         // A round before the run's end always fills its slot.
         anyhow::ensure!(ended || b.slots == n as usize, "a batch of {n} rounds filled {} ring slots before the run's end", b.slots);
+        Ok(())
     }
-    if budget > 0 {
-        let (accepted, rounds) = dev.counters()?;
-        anyhow::ensure!(rounds == out.rounds && accepted.len() == drafts as usize,
-            "the device counted {rounds} rounds and {} draft positions; the ring held {} rounds of {drafts}", accepted.len(), out.rounds);
-        // Rounds that accepted draft i + 1: the earlier rounds whose count shows it, and possibly
-        // the last round, which accepted at least count - 1 drafts (a prefix of the positions).
-        let (&last, earlier) = counts.split_last().expect("a run with a budget emitted a round");
-        let (mut last_accepted, mut last_drafts) = (true, 0);
-        for (i, &a) in accepted.iter().enumerate() {
-            let shown = earlier.iter().filter(|&&c| c >= i + 2).count() as u64;
-            let extra = a.checked_sub(shown).filter(|&e| e <= u64::from(last_accepted))
-                .ok_or_else(|| anyhow::anyhow!("the device counted {a} rounds accepting draft {}; the ring shows {shown} before the last", i + 1))?;
-            anyhow::ensure!(extra == 1 || last < i + 2, "the device counted {a} rounds accepting draft {}; the last round emitted {last} tokens, so it accepted it", i + 1);
-            last_accepted = extra == 1;
-            last_drafts += u32::from(last_accepted);
+
+    /// The run's outcome, once the device's `counters` agree with the ring.
+    fn finish(self, counters: impl FnOnce() -> Result<(Vec<u64>, u64)>) -> Result<Outcome> {
+        let Tally { mut out, counts, most, budget, .. } = self;
+        if budget > 0 {
+            let (accepted, rounds) = counters()?;
+            anyhow::ensure!(rounds == out.rounds && accepted.len() == most as usize,
+                "the device counted {rounds} rounds and {} draft positions; the ring held {} rounds of {most}", accepted.len(), out.rounds);
+            // Rounds that accepted draft i + 1: the earlier rounds whose count shows it, and possibly
+            // the last round, which accepted at least count - 1 drafts (a prefix of the positions).
+            let (&last, earlier) = counts.split_last().expect("a run with a budget emitted a round");
+            let (mut last_accepted, mut last_drafts) = (true, 0);
+            for (i, &a) in accepted.iter().enumerate() {
+                let shown = earlier.iter().filter(|&&c| c >= i + 2).count() as u64;
+                let extra = a.checked_sub(shown).filter(|&e| e <= u64::from(last_accepted))
+                    .ok_or_else(|| anyhow::anyhow!("the device counted {a} rounds accepting draft {}; the ring shows {shown} before the last", i + 1))?;
+                anyhow::ensure!(extra == 1 || last < i + 2, "the device counted {a} rounds accepting draft {}; the last round emitted {last} tokens, so it accepted it", i + 1);
+                last_accepted = extra == 1;
+                last_drafts += u32::from(last_accepted);
+            }
+            out.accepted_by_round = earlier.iter().map(|&c| c as u32 - 1).chain([last_drafts]).collect();
+            out.accepted = accepted;
         }
-        out.accepted_by_round = earlier.iter().map(|&c| c as u32 - 1).chain([last_drafts]).collect();
-        out.accepted = accepted;
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// What a speculative run reports (spec speculative-decoding): printed, and written by `--json`.

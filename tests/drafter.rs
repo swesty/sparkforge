@@ -460,7 +460,11 @@ fn scores_follow_the_drafts_made() {
     (a[9 * 16], b[12 * 16]) = (f2bf(1.0), f2bf(1.0));
     let candidates = [vec![(4, 2.0), (9, 1.5)], vec![(11, 0.5), (12, 0.25)]];
     let hidden = bf(&[1.0; 32]);
-    let after = |hidden: &[u16], got: &[u32]| dref::scores(&s, &candidates, hidden, &a, &b, 0, got);
+    let ranked = |hidden: &[u16], got: &[u32]| dref::scores(&s, &candidates, hidden, &a, &b, 0, got);
+    let after = |hidden: &[u16], got: &[u32]| ranked(hidden, got).into_iter().map(|r| r.scores).collect::<Vec<_>>();
+    // Which score is the draft's, even when another is a little higher.
+    let own = |got: &[u32]| ranked(&hidden, got).iter().map(|r| r.draft).collect::<Vec<_>>();
+    assert_eq!((own(&[4, 11]), own(&[9, 12]), own(&[4, 7])), (vec![Some(0); 2], vec![Some(1), Some(0)], vec![Some(0), None]));
     assert_eq!(after(&hidden, &[4, 11]), [[2.0, 1.5], [0.5, 0.25]]);
     assert_eq!(after(&hidden, &[9, 12]), [[2.0, 1.5], [1.25, 0.5]]);
     // Another position's hidden states change the scores, and the draft is then no longer their choice.
@@ -468,6 +472,63 @@ fn scores_follow_the_drafts_made() {
     assert_eq!(after(&other, &[9, 12])[1], [0.5, -0.75]);
     assert_eq!(dref::misselected(&s, &candidates[1..], &other[16..], &a, &b, 9, &[12], 1e-4), Some(0));
     assert_eq!(dref::misselected(&s, &candidates[1..], &hidden[16..], &a, &b, 9, &[12], 1e-4), None);
+}
+
+/// A record of three blocks of two drafts after the output 5, 6, 7, 8.
+fn recorded() -> sparkforge::drafter::score_records::Recorded {
+    use sparkforge::drafter::score_records::{Recorded, Scored};
+    let near_tie = dref::Ranked { scores: vec![1.00008, 1.0], draft: Some(1) };
+    let block = |drafts: [u32; 2]| Scored::new(drafts.to_vec(), vec![near_tie.clone(), dref::Ranked { scores: vec![2.0, 0.5], draft: Some(0) }]).unwrap();
+    Recorded::new(vec![5, 6, 7, 8], vec![block([6, 9]), block([7, 8]), block([8, 1])])
+}
+
+/// A record says which score is the draft's, and which head scored it.
+#[test]
+fn a_record_marks_the_drafts_score_and_names_the_head() {
+    use sparkforge::drafter::score_records::Scored;
+    let r = recorded();
+    assert_eq!(r.blocks[0].draft_ranks, [1, 0]);
+    assert_eq!(r.blocks.iter().map(|b| (b.agreed, b.cut)).collect::<Vec<_>>(), [(1, false), (2, false), (1, true)]);
+    assert!(Scored::new(vec![3], vec![dref::Ranked { scores: vec![1.0], draft: None }]).is_none(), "a draft that is no candidate has no score");
+    let line = |head| r.clone().line(&"p1".into(), 8, head).unwrap();
+    let (short, full) = (line(true), line(false));
+    assert_eq!((&short["head"], &full["head"]), (&"4-bit".into(), &"full".into()));
+    assert_eq!((&short["name"], &short["drafts"], &short["block_rows"]), (&"p1".into(), &2.into(), &8.into()));
+    assert_eq!(short["recorded"]["blocks"][0]["draft_ranks"], serde_json::json!([1, 0]));
+    assert_eq!(short["recorded"]["blocks"][0]["scores"][0], serde_json::json!([1.0001, 1.0]));
+}
+
+/// A round is compared with the record by the tokens it emits, not by their number.
+#[test]
+fn a_round_with_a_wrong_token_differs_from_the_record() {
+    let r = recorded();
+    assert_eq!(r.differs(0, &[6, 9], &[6, 7]), None);
+    assert_eq!(r.differs(1, &[7, 8], &[7, 8]), None);
+    assert_eq!(r.differs(2, &[8, 1], &[8]), None);
+    let wrong = |at, drafts: &[u32], emitted: &[u32]| r.differs(at, drafts, emitted).unwrap();
+    assert!(wrong(0, &[6, 8], &[6, 7]).contains("drafted [6, 8]"));
+    assert!(wrong(0, &[6, 9], &[6]).contains("emitted [6]"));
+    assert!(wrong(0, &[6, 9], &[6, 8]).contains("emitted [6, 8], recorded [6, 7]"));
+    // One token of the budget left, and as many tokens as recorded.
+    assert!(wrong(2, &[8, 1], &[9]).contains("emitted [9], recorded [8]"));
+}
+
+/// A draft's confidence is the logit of its softmax share of its row.
+#[test]
+fn confidence_weighs_a_draft_against_the_other_candidates() {
+    let (s, _) = small(8);
+    let zero = vec![0u16; 32 * 16];
+    let of = |row: &[f32], draft| dref::confidences(&s, &[row.iter().zip(1..).map(|(&v, id)| (id, v)).collect()], &[0; 16], &zero, &zero, 0, &[draft])[0];
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} and {b}");
+    let far = |best: [f32; 2]| best.into_iter().chain([-100.0; 14]).collect::<Vec<_>>();
+    near(of(&far([0.0, 0.0]), 1), 0.0);
+    near(of(&far([5.0, 0.0]), 1), 5.0);
+    near(of(&far([5.0, 0.0]), 2), -5.0);
+    // 100 above every other candidate: their sum is far below f32's smallest number.
+    near(of(&[&[0.0][..], &[-120.0; 15]].concat(), 1), 120.0 - 15f64.ln());
+    let share = |v: f64| (v / (1.0 - v)).ln();
+    near(of(&[2.0, 1.0, 0.0], 1), share(2f64.exp() / (2f64.exp() + 1f64.exp() + 1.0)));
+    assert!(of(&[2.0, 1.0], 9).is_nan());
 }
 
 /// Hidden states of another position can leave every draft the choice and still change its score.

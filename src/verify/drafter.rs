@@ -381,7 +381,7 @@ impl<'a> Bench<'a> {
                     Out::words("candidate_logits", &best.iter().map(|b| bits(b.1)).collect::<Vec<_>>())]
             }
             Step::SelectorHidden => gemv(w("selector_hidden")?, u(s.selector_rank), &self.bf16("normed", (1 + d) * h)?[h..], "selector_hidden"),
-            Step::Select => vec![Out { buffer: "drafts", at: 0, len: 4 * d, want: Want::Unchecked }],
+            Step::Select => ["drafts", "confidence"].map(|buffer| Out { buffer, at: 0, len: 4 * d, want: Want::Unchecked }).into(),
         })
     }
 
@@ -418,16 +418,21 @@ impl<'a> Bench<'a> {
         Ok(self.s.synchronize()?)
     }
 
-    /// 0 if each draft is the best of its candidates on the device after the draft before it, or within f32
-    /// rounding of the best.
+    /// The largest error of the drafts' confidences, or infinite unless each draft is the best of its candidates on the device
+    /// after the draft before it, or within f32 rounding of the best.
     fn selected(&self, drafts: u32) -> Result<f64> {
         let s = self.spec();
         let (d, k) = (drafts as usize, s.top_k as usize);
         let (ids, logits, got) = (self.words("candidate_ids", d * k)?, self.words("candidate_logits", d * k)?, self.words("drafts", d)?);
         let candidates: Vec<Vec<(u32, f32)>> = ids.chunks(k).zip(logits.chunks(k)).map(|(i, l)| i.iter().zip(l).map(|(&i, &l)| (i, f32::from_bits(l))).collect()).collect();
         let hidden = self.bf16("selector_hidden", d * s.selector_rank as usize)?;
-        let wrong = dref::misselected(s, &candidates, &hidden, self.weights.get("predecessors")?, self.weights.get("successors")?, self.anchor, &got, SCORE_ROUNDING);
-        Ok(if wrong.is_some() { f64::INFINITY } else { 0.0 })
+        let (before, after) = (self.weights.get("predecessors")?, self.weights.get("successors")?);
+        if dref::misselected(s, &candidates, &hidden, before, after, self.anchor, &got, SCORE_ROUNDING).is_some() {
+            return Ok(f64::INFINITY);
+        }
+        let want = dref::confidences(s, &candidates, &hidden, before, after, self.anchor, &got);
+        let confidence = self.words("confidence", d)?;
+        Ok(confidence.iter().zip(&want).map(|(&c, w)| (f64::from(f32::from_bits(c)) - w).abs()).fold(0.0, |a, e| if e.is_nan() { f64::INFINITY } else { a.max(e) }))
     }
 
     /// Runs `launches` one by one and notes each kernel's worst error under `case`.
@@ -599,7 +604,12 @@ impl<'a> Bench<'a> {
         let mut over = self.pass.draft(four, 0)?.into_iter().find(|l| l.step == Step::Select).context("no selector launch")?;
         *over.args.last_mut().context("the selector takes no count")? = Arg::Int(5);
         let err = self.step(&over, four, 0, 0)?;
-        ensure!(self.selected(4)? == 0.0 && err.is_infinite(), "a selector that wrote a fifth draft of four passed");
+        ensure!(self.selected(4)? < super::TOL && err.is_infinite(), "a selector that wrote a fifth draft of four passed");
+        // And confidences whose sum counts the draft itself.
+        let share = |c: u32| -> u32 { let c = f64::from(f32::from_bits(c)); ((c - c.exp().ln_1p()) as f32).to_bits() };
+        let counted: Vec<u32> = self.words("confidence", 4)?.into_iter().map(share).collect();
+        self.write("confidence", 0, &le(&counted))?;
+        ensure!(self.selected(4)? > super::TOL, "confidences that count the draft among the others passed");
         Ok(())
     }
 

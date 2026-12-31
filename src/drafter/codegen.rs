@@ -29,7 +29,7 @@ pub const ATTN_MERGE_ARGS: &[&str] = &["stats", "parts", "out"];
 pub const SILU_ARGS: &[&str] = &["gate_up", "out"];
 pub const TOPK_ARGS: &[&str] = &["logits", "parts"];
 pub const TOPK_MERGE_ARGS: &[&str] = &["parts", "ids", "values"];
-pub const SELECT_ARGS: &[&str] = &["ids", "values", "hidden", "predecessors", "successors", "anchor", "drafts", "count"];
+pub const SELECT_ARGS: &[&str] = &["ids", "values", "hidden", "predecessors", "successors", "anchor", "drafts", "confidence", "count"];
 
 /// The GEMV of `linear` at `rows` rows.
 pub fn gemv_entry(linear: &str, rows: u32) -> String { format!("dflash_gemv_{linear}_m{rows}") }
@@ -671,10 +671,11 @@ constexpr int K = @K@, RANK = @RANK@, LANES = 32, ITERS = (RANK / 8 + LANES - 1)
 }
 // The greedy path of `count` drafts, one block with a warp per candidate. Candidate b after token a scores its
 // logit plus the sum over the rank of predecessors[a] hidden successors[b]; equal scores go to the lowest token.
+// A draft's confidence is the logit of its softmax share: its score less the log of the other candidates' summed exponentials.
 extern "C" __global__ void __launch_bounds__(dflash_select_ns::K * 32)
 dflash_select(const int* ids, const float* values, const bf16* hidden,
               const bf16* __restrict__ predecessors, const bf16* __restrict__ successors, const int* anchor,
-              int* __restrict__ drafts, int count) {
+              int* __restrict__ drafts, float* __restrict__ confidence, int count) {
   using namespace dflash_select_ns;
   pdl_entry();
   __shared__ float score[K];
@@ -707,7 +708,16 @@ dflash_select(const int* ids, const float* values, const bf16* hidden,
       if (score[c] > top || (score[c] == top && id < best)) { top = score[c]; best = id; }
     }
     before = best; known = true;
-    if (threadIdx.x == 0) drafts[d] = best;
+    if (threadIdx.x == 0) {
+      drafts[d] = best;
+      float next = -3.402823466e38f, sum = 0.f;
+#pragma unroll
+      for (int c = 0; c < K; ++c) if (ids[d * K + c] != best) next = fmaxf(next, score[c]);
+      // Against the best of the others, so that a distant field does not underflow to a sum of 0.
+#pragma unroll
+      for (int c = 0; c < K; ++c) if (ids[d * K + c] != best) sum += expf(score[c] - next);
+      confidence[d] = (top - next) - logf(sum);
+    }
     __syncthreads();
   }
 }
