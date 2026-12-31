@@ -451,6 +451,25 @@ fn the_selector_follows_the_token_it_chose() {
     }
 }
 
+/// The scores a draft count could be chosen from: every candidate's, best first, after the drafts that were made.
+#[test]
+fn scores_follow_the_drafts_made() {
+    let (s, _) = small(8);
+    let (mut a, mut b) = (vec![0u16; 32 * 16], vec![0u16; 32 * 16]);
+    // Token 9 is followed by 12.
+    (a[9 * 16], b[12 * 16]) = (f2bf(1.0), f2bf(1.0));
+    let candidates = [vec![(4, 2.0), (9, 1.5)], vec![(11, 0.5), (12, 0.25)]];
+    let hidden = bf(&[1.0; 32]);
+    let after = |hidden: &[u16], got: &[u32]| dref::scores(&s, &candidates, hidden, &a, &b, 0, got);
+    assert_eq!(after(&hidden, &[4, 11]), [[2.0, 1.5], [0.5, 0.25]]);
+    assert_eq!(after(&hidden, &[9, 12]), [[2.0, 1.5], [1.25, 0.5]]);
+    // Another position's hidden states change the scores, and the draft is then no longer their choice.
+    let other = bf(&[-1.0; 32]);
+    assert_eq!(after(&other, &[9, 12])[1], [0.5, -0.75]);
+    assert_eq!(dref::misselected(&s, &candidates[1..], &other[16..], &a, &b, 9, &[12], 1e-4), Some(0));
+    assert_eq!(dref::misselected(&s, &candidates[1..], &hidden[16..], &a, &b, 9, &[12], 1e-4), None);
+}
+
 #[test]
 fn a_close_choice_excuses_only_the_other_close_candidate() {
     let (s, _) = small(8);

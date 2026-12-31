@@ -146,6 +146,14 @@ fn ranked(s: &DrafterSpec, row: &[(u32, f32)], hidden: &[u16], predecessors: &[u
     scored
 }
 
+/// Every candidate's score at each position of the drafts `got`, best first, each after the draft that `got` holds
+/// before it.
+pub fn scores(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32]) -> Vec<Vec<f64>> {
+    assert!(got.len() == candidates.len() && hidden.len() == got.len() * s.selector_rank as usize, "not one draft and one hidden row per candidate row");
+    std::iter::once(&anchor).chain(got).zip(candidates.iter().zip(hidden.chunks(s.selector_rank as usize)))
+        .map(|(&before, (row, h))| ranked(s, row, h, predecessors, successors, before).iter().map(|c| c.1).collect()).collect()
+}
+
 /// The first of the drafts `got` that no selector whose scores are within `tol` of these could have chosen, each
 /// scored after the draft that `got` holds before it. A candidate never beats a lower id with exactly its score. A missing
 /// or extra draft is one too. `hidden` must hold a row for each candidate row.
@@ -167,8 +175,11 @@ pub fn misselected(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u1
 pub struct Weights(pub HashMap<String, Vec<u16>>);
 
 impl Weights {
-    pub fn read(ck: &DrafterCheckpoint) -> Result<Self> {
-        ck.layout.iter().map(|p| {
+    pub fn read(ck: &DrafterCheckpoint) -> Result<Self> { Self::read_only(ck, |_| true) }
+
+    /// The weights that `wanted` names.
+    pub fn read_only(ck: &DrafterCheckpoint, wanted: impl Fn(&str) -> bool) -> Result<Self> {
+        ck.layout.iter().filter(|p| wanted(&p.name)).map(|p| {
             let bytes = ck.read(p)?;
             Ok((p.name.clone(), bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()))
         }).collect::<Result<_>>().map(Weights)

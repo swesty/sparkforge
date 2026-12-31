@@ -127,6 +127,13 @@ pub trait Rounds {
     fn counters(&mut self) -> Result<(Vec<u64>, u64)>;
 }
 
+/// How many of `drafts` in a row equal the tokens `next` that plain decode emits from the first draft's position on, and
+/// whether the output ended (`next` is shorter than `drafts`) before a draft disagreed, so that the count is only a least.
+pub fn agreed(drafts: &[u32], next: &[u32]) -> (usize, bool) {
+    let n = drafts.iter().zip(next).take_while(|(a, b)| a == b).count();
+    (n, n == next.len() && n < drafts.len())
+}
+
 /// Refuses a first output token (the target's, from the prompt) past the vocabulary, as
 /// [`run_rounds`] refuses one from a round: it is reported and seeds the first round, even when the
 /// budget leaves no round to run.

@@ -31,7 +31,7 @@ pub struct Places {
 }
 
 /// The drafter's `context_position`, for a verify pass of `rows` rows: the pass's first row position.
-fn context_position(rows: u32) -> Buffer { Buffer::Wide(Stage::Embed, "positions", rows) }
+pub(crate) fn context_position(rows: u32) -> Buffer { Buffer::Wide(Stage::Embed, "positions", rows) }
 
 impl DecodeProgram<'_> {
     /// Drafts and verify rows of a round with a block drafter.
