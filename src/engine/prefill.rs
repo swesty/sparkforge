@@ -102,6 +102,10 @@ impl ChunkPlan {
             }
             for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::MixAttention { .. } | Stage::MixMoe { .. })) {
                 let at = order[&item.stage];
+                // The projection after an attention mixer is all that reads its output, and takes MXFP8.
+                if let Some(rows) = lifetimes.get_mut(&Buffer::Output(item.stage, "mixed")).filter(|_| mixer.quantize && matches!(item.stage, Stage::MixAttention { .. })) {
+                    rows.bytes = crate::mx8::rows_bytes(u64::from(tokens), u64::from(mixer.hidden));
+                }
                 lifetimes.extend(scratch.iter().map(|&(name, bytes)| (Buffer::Output(item.stage, name), Lifetime { bytes, first: at, last: at })));
             }
         }
@@ -115,7 +119,7 @@ impl ChunkPlan {
         if let Some(gdn) = &plan.gdn_prefill {
             for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::Gdn { .. })) {
                 let at = order[&item.stage];
-                lifetimes.extend(gdn.stage_bytes(plan.model.hidden, tokens)
+                lifetimes.extend(gdn.stage_bytes(tokens)
                     .map(|(name, bytes)| (Buffer::Output(item.stage, name), Lifetime { bytes, first: at, last: at })));
             }
         }
@@ -136,8 +140,9 @@ impl ChunkPlan {
 
     /// The values that stages hand to each other and those inside the PLE stage, `tokens` rows each,
     /// the embedding's I32 `token_ids`, the PLE stage's `tail`, each mixer's `factors`, `partials` and,
-    /// with 12-bit down weights, `weights`, and each GDN and QSA stage's own buffers. Two values share
-    /// bytes only when no stage needs both.
+    /// with 12-bit down weights, `weights`, and each GDN and QSA stage's own buffers. What an MXFP8 GEMM
+    /// reads, an attention mixer's `mixed` and a GDN or QSA stage's `attention`, is in MXFP8: every token's
+    /// values, then every token's scales. Two values share bytes only when no stage needs both.
     pub fn values(&self) -> &Arena {
         &self.values
     }

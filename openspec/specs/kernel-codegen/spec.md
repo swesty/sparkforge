@@ -938,13 +938,14 @@ One host call SHALL run a layer's MoE for T tokens in this order:
 - router GEMM;
 - top-k;
 - route table;
+- the quantizer of x, for all experts;
 - shared expert and its gated write;
-- the grouped quantizer, `gate_up` and `down`.
+- grouped `gate_up` and `down`.
 
 It SHALL fail before the first launch when:
 - T exceeds the planned tokens;
 - a scratch buffer is shorter than the plan's size for T;
-- the engine did not compile this plan's kernels;
+- the engine lacks this plan's kernels;
 - the shared expert's weights, its GEMM kernels or the expert buffers belong to another layer shape.
 
 #### Scenario: Chunk larger than planned
@@ -1324,12 +1325,12 @@ At prefill the shared expert SHALL read the MXFP8 weight bytes that decode reads
 
 #### Scenario: Flash Next's kernels
 - **WHEN** Flash Next is generated with a MoE-layer prefill plan
-- **THEN** the manifest lists `quant_mx8_rows_gate`, `gemm_shared_act`, `gemm_shared_down_gated`, `gemm_shared_gate_up`, `gemm_shared_down` and `quant_mx8_rows` once each, and no BF16 GEMM of the shared expert and no kernel that copies its weights
+- **THEN** the manifest lists `quant_mx8_fp4_rows_gate`, `gemm_shared_act`, `gemm_shared_down_gated`, `gemm_shared_gate_up`, `gemm_shared_down` and `quant_mx8_rows` once each, and no BF16 GEMM of the shared expert and no kernel that copies its weights
 
 ### Requirement: The shared expert at prefill runs in three launches
 
 A layer call SHALL launch three kernels for the shared expert, in this order:
-- `quant_mx8_rows_gate`: x to MXFP8, and each token's sigmoid gate;
+- `quant_mx8_fp4_rows_gate`: x to MXFP8, x to the routed experts' NVFP4 rows, and each token's sigmoid gate;
 - `gemm_shared_act`: gate·up, SiLU(gate) × up, and that activation in MXFP8;
 - `gemm_shared_down_gated`: down, times the token's gate, into the accumulator.
 
@@ -1535,3 +1536,47 @@ A kernel in `Generated.pdl` SHALL NOT declare a buffer that a kernel of the step
 #### Scenario: A declaration put back
 - **WHEN** `gdn_recurrence` declares its input `const bf16* __restrict__` again
 - **THEN** the check names that kernel and parameter
+
+### Requirement: Prefill stages write MXFP8 where an MXFP8 GEMM reads their output
+
+Codegen SHALL generate a form of `gdn_prefill`, `hc_prefill_up` and `qsa_prefill_attention` that writes its output in MXFP8: `gdn_prefill_mx8`, `hc_prefill_up_mx8` and `qsa_prefill_attention_mx8`. Each SHALL write the values and scales that `quant_mx8_rows` makes of the BF16 form's output, byte for byte, and SHALL leave everything else it writes with the BF16 form's bits. Nothing past the chunk's last token MAY be written.
+
+#### Scenario: Ragged token count
+- **WHEN** each form runs on the same inputs as its BF16 form for 100 tokens
+- **THEN** its values and scales are byte-identical to the quantizer's of the BF16 output, and the rows from 100 on keep their bytes
+
+#### Scenario: Recurrent state
+- **WHEN** `gdn_prefill_mx8` and `gdn_prefill` run on the same chunk
+- **THEN** both leave the same bits in the recurrent state and in the convolution state
+
+#### Scenario: NaN in the value cache
+- **WHEN** a selected position's V holds a NaN byte
+- **THEN** `qsa_prefill_attention_mx8` writes what the quantizer makes of the BF16 form's output, NaN included
+
+### Requirement: The BF16 forms do not depend on the MXFP8 ones
+
+The source of `gdn_prefill`, `hc_prefill_up` and `qsa_prefill_attention` SHALL be the same with and without their MXFP8 forms, and each MXFP8 form SHALL differ from its BF16 form only in its last step, which stores the output.
+
+#### Scenario: Flash Next
+- **WHEN** Flash Next is generated
+- **THEN** the three BF16 kernels' source is byte-identical to that from before the MXFP8 forms existed
+
+### Requirement: A prompt chunk launches no separate quantizer
+
+A prompt chunk SHALL hand each MXFP8 GEMM of its GDN and QSA stages the rows that the stage's kernel before it wrote in MXFP8, and its MoE stages SHALL launch neither `quant_mx8_rows` nor `quant_fp4_rows`. A call that asks a mixer for MXFP8 rows under a plan without that form SHALL fail before any launch.
+
+#### Scenario: Projections read what was written
+- **WHEN** a chunk of Flash Next is bound
+- **THEN** `gemm_gdn_in_proj` and `gemm_qsa_in_proj` read the attention mixer's two output buffers, and `gemm_gdn_out_proj` and `gemm_qsa_o_proj` those of their layer's kernel
+
+#### Scenario: No form planned
+- **WHEN** a model's attention and recurrent projections are BF16 and a mixer call asks for an MXFP8 output
+- **THEN** the call fails before any launch and says that the plan has no kernel for it
+
+### Requirement: One quantizer writes both formats of a MoE layer's x
+
+`quant_mx8_fp4_rows_gate` SHALL read x once and write the bytes that `quant_mx8_rows` and `quant_fp4_rows` make of it, the latter at the routed experts' gate/up `input_scale`.
+
+#### Scenario: Edge values
+- **WHEN** x holds zeros, subnormals, values at both ends of the BF16 range and random finite bit patterns, for a token count that is not a multiple of 8
+- **THEN** both outputs equal the separate quantizers' byte for byte, and nothing past the last token is written

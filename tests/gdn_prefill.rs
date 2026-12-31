@@ -1,13 +1,13 @@
 //! Gated DeltaNet at prefill (OpenSpec change `add-gdn-prefill`), host side: the plan, the
 //! generated kernel, the checks before a launch and the f64 reference of a chunk.
 use serde_json::{json, Value};
-use sparkforge::codegen::{self, GDN_PREFILL_KERNEL};
+use sparkforge::codegen::{self, GDN_PREFILL_KERNEL, GDN_PREFILL_MX8_KERNEL};
 use sparkforge::config::ModelSpec;
 use sparkforge::fp4::Rng;
 use sparkforge::gdn::{conv_step, random_input, step, Chunk, Params, Shape};
 use sparkforge::gdn_prefill::{check_gdn, GdnChunk, GdnWeights};
 use sparkforge::hc::{bf2f, f2bf};
-use sparkforge::input_prefill::Span;
+use sparkforge::input_prefill::{Rows, Span};
 use sparkforge::plan::{self, GdnPrefillPlan, Plan, PlanOpts};
 use sparkforge::target::{Target, GB10};
 
@@ -28,7 +28,7 @@ fn gdn() -> GdnPrefillPlan {
 /// The plan's note, for a model that gets no kernel.
 fn refusal(p: &Plan) -> &str {
     assert!(p.gdn_prefill.is_none());
-    assert!(!codegen::generate(p).kernels.iter().any(|k| k.entry == GDN_PREFILL_KERNEL));
+    assert!(!codegen::generate(p).kernels.iter().any(|k| k.entry.starts_with(GDN_PREFILL_KERNEL)));
     p.notes.iter().find(|n| n.starts_with("no Gated DeltaNet prefill plan")).expect("a note says why")
 }
 
@@ -76,6 +76,11 @@ fn the_kernel_is_generated_with_the_plans_launch_and_decodes_gate() {
     let signature = &src[at + GDN_PREFILL_KERNEL.len() + 1..at + src[at..].find(')').unwrap()];
     let names: Vec<&str> = signature.split(',').map(|a| a.rsplit([' ', '*']).next().unwrap()).collect();
     assert_eq!(names, k.args);
+    // The form that writes MXFP8 differs in its output's arguments and in the lines that store it.
+    let q = g.kernels.iter().find(|k| k.entry == GDN_PREFILL_MX8_KERNEL).unwrap();
+    assert_eq!((q.status, q.grid, q.block, q.dyn_smem), (k.status, k.grid, k.block, k.dyn_smem));
+    let at = k.args.iter().position(|&a| a == "y").unwrap();
+    assert_eq!(q.args, [&k.args[..at], &["y_q", "y_s"], &k.args[at + 1..]].concat());
 
     let (prefill, decode) = (codegen::kernel_body(src, GDN_PREFILL_KERNEL).unwrap(), codegen::kernel_body(src, "gdn_recurrence").unwrap());
     // One text for both, so a chunk and a token cannot disagree about a decay.
@@ -117,15 +122,16 @@ fn operands(t: u64) -> (GdnWeights, GdnChunk) {
     let mut at = 0u64;
     let mut span = |bytes: u64| { at += 1 << 32; Span { ptr: at, bytes } };
     let w = GdnWeights { conv: span(10_240 * 4 * 2), a_log: span(96), dt_bias: span(96), norm: span(256) };
-    let x = GdnChunk { projection: span(t * 16_480 * 2), conv_state: span(61_440), conv_tail: span(61_440), state: span(3_145_728), y: span(t * 6144 * 2) };
+    let x = GdnChunk { projection: span(t * 16_480 * 2), conv_state: span(61_440), conv_tail: span(61_440), state: span(3_145_728), y: Rows::Bf16(span(t * 6144 * 2)) };
     (w, x)
 }
 
 /// The buffers in the order of the call, by the name that a refusal gives them and whether the kernel writes them.
 fn buffers<'a>(w: &'a mut GdnWeights, x: &'a mut GdnChunk) -> [(&'static str, bool, &'a mut Span); 9] {
+    let Rows::Bf16(y) = &mut x.y else { panic!("a BF16 output") };
     [("the convolution filter", false, &mut w.conv), ("A_log", false, &mut w.a_log), ("dt_bias", false, &mut w.dt_bias), ("the output norm", false, &mut w.norm),
         ("the projection", false, &mut x.projection), ("the convolution state", true, &mut x.conv_state), ("the convolution tail", true, &mut x.conv_tail),
-        ("the recurrent state", true, &mut x.state), ("the output", true, &mut x.y)]
+        ("the recurrent state", true, &mut x.state), ("the output", true, y)]
 }
 
 #[test]

@@ -7049,7 +7049,7 @@ pub fn generate(p: &Plan) -> Generated {
         }
         if let Some(d) = &p.gdn_prefill {
             src += &gdn_prefill_source(d);
-            kernels.push(gdn_prefill_entry(d));
+            kernels.extend(gdn_prefill_entries(d));
         }
         let mut h = Sha256::new();
         // Nothing is generated, so the plan itself (formats, budget) is what distinguishes two
@@ -7705,17 +7705,18 @@ pub const MOE_PREFILL_TOPK_ARGS: &[&str] = &["logits", "ids", "weights", "tokens
 pub const MOE_ROUTE_COUNT_ARGS: &[&str] = &["ids", "counts", "tokens"];
 pub const MOE_ROUTE_SCAN_ARGS: &[&str] = &["counts", "tiles", "tile_count", "tokens"];
 pub const MOE_ROUTE_SCATTER_ARGS: &[&str] = &["ids", "weights", "counts", "row_token", "row_weight", "slot_row", "tokens"];
-pub const QUANT_MX8_GATE_ARGS: &[&str] = &["x", "g", "q", "s", "gates", "tokens"];
+pub const QUANT_MX8_FP4_GATE_ARGS: &[&str] = &["x", "g", "q", "s", "gates", "input_scale", "q4", "tokens"];
 pub const MOE_PREFILL_SHARED_COMBINE_ARGS: &[&str] = &["x", "g", "shared_out", "acc", "tokens"];
 
 /// The kernels generated for the MoE-layer prefill plan, in manifest order: those of
 /// [`MOE_LAYER_CALL_KERNELS`], then two of [`MOE_SHARED_STEP_KERNELS`]. `silu_mul` is generated here
 /// unless another path of the plan already generates it (at the same width).
 pub const MOE_LAYER_PREFILL_KERNELS: [&str; 10] = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter",
-    "quant_mx8_rows_gate", "gemm_shared_act", "gemm_shared_down_gated", "silu_mul", "moe_prefill_shared_combine"];
-/// The ones a layer call launches, in its order. The last three are the shared expert.
+    "quant_mx8_fp4_rows_gate", "gemm_shared_act", "gemm_shared_down_gated", "silu_mul", "moe_prefill_shared_combine"];
+/// The ones a layer call launches, in its order. The last three are the shared expert; the first of them also
+/// quantizes x for the routed experts, so a layer call does not launch `quant_fp4_rows`.
 pub const MOE_LAYER_CALL_KERNELS: [&str; 8] = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter",
-    "quant_mx8_rows_gate", "gemm_shared_act", "gemm_shared_down_gated"];
+    "quant_mx8_fp4_rows_gate", "gemm_shared_act", "gemm_shared_down_gated"];
 /// The shared expert's separate steps, which no layer call launches: the checks run them as the
 /// folded kernels' bitwise reference ([`crate::moe_prefill::SharedSteps`]).
 pub const MOE_SHARED_STEP_KERNELS: [&str; 5] = ["quant_mx8_rows", "gemm_shared_gate_up", "silu_mul", "gemm_shared_down", "moe_prefill_shared_combine"];
@@ -7862,30 +7863,48 @@ moe_route_scatter(const int* __restrict__ ids, const float* __restrict__ weights
     ++r;
   }
 }
-// x to MXFP8 as quant_mx8_rows writes it, and each token's shared gate gates[t] = sigmoid(x[t] . g), one warp
-// per token, so x is read once for both. Each lane adds its products in moe_prefill_shared_combine's
-// order, which gives the gate that kernel's bits.
+// Everything the layer needs of x but its routing, in one read of x and one warp per token: the MXFP8 rows of
+// quant_mx8_rows (q, s), the NVFP4 rows of quant_fp4_rows (q4) and each token's shared gate gates[t] =
+// sigmoid(x[t] . g). Each lane adds its products in moe_prefill_shared_combine's order, which gives the gate
+// that kernel's bits. Lanes 2i and 2i + 1 hold an NVFP4 block of 16.
 extern "C" __global__ void __launch_bounds__(moe_layer_prefill_ns::THREADS)
-quant_mx8_rows_gate(const bf16* __restrict__ x, const bf16* __restrict__ g, uint2* __restrict__ q, unsigned char* __restrict__ s,
-                    float* __restrict__ gates, int tokens) {
+quant_mx8_fp4_rows_gate(const bf16* __restrict__ x, const bf16* __restrict__ g, uint2* __restrict__ q, unsigned char* __restrict__ s,
+                        float* __restrict__ gates, const float* __restrict__ input_scale, unsigned char* __restrict__ q4, int tokens) {
   using namespace moe_layer_prefill_ns;
   constexpr int CH = H / 8;
   const int lane = threadIdx.x & 31, t = blockIdx.x * WARPS + (threadIdx.x >> 5);
   if (t >= tokens) return;
   const uint4 *xr = reinterpret_cast<const uint4*>(x + (size_t)t * H), *gr = reinterpret_cast<const uint4*>(g);
+  const float gs = __frcp_rn(input_scale[0]);
   float dot = 0.f;
 #pragma unroll 1
   for (int c = lane; c < (CH + 31) / 32 * 32; c += 32) {
-    const bool in = c < CH;  // a row may end inside a warp, but mx8_quant8 needs all of its lanes
+    const bool in = c < CH;  // a row may end inside a warp, but the shuffles need all of its lanes
     float xf[8] = {}, gf[8] = {};
     if (in) { unpack8(xr[c], xf); unpack8(gr[c], gf); }
 #pragma unroll
     for (int j = 0; j < 8; ++j) dot += xf[j] * gf[j];
     uint2 o; const int e = mx8_quant8(xf, o);
+    // mp_quant16's arithmetic, with the block's two halves in neighbouring lanes.
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(xf[j]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const unsigned e4 = (unsigned)__nv_cvt_float_to_fp8(amax * gs * moe_prefill_ns::INV6, __NV_SATFINITE, __NV_E4M3);
+    const float k = e4 ? gs * __frcp_rn(__half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)e4, __NV_E4M3)))) : 0.f;
+    // K_ORDER stores both halves' first four codes, then both halves' last four: each lane keeps one pair.
+    unsigned w[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+      w[j] = e4 ? mp_e2m1(xf[4 * j] * k) | mp_e2m1(xf[4 * j + 1] * k) << 4 | mp_e2m1(xf[4 * j + 2] * k) << 8 | mp_e2m1(xf[4 * j + 3] * k) << 12 : 0u;
+    const unsigned other = __shfl_xor_sync(0xffffffffu, w[~lane & 1], 1);
     if (!in) continue;
     const size_t v = (size_t)t * CH + c;
     q[v] = o;
     if ((c & 3) == 0) s[v >> 2] = (unsigned char)e;
+    unsigned char* const row4 = q4 + (size_t)t * moe_prefill_ns::QH;
+    reinterpret_cast<unsigned*>(row4)[c] = lane & 1 ? other | w[1] << 16 : w[0] | other << 16;
+    if ((c & 1) == 0) row4[H / 2 + c / 2] = (unsigned char)e4;
   }
   dot = warp_sum(dot);
   if (lane == 0) gates[t] = 1.f / (1.f + __expf(-dot));
@@ -7923,7 +7942,7 @@ moe_prefill_shared_combine(const bf16* __restrict__ x, const bf16* __restrict__ 
 }
 "#;
 
-/// The MoE-layer prefill kernels' source for `l` (it uses the plain MXFP8 GEMMs' helpers), with `silu_mul` at the shared width unless
+/// The MoE-layer prefill kernels' source for `l` (it uses the plain MXFP8 GEMMs' helpers and the grouped kernels'), with `silu_mul` at the shared width unless
 /// `silu_generated` (another path already generates it).
 pub fn moe_layer_prefill_source(l: &crate::plan::MoeLayerPrefillPlan, bm: u32, silu_generated: bool) -> String {
     let mut src = gemm_source(&l.router, GemmOut::F32);
@@ -7951,7 +7970,7 @@ pub fn moe_layer_prefill_entries(l: &crate::plan::MoeLayerPrefillPlan, silu_gene
         e("moe_route_count", [l.route_blocks, 1, 1], 256, 0, MOE_ROUTE_COUNT_ARGS),
         e("moe_route_scan", [1, 1, 1], ethreads, 0, MOE_ROUTE_SCAN_ARGS),
         e("moe_route_scatter", [l.route_blocks, 1, 1], ethreads, 0, MOE_ROUTE_SCATTER_ARGS),
-        e("quant_mx8_rows_gate", [warps, 1, 1], 256, 0, QUANT_MX8_GATE_ARGS),
+        e("quant_mx8_fp4_rows_gate", [warps, 1, 1], 256, 0, QUANT_MX8_FP4_GATE_ARGS),
     ];
     for (t, ep) in [(&l.shared_gate_up, Mx8Epilogue::Activation), (&l.shared_down, Mx8Epilogue::Gated)] {
         v.push(e(&ep.entry(&t.linear), [t.grid(l.tokens), 1, 1], t.warps * 32, t.smem_bytes, ep.args()));
@@ -7971,11 +7990,14 @@ pub const HC_PREFILL_UNPACK_ARGS: &[&str] = &["P_down", "table_down", "escapes_d
 pub const HC_PREFILL_COMBINE_ARGS: &[&str] = &["state", "block", "injection", "state_out", "factors", "tokens"];
 pub const HC_PREFILL_DOWN_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_down", "W_inject", "partials", "activated", "injection", "tokens"];
 pub const HC_PREFILL_UP_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_up", "activated", "out", "tokens"];
+pub const HC_PREFILL_UP_MX8_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_up", "activated", "out_q", "out_s", "tokens"];
 
 /// The generated mixer prefill kernels, in the order a mixer launches them, and the one that runs
 /// first when the plan stores down weights in 12 bits.
 pub const HC_PREFILL_KERNELS: [&str; 3] = ["hc_prefill_combine", "hc_prefill_down", "hc_prefill_up"];
 pub const HC_PREFILL_UNPACK_KERNEL: &str = "hc_prefill_unpack";
+/// Replaces the last of [`HC_PREFILL_KERNELS`] in a mixer whose output an MXFP8 GEMM reads.
+pub const HC_PREFILL_UP_MX8_KERNEL: &str = "hc_prefill_up_mx8";
 /// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`, the default.
 pub const HC_PREFILL_ONE_PASS_KERNEL: &str = "hc_prefill_combine_down";
 pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "block", "pending_injection", "norm_weight", "W_down", "W_inject", "state_out", "factors", "partials", "activated", "injection", "tokens"];
@@ -8190,7 +8212,7 @@ const HC_PREFILL_UP: &str = r#"
 // out[h] = bf16(sum_s sigmoid(bf16(W_up[s H + h] . activated)) normalized[s H + h] / S), the normalized
 // value rebuilt with decode's rounding. The gates stay in registers.
 extern "C" __global__ void __launch_bounds__(hc_prefill_ns::U_THREADS, @U_BLOCKS@)
-hc_prefill_up(const bf16* state, const float* factors, const float* norm_weight, const bf16* W_up, const bf16* activated, bf16* out, int tokens) {
+@NAME@(const bf16* state, const float* factors, const float* norm_weight, const bf16* W_up, const bf16* activated, @OUT@, int tokens) {
   using namespace hc_prefill_ns;
   constexpr int A_BYTES = UM * K * 2, B_BYTES = S * UH * K * 2, STEPS = L / K, WARPS_N = U_THREADS / 32 / (UM / 16), Q = UH / 8 / WARPS_N;
   static_assert(WARPS_N * Q * 8 == UH, "up tile");
@@ -8242,7 +8264,10 @@ hc_prefill_up(const bf16* state, const float* factors, const float* norm_weight,
     }
     wait_all_but_one(); __syncthreads();
   }
-#pragma unroll
+@EPILOGUE@}
+"#;
+
+const HC_PREFILL_UP_BF16: &str = r#"#pragma unroll
   for (int q = 0; q < Q; ++q)
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
@@ -8263,7 +8288,44 @@ hc_prefill_up(const bf16* state, const float* factors, const float* norm_weight,
       reinterpret_cast<bf16*>(&packed)[1] = __float2bfloat16(o1 / S);
       reinterpret_cast<unsigned*>(out + (size_t)(m0 + r) * H + h)[0] = packed;
     }
-}
+"#;
+
+/// [`HC_PREFILL_UP_BF16`]'s values, each rounded to BF16 and then, a block of 32 at a time, to MXFP8 as
+/// `quant_mx8_rows` rounds them. A warp owns 32 columns of a row; the 4 lanes that share the row hold 8 each,
+/// in pairs that are 8 columns apart.
+const HC_PREFILL_UP_MX8: &str = r#"  static_assert(Q == 4 && UH == 32, "a warp holds whole blocks of 32");
+  const int j = lane & 3;
+#pragma unroll
+  for (int e = 0; e < 2; ++e) {
+    // Every lane takes part in the shuffles; what it computes for a row past the end is not stored.
+    const int r = mt * 16 + (lane >> 2) + e * 8, rr = min(r, rows - 1);
+    float f[8];
+#pragma unroll
+    for (int q = 0; q < Q; ++q) {
+      const int h = h0 + q * 8 + 2 * j;
+      float o0 = 0.f, o1 = 0.f;
+#pragma unroll
+      for (int s = 0; s < S; ++s) {
+        const unsigned c = reinterpret_cast<const unsigned*>(state + (size_t)(m0 + rr) * R + s * H + h)[0];
+        const float2 w = reinterpret_cast<const float2*>(norm_weight + s * H + h)[0];
+        const float x = factors[(size_t)(m0 + rr) * S + s];
+        const float u0 = __uint_as_float(c << 16) * x, u1 = __uint_as_float(c & 0xffff0000u) * x;
+        o0 += bf(u0 + u0 * w.x) * sigmoid(bf(acc[s][q][2 * e]));
+        o1 += bf(u1 + u1 * w.y) * sigmoid(bf(acc[s][q][2 * e + 1]));
+      }
+      f[2 * q] = bf(o0 / S); f[2 * q + 1] = bf(o1 / S);
+    }
+    uint2 p; const int scale = mx8_quant8(f, p);  // this lane's pairs q = 0..3, 16 bits each
+    // A 4 x 4 transpose of the pairs, so that each lane stores 8 neighbouring values.
+    const unsigned a = __shfl_xor_sync(0xffffffffu, j & 2 ? p.x : p.y, 2), lo = j & 2 ? a : p.x, hi = j & 2 ? p.y : a;
+    const unsigned b = __shfl_xor_sync(0xffffffffu, j & 1 ? (lo & 0xffffu) | hi << 16 : lo >> 16 | (hi & 0xffff0000u), 1);
+    const uint2 o = j & 1 ? make_uint2((b & 0xffffu) | (lo & 0xffff0000u), b >> 16 | (hi & 0xffff0000u))
+                          : make_uint2((lo & 0xffffu) | b << 16, (hi & 0xffffu) | (b & 0xffff0000u));
+    if (r >= rows) continue;
+    const size_t v = ((size_t)(m0 + r) * H + h0) / 8 + j;
+    out_q[v] = o;
+    if (j == 0) out_s[v >> 2] = (unsigned char)scale;
+  }
 "#;
 
 /// `hc_prefill_combine` and `hc_prefill_down` in one pass over the streams (`HcPrefillPlan::one_pass`).
@@ -8457,7 +8519,13 @@ pub fn hc_prefill_launches(x: &crate::plan::HcPrefillPlan) -> Vec<&'static str> 
 pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     let shape = [("H", x.hidden.to_string()), ("S", x.streams.to_string()), ("L", x.lowrank.to_string())];
     let (d, u) = (&x.down, &x.up);
-    let mut src = fill(&[HC_PREFILL_SHARED, if x.one_pass { HC_PREFILL_ONE_PASS } else { HC_PREFILL_EXACT }, HC_PREFILL_UP].concat(), &[shape.as_slice(), &[
+    let up = |name: &str, out: &str, epilogue: &str| fill(HC_PREFILL_UP, &[("NAME", name.into()), ("OUT", out.into()), ("EPILOGUE", epilogue.into())]);
+    let mut kernels = [HC_PREFILL_SHARED, if x.one_pass { HC_PREFILL_ONE_PASS } else { HC_PREFILL_EXACT }].concat() + &up(HC_PREFILL_KERNELS[2], "bf16* out", HC_PREFILL_UP_BF16);
+    if x.quantize {
+        kernels += "// The same with `out` in MXFP8, for the projection that reads it.";
+        kernels += &up(HC_PREFILL_UP_MX8_KERNEL, "uint2* out_q, unsigned char* out_s", HC_PREFILL_UP_MX8);
+    }
+    let mut src = fill(&kernels, &[shape.as_slice(), &[
         ("NP", x.partial_width().to_string()), ("K", d.k.to_string()), ("EPS", format!("{:e}", eps as f32)),
         ("DM", d.tokens.to_string()), ("D_STAGES", d.stages.to_string()), ("D_THREADS", d.threads.to_string()), ("D_BLOCKS", d.blocks_per_sm.to_string()),
         ("UM", u.tokens.to_string()), ("U_STAGES", u.stages.to_string()), ("U_THREADS", u.threads.to_string()), ("U_BLOCKS", u.blocks_per_sm.to_string()),
@@ -8469,8 +8537,8 @@ pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     src
 }
 
-/// The mixer prefill kernels' manifest entries: [`hc_prefill_launches`], then the unpack kernel when
-/// the plan has one. The products' grids are for the planned tokens; a shorter chunk launches fewer.
+/// The mixer prefill kernels' manifest entries: [`hc_prefill_launches`], then the MXFP8 form of the last and
+/// the unpack kernel when the plan has them. The products' grids are for the planned tokens; a shorter chunk launches fewer.
 pub fn hc_prefill_entries(x: &crate::plan::HcPrefillPlan) -> Vec<KernelEntry> {
     let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
@@ -8481,7 +8549,9 @@ pub fn hc_prefill_entries(x: &crate::plan::HcPrefillPlan) -> Vec<KernelEntry> {
     } else {
         vec![e(HC_PREFILL_KERNELS[0], [x.combine_blocks, 1, 1], x.hidden / 8, 0, HC_PREFILL_COMBINE_ARGS), down(HC_PREFILL_KERNELS[1], HC_PREFILL_DOWN_ARGS)]
     };
-    entries.push(e(HC_PREFILL_KERNELS[2], [x.hidden / crate::plan::HC_PREFILL_UP_COLUMNS, x.tokens.div_ceil(x.up.tokens), 1], x.up.threads, x.up.smem_bytes, HC_PREFILL_UP_ARGS));
+    for (entry, args) in [(HC_PREFILL_KERNELS[2], HC_PREFILL_UP_ARGS)].into_iter().chain(x.quantize.then_some((HC_PREFILL_UP_MX8_KERNEL, HC_PREFILL_UP_MX8_ARGS))) {
+        entries.push(e(entry, [x.hidden / crate::plan::HC_PREFILL_UP_COLUMNS, x.tokens.div_ceil(x.up.tokens), 1], x.up.threads, x.up.smem_bytes, args));
+    }
     if x.unpack {
         entries.push(e(HC_PREFILL_UNPACK_KERNEL, [x.lowrank + x.streams, 1, 1], x.hidden / 8, 0, HC_PREFILL_UNPACK_ARGS));
     }
@@ -8496,9 +8566,12 @@ pub const QSA_PREFILL_PREP_ARGS: &[&str] = &["projection", "k_norm", "index_q_no
     "index_queries", "rope", "tokens"];
 pub const QSA_PREFILL_SELECT_ARGS: &[&str] = &["index_queries", "compressed", "start", "list", "counts", "tokens"];
 pub const QSA_PREFILL_ATTENTION_ARGS: &[&str] = &["projection", "q_norm", "rope", "keys", "values", "list", "counts", "start", "out", "tokens"];
+pub const QSA_PREFILL_ATTENTION_MX8_ARGS: &[&str] = &["projection", "q_norm", "rope", "keys", "values", "list", "counts", "start", "out_q", "out_s", "tokens"];
 
 /// The generated QSA prefill kernels, in the order a chunk launches them.
 pub const QSA_PREFILL_KERNELS: [&str; 3] = ["qsa_prefill_prep", "qsa_prefill_select", "qsa_prefill_attention"];
+/// Replaces the last of [`QSA_PREFILL_KERNELS`] where `qsa_o_proj`'s MXFP8 GEMM reads the output.
+pub const QSA_PREFILL_ATTENTION_MX8_KERNEL: &str = "qsa_prefill_attention_mx8";
 
 const QSA_PREFILL: &str = r#"
 namespace qsa_prefill_ns {
@@ -8857,9 +8930,11 @@ qsa_prefill_select(const bf16* __restrict__ index_queries, const bf16* __restric
 // Tokens of a tile share its V, and a zero weight times a NaN byte is NaN, so a NaN would reach tokens that
 // did not select its position. If an output is NaN the block walks its list again with those bytes as
 // zeros, and marks only the outputs of tokens that selected one, as decode does.
-extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::AT, @ABLOCKS@)
-qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned* rope, const unsigned char* keys, const unsigned char* values,
-    const unsigned* list, const int* counts, int start, bf16* out, int tokens) {
+"#;
+
+const QSA_PREFILL_ATTENTION: &str = r#"extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::AT, @ABLOCKS@)
+@NAME@(const bf16* projection, const bf16* q_norm, const unsigned* rope, const unsigned char* keys, const unsigned char* values,
+    const unsigned* list, const int* counts, int start, @OUT@, int tokens) {
   using namespace qsa_prefill_ns;
   extern __shared__ __align__(128) unsigned char smem[];
   const int block = blockIdx.x, kv = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, j = lane & 3;
@@ -8930,8 +9005,7 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
   // Scores and outputs of this lane belong to heads 2j and 2j + 1 of the warp, which are in one query row (12 is even).
   const int m = warp * 8 + 2 * j, r = m / G, p0 = start + block * KR + r;
   const bool live = r < KR && block * KR + r < tokens;
-  const size_t o = ((size_t)(block * KR + r) * Q + m % G + kv * G) * D;
-  __syncthreads();
+@OFFSET@  __syncthreads();
   constexpr float NONE = -1e30f, MASKED = -3e30f;
   float acc[16][4], top[2], sum[2];
   const int mr = lane & 7, mx = lane >> 3;
@@ -9054,8 +9128,7 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
     __syncthreads();
     walk(true);
   }
-  if (!live) return;
-  const bf16* gate = projection + (size_t)(block * KR + r) * ROW + (m % G + kv * G) * 2 * D + D;
+@BEGIN@  const bf16* gate = projection + (size_t)(block * KR + r) * ROW + (m % G + kv * G) * 2 * D + D;
   unsigned gt[2][16];
 #pragma unroll
   for (int c = 0; c < 16; ++c) { gt[0][c] = *reinterpret_cast<const unsigned*>(gate + c * 16 + 2 * g); gt[1][c] = *reinterpret_cast<const unsigned*>(gate + 2 * D + c * 16 + 2 * g); }
@@ -9066,16 +9139,48 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
     for (int c = 0; c < 16; ++c) {
       const unsigned mean = pack_bf16(acc[c][x] * inv, acc[c][2 + x] * inv);
       const unsigned sg = pack_bf16(1.f / (1.f + ex2(-1.4426950408889634f * lo_bf16(gt[x][c]))), 1.f / (1.f + ex2(-1.4426950408889634f * hi_bf16(gt[x][c]))));
-      *(unsigned*)(out + o + x * D + c * 16 + 2 * g) = pack_bf16(lo_bf16(mean) * lo_bf16(sg), hi_bf16(mean) * hi_bf16(sg));
+      @TO@ = pack_bf16(lo_bf16(mean) * lo_bf16(sg), hi_bf16(mean) * hi_bf16(sg));
     }
   }
-}
+@END@}
 "#;
+
+/// What the two forms of `qsa_prefill_attention` do differently.
+const QSA_PREFILL_ATTENTION_BF16: [(&str, &str); 6] = [
+    ("NAME", QSA_PREFILL_KERNELS[2]), ("OUT", "bf16* out"),
+    ("OFFSET", "  const size_t o = ((size_t)(block * KR + r) * Q + m % G + kv * G) * D;\n"),
+    ("BEGIN", "  if (!live) return;\n"), ("TO", "*(unsigned*)(out + o + x * D + c * 16 + 2 * g)"), ("END", ""),
+];
+/// A lane holds 2 neighbouring values of every 16 for two heads, and a block of 32 is 4 lanes of 8. The ring's
+/// shared memory, free once the walk is over, turns one into the other.
+const QSA_PREFILL_ATTENTION_MX8: [(&str, &str); 6] = [
+    ("NAME", QSA_PREFILL_ATTENTION_MX8_KERNEL), ("OUT", "uint2* out_q, unsigned char* out_s"), ("OFFSET", ""),
+    ("BEGIN", r#"  __syncthreads();  // no warp reads the ring any more
+  unsigned* turned = reinterpret_cast<unsigned*>(smem + warp * 8 * 2 * D);  // [8 heads][D] BF16, 32-byte pieces swizzled by j
+  if (live) {
+"#),
+    ("TO", "turned[(2 * j + x) * (D / 2) + ((c * 8 + g) ^ (j << 3))]"),
+    ("END", r#"  }
+  __syncwarp();
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int n = warp * 8 + i, rn = n / G;
+    float f[8]; unpack8(*reinterpret_cast<const uint4*>(turned + i * (D / 2) + ((lane * 4) ^ ((i >> 1) << 3))), f);
+    uint2 q; const int e = mx8_quant8(f, q);
+    if (rn >= KR || block * KR + rn >= tokens) continue;
+    const size_t v = ((size_t)(block * KR + rn) * Q + n % G + kv * G) * (D / 8) + lane;
+    out_q[v] = q;
+    if ((lane & 3) == 0) out_s[v >> 2] = (unsigned char)e;
+  }
+"#),
+];
 
 /// The QSA prefill kernels' source for `x`, over a raw key ring of `ring` slots ([`qsa_prefill_ring`]).
 pub fn qsa_prefill_source(x: &crate::plan::QsaPrefillPlan, ring: u32, eps: f64, theta: f64) -> String {
     let inv = crate::qsa::inv_freq(theta, x.rotary_dim);
-    fill(QSA_PREFILL, &[
+    let attention = |form: &[(&'static str, &str)]| fill(QSA_PREFILL_ATTENTION, &form.iter().map(|&(k, v)| (k, v.to_string())).collect::<Vec<_>>());
+    let src = [QSA_PREFILL.into(), attention(&QSA_PREFILL_ATTENTION_BF16), "// The same with `out` in MXFP8, for `gemm_qsa_o_proj`.\n".into(), attention(&QSA_PREFILL_ATTENTION_MX8)].concat();
+    fill(&src, &[
         ("RING", ring.to_string()), ("D", x.head_dim.to_string()), ("Q", x.heads.to_string()), ("KV", x.kv_heads.to_string()), ("ROT", x.rotary_dim.to_string()), ("ROW", x.projection_width.to_string()),
         ("K", x.group_budget.to_string()), ("MAXG", x.max_groups.to_string()), ("CAP", x.list_width().to_string()), ("CB", crate::plan::QSA_PREFILL_CANDIDATES.to_string()),
         ("SWARPS", (x.select_threads / 32).to_string()), ("NB", crate::plan::QSA_PREFILL_RING_TILES.to_string()), ("ABLOCKS", x.attention_blocks_per_sm.to_string()),
@@ -9084,7 +9189,8 @@ pub fn qsa_prefill_source(x: &crate::plan::QsaPrefillPlan, ring: u32, eps: f64, 
     ])
 }
 
-/// The QSA prefill kernels' manifest entries, in [`QSA_PREFILL_KERNELS`] order, for the planned tokens.
+/// The QSA prefill kernels' manifest entries, in [`QSA_PREFILL_KERNELS`] order and then the MXFP8 form of the
+/// last, for the planned tokens.
 pub fn qsa_prefill_entries(x: &crate::plan::QsaPrefillPlan) -> Vec<KernelEntry> {
     let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
@@ -9093,6 +9199,7 @@ pub fn qsa_prefill_entries(x: &crate::plan::QsaPrefillPlan) -> Vec<KernelEntry> 
         e(QSA_PREFILL_KERNELS[0], [x.prep_blocks, 1, 1], x.head_dim, 0, QSA_PREFILL_PREP_ARGS),
         e(QSA_PREFILL_KERNELS[1], [x.blocks(x.tokens), 1, 1], x.select_threads, x.select_smem_bytes, QSA_PREFILL_SELECT_ARGS),
         e(QSA_PREFILL_KERNELS[2], [x.blocks(x.tokens), x.kv_heads, 1], x.attention_threads, x.attention_smem_bytes, QSA_PREFILL_ATTENTION_ARGS),
+        e(QSA_PREFILL_ATTENTION_MX8_KERNEL, [x.blocks(x.tokens), x.kv_heads, 1], x.attention_threads, x.attention_smem_bytes, QSA_PREFILL_ATTENTION_MX8_ARGS),
     ]
 }
 
@@ -9297,10 +9404,13 @@ pub fn input_prefill_entries(i: &crate::plan::InputPrefillPlan) -> Vec<KernelEnt
     ]
 }
 
-/// The Gated DeltaNet prefill kernel.
+/// The Gated DeltaNet prefill kernel, and its form for a `y` that `gdn_out_proj`'s MXFP8 GEMM reads.
 pub const GDN_PREFILL_KERNEL: &str = "gdn_prefill";
+pub const GDN_PREFILL_MX8_KERNEL: &str = "gdn_prefill_mx8";
 /// Arguments of `gdn_prefill`, in launch order.
 pub const GDN_PREFILL_ARGS: [&str; 10] = ["in", "conv_w", "conv_in", "A_log", "dt_bias", "norm_w", "state", "conv_out", "y", "tokens"];
+/// Arguments of `gdn_prefill_mx8`, in launch order.
+pub const GDN_PREFILL_MX8_ARGS: [&str; 11] = ["in", "conv_w", "conv_in", "A_log", "dt_bias", "norm_w", "state", "conv_out", "y_q", "y_s", "tokens"];
 
 const GDN_PREFILL: &str = r#"
 namespace gdn_prefill_ns {
@@ -9404,9 +9514,11 @@ __device__ __forceinline__ int swizzle(int t, int col) { return col ^ ((t & 7) <
 // largest scaled |k| or |q|), and updates (not decays) that shrink a head's state more than 32 times within a block.
 // And where every output of a head cancels to less than about 2^-11 of its terms h_i q_i, TF32's rounding of H0 can be
 // as large as the output, which the output norm then scales up; gdn_recurrence keeps FP32 there.
-extern "C" __global__ void __launch_bounds__(gdn_prefill_ns::THREADS, 1)
-gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const bf16* __restrict__ conv_in, const bf16* __restrict__ A_log,
-    const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w, float* __restrict__ state, bf16* __restrict__ conv_out, bf16* __restrict__ y, int tokens) {
+"#;
+
+const GDN_PREFILL_BODY: &str = r#"extern "C" __global__ void __launch_bounds__(gdn_prefill_ns::THREADS, 1)
+@NAME@(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const bf16* __restrict__ conv_in, const bf16* __restrict__ A_log,
+    const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w, float* __restrict__ state, bf16* __restrict__ conv_out, @OUT@, int tokens) {
   using namespace gdn_prefill_ns;
   extern __shared__ __align__(128) unsigned char smem[];
   Smem& s = *reinterpret_cast<Smem*>(smem);
@@ -9550,9 +9662,7 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
           }
         }
       state_barrier();  // y is complete
-      const int t = blk * C + tk, col = 8 * (2 * warp + (lane >> 4));
-      if (t < tokens) *reinterpret_cast<uint4*>(y + (size_t)t * VD + hv * DV + col) = *reinterpret_cast<const uint4*>(&s.y[tk][col]);
-      both_barrier();  // block blk is done and block blk + 1 prepared
+@STORE@      both_barrier();  // block blk is done and block blk + 1 prepared
     }
     // The address again, from the thread index: held through the loop, it would not fit in the registers.
     int id;
@@ -9695,14 +9805,37 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
 }
 "#;
 
-/// The Gated DeltaNet prefill kernel's source for `d`; it uses `gdn_recurrence`'s namespace.
+/// A state thread copies 8 values of the finished block of tokens, 16 bytes.
+const GDN_PREFILL_STORE_BF16: &str = r#"      const int t = blk * C + tk, col = 8 * (2 * warp + (lane >> 4));
+      if (t < tokens) *reinterpret_cast<uint4*>(y + (size_t)t * VD + hv * DV + col) = *reinterpret_cast<const uint4*>(&s.y[tk][col]);
+"#;
+/// The same 8 values a thread, but neighbouring lanes take neighbouring values, 4 lanes a block of 32.
+const GDN_PREFILL_STORE_MX8: &str = r#"      {
+        const int u = tid >> 4, g = tid & 15, t = blk * C + u;
+        float f[8]; unpack8(*reinterpret_cast<const uint4*>(&s.y[u][8 * g]), f);
+        uint2 q; const int e = mx8_quant8(f, q);
+        if (t < tokens) {
+          const size_t v = ((size_t)t * VD + hv * DV) / 8 + g;
+          y_q[v] = q;
+          if ((g & 3) == 0) y_s[v >> 2] = (unsigned char)e;
+        }
+      }
+"#;
+
+/// The source of both Gated DeltaNet prefill kernels for `d`; they use `gdn_recurrence`'s namespace and the MXFP8
+/// quantizer's helper, which `gemm_gdn_in_proj` brings.
 pub fn gdn_prefill_source(d: &crate::plan::GdnPrefillPlan) -> String {
-    fill(GDN_PREFILL, &[("C", d.block_tokens.to_string()), ("SW", d.state_warps.to_string()), ("PW", d.prep_warps.to_string()), ("IN", d.in_rows.to_string()),
+    let body = |name: &str, out: &str, store: &str| fill(GDN_PREFILL_BODY, &[("NAME", name.into()), ("OUT", out.into()), ("STORE", store.into())]);
+    let src = [GDN_PREFILL.into(), body(GDN_PREFILL_KERNEL, "bf16* __restrict__ y", GDN_PREFILL_STORE_BF16),
+        "// The same with `y` in MXFP8, for `gemm_gdn_out_proj`.\n".into(),
+        body(GDN_PREFILL_MX8_KERNEL, "uint2* __restrict__ y_q, unsigned char* __restrict__ y_s", GDN_PREFILL_STORE_MX8)].concat();
+    fill(&src, &[("C", d.block_tokens.to_string()), ("SW", d.state_warps.to_string()), ("PW", d.prep_warps.to_string()), ("IN", d.in_rows.to_string()),
         ("SMEM", d.smem_bytes.to_string()), ("GATE", GDN_GATE.into())])
 }
 
-/// Its manifest entry.
-pub fn gdn_prefill_entry(d: &crate::plan::GdnPrefillPlan) -> KernelEntry {
-    KernelEntry { entry: GDN_PREFILL_KERNEL.into(), file: "model.cu".into(), grid: [d.ctas, 1, 1], block: (d.state_warps + d.prep_warps) * 32, dyn_smem: d.smem_bytes,
-        status: "generated", args: GDN_PREFILL_ARGS.to_vec() }
+/// Their manifest entries.
+pub fn gdn_prefill_entries(d: &crate::plan::GdnPrefillPlan) -> [KernelEntry; 2] {
+    let entry = |name: &str, args: &[&'static str]| KernelEntry { entry: name.into(), file: "model.cu".into(), grid: [d.ctas, 1, 1], block: (d.state_warps + d.prep_warps) * 32,
+        dyn_smem: d.smem_bytes, status: "generated", args: args.to_vec() };
+    [entry(GDN_PREFILL_KERNEL, &GDN_PREFILL_ARGS), entry(GDN_PREFILL_MX8_KERNEL, &GDN_PREFILL_MX8_ARGS)]
 }
