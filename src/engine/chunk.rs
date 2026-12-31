@@ -274,7 +274,7 @@ mod device {
     use crate::engine::{memory::DeviceMemory, prefill::chunks};
     use crate::gdn_prefill::GdnPrefill;
     use crate::hc_prefill::HcPrefill;
-    use crate::input_prefill::InputPrefill;
+    use crate::input_prefill::{InputPrefill, PleRowTables};
     use crate::moe_prefill::{self, Combine, DeviceRoutes, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, SharedKernels, SharedWeights};
     use crate::prefill::{mx8_gemm, Mx8Gemm, Mx8View};
     use crate::qsa_prefill::QsaPrefill;
@@ -329,6 +329,9 @@ mod device {
         scratch: MoePrefillScratch,
         combine: Combine,
         rows: CudaSlice<u8>,
+        /// The tables `ple_prefill_rows` reads, once [`ChunkRunner::read_rows_on_device`] is called:
+        /// the chunks' PLE rows then come from the resident table, not from the caller.
+        device_rows: Option<(PleRowTables, CudaSlice<u8>)>,
         /// `hc_down_pre_m8`'s grid and block, when the plan has it (speculation, task 5.5).
         pre: Option<([u32; 3], u32)>,
         /// The memory `buffers` points into.
@@ -392,7 +395,7 @@ mod device {
             scratch.routes = Some(DeviceRoutes::empty(s, layer, grouped)?);
             let pre_entry = crate::codegen::hc_down_pre_entry(STREAM_ROWS);
             let pre = generated.kernels.iter().find(|k| k.entry == pre_entry && k.status == "generated").map(|k| (k.grid, k.block));
-            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, combine: Combine::Atomic, rows, pre, _values: values })
+            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, combine: Combine::Atomic, rows, device_rows: None, pre, _values: values })
         }
 
         /// Chooses how the chunks after this call add the routed experts' rows: [`Combine::Atomic`] unless it is called.
@@ -414,6 +417,65 @@ mod device {
             }
             self.combine = mode;
             Ok(())
+        }
+
+        /// Copies each later chunk's packed PLE rows on the device from the table resident in `memory`
+        /// (`ple_prefill_rows`), so [`ChunkRunner::ingest`] no longer calls its `gather` and a chunk takes
+        /// no rows from the caller (SHA-1458). `memory` and `device` must be the ones this runner was made
+        /// with, and `hash` the model's. Fails, changing nothing, unless the table is resident and the plan
+        /// generates the kernel for it.
+        pub fn read_rows_on_device(&mut self, memory: &DecodeMemory, device: &DeviceMemory, hash: &crate::engine::ple::PleHash<'_>) -> Result<()> {
+            let plan = memory.weights();
+            ensure!(plan.mode == crate::load_plan::PleMode::Resident, "the PLE table is on disk, so its rows cannot be copied on the device");
+            let shape = self.input.row_shape().context("the plan does not generate ple_prefill_rows for this PLE table")?;
+            let table = &plan.ple_table;
+            ensure!(table.heads.len() == shape.heads as usize && table.shards.len() == shape.shards as usize && hash.multipliers().len() == shape.ngram as usize,
+                "the PLE table ({} heads, {} shards, {} multipliers) is not the shape ple_prefill_rows was generated for ({shape:?})",
+                table.heads.len(), table.shards.len(), hash.multipliers().len());
+            let embed = self.input.plan.embed as usize;
+            ensure!(table.shards.iter().all(|s| s.len() == 2) && table.row_bytes == [embed / 2 / shape.heads as usize, embed / 16 / shape.heads as usize],
+                "ple_prefill_rows copies an NVFP4 table (a weight and a scale tensor per shard, {} and {} bytes a head row), not row bytes {:?}",
+                embed / 2 / shape.heads as usize, embed / 16 / shape.heads as usize, table.row_bytes);
+            let s = self.engine.stream();
+            // A shard tensor's device address, as `DecodeGraph::tensor_address` finds it.
+            let address = |name: &str| -> Result<u64> {
+                for (buffer, slice) in plan.buffers.iter().zip(&device.weights.buffers) {
+                    if let Some(i) = buffer.pieces.iter().position(|p| matches!(p, crate::load_plan::Piece::Tensor(t) if t == name)) {
+                        return Ok(slice.device_ptr(s).0 + buffer.offsets[i]);
+                    }
+                }
+                anyhow::bail!("the PLE shard {name} is not a loaded tensor")
+            };
+            // Five tables of 8-byte words: multipliers, head sizes, head offsets, shard weights, shard scales
+            // (`memory::row_table_bytes`, which admission counts).
+            let mut words: Vec<Vec<u64>> = vec![
+                hash.multipliers().iter().map(|&m| m as u64).collect(),
+                table.heads.iter().map(|&(_, n)| n).collect(),
+                table.heads.iter().map(|&(first, _)| first).collect(),
+            ];
+            for part in 0..2 {
+                words.push(table.shards.iter().map(|shard| address(&shard[part])).collect::<Result<_>>()?);
+            }
+            let bytes: Vec<u8> = words.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+            let tables = s.memcpy_stod(&bytes)?;
+            let base = tables.device_ptr(s).0;
+            let mut at = base;
+            let mut span = |n: usize| {
+                let span = Span { ptr: at, bytes: n as u64 * 8 };
+                at += span.bytes;
+                span
+            };
+            let [multipliers, sizes, offsets, shard_weights, shard_scales] = [0, 1, 2, 3, 4].map(|i| span(words[i].len()));
+            let history = self.buffers.embed()?.history;
+            // Only once the tables are on the device: a failure leaves the runner gathering on the host.
+            s.synchronize()?;
+            self.device_rows = Some((PleRowTables { history, multipliers, sizes, offsets, shard_weights, shard_scales }, tables));
+            Ok(())
+        }
+
+        /// Whether chunks copy their PLE rows on the device ([`ChunkRunner::read_rows_on_device`]).
+        pub fn rows_on_device(&self) -> bool {
+            self.device_rows.is_some()
         }
 
         /// Zeroes the decode memory's state: no position is ingested, and every header field is zero.
@@ -449,7 +511,8 @@ mod device {
 
         /// Ingests a whole prompt from position 0, a planned chunk at a time. `gather` fills the packed
         /// PLE rows of the tokens in a range ([`ChunkRunner::run`]). A chunk's launch returns before the
-        /// GPU is done, so `gather` for the next chunk runs beside it.
+        /// GPU is done, so `gather` for the next chunk runs beside it. After
+        /// [`ChunkRunner::read_rows_on_device`], `gather` is never called.
         ///
         /// # Safety
         ///
@@ -482,11 +545,14 @@ mod device {
             mut after: impl FnMut(&Self, Range<usize>) -> Result<()>,
         ) -> Result<()> {
             let chunks = chunks(prompt.len(), self.buffers.chunk.tokens() as usize)?;
-            let row = packed_row_bytes(self.buffers.program)?;
+            // With the rows on the device, a chunk takes none from the host.
+            let row = if self.rows_on_device() { 0 } else { packed_row_bytes(self.buffers.program)? };
             let mut rows = vec![0; chunks[0].len() * row];
             for chunk in chunks {
                 let rows = &mut rows[..chunk.len() * row];
-                gather(chunk.clone(), rows)?;
+                if row > 0 {
+                    gather(chunk.clone(), rows)?;
+                }
                 // SAFETY: the caller's, and the chunks before this one left the state of `chunk.start` positions.
                 unsafe { self.run(&prompt[chunk.clone()], u32::try_from(chunk.start)?, rows, chunk.end == prompt.len())? };
                 after(self, chunk)?;
@@ -664,8 +730,8 @@ mod device {
             let count = u32::try_from(tokens.len())?;
             ensure!((1..=chunk.tokens()).contains(&count), "a chunk of {count} tokens is not in 1..={}", chunk.tokens());
             ensure!(tokens.iter().all(|&t| t < program.plan.model.vocab), "a token is past the vocabulary of {}", program.plan.model.vocab);
-            let need = tokens.len() * packed_row_bytes(program)?;
-            ensure!(rows.len() == need, "{count} tokens need {need} bytes of packed PLE rows, got {}", rows.len());
+            let need = if self.rows_on_device() { 0 } else { tokens.len() * packed_row_bytes(program)? };
+            ensure!(rows.len() == need, "{count} tokens need {need} bytes of packed PLE rows from the host, got {}", rows.len());
             Ok(count)
         }
 
@@ -699,7 +765,9 @@ mod device {
             // SAFETY: both ranges hold the longest chunk's.
             unsafe {
                 self.upload(ids.ptr, tokens)?;
-                self.upload(self.packed().ptr, rows)?;
+                if !rows.is_empty() {
+                    self.upload(self.packed().ptr, rows)?;
+                }
             }
             self.engine.stream().synchronize().context("copying a prompt chunk to the device")
         }
@@ -716,6 +784,11 @@ mod device {
                     Stage::MixFinal | Stage::Head => {}
                     Stage::Embed => unsafe { self.input.embed(&self.buffers.embed()?, start, count)? },
                     Stage::Ple { .. } => {
+                        if let Some((tables, _)) = &self.device_rows {
+                            // SAFETY: the tables name the resident table (`read_rows_on_device`), and the
+                            // embedding, queued before, wrote the chunk's ids into the history.
+                            unsafe { self.input.rows(tables, packed, start, count)? }
+                        }
                         let (w, x) = self.buffers.ple(stage, packed)?;
                         unsafe { self.input.ple(&w, &x, start, count)? }
                     }

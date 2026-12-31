@@ -329,7 +329,9 @@ enum Cmd {
         /// have the copy]
         #[arg(long, value_enum, value_name = "on|off")]
         mtp_draft_head: Option<Switch>,
-        /// Flash Next: where the PLE n-gram table lives [default: resident with --mtp, else disk]
+        /// Flash Next: where the PLE n-gram table lives [default: resident with --mtp, else disk].
+        /// Resident, it takes about 29 GB more GPU memory and prompt chunks copy their PLE rows on the
+        /// GPU instead of reading them from the checkpoint files
         #[arg(long, value_enum)]
         ple: Option<PleArg>,
     },
@@ -469,6 +471,7 @@ fn speculate_flash_next(
 fn generate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
     tokenizer: Option<&std::path::Path>, bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    ple: sparkforge::load_plan::PleMode,
 ) -> Result<()> {
     use sparkforge::engine::{binding::Buffer, chunk::ChunkRunner, graph::DecodeGraph, memory::DecodeMemory,
         ple::PleHash, prefill::{ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram};
@@ -503,8 +506,10 @@ fn generate_flash_next(
             chunk.tokens(), mib(chunk.values().bytes()), mib(chunk.moe_scratch()));
         Some(chunk)
     };
-    let threads = if chunk.is_some() { PleReader::CHUNK_THREADS } else { 1 };
-    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, capacity, 1, chunk)?;
+    // Resident, prompt chunks copy their rows on the device and only decode steps read them on the
+    // host, one token at a time (SHA-1458).
+    let threads = if chunk.is_some() && ple == PleMode::Disk { PleReader::CHUNK_THREADS } else { 1 };
+    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, ple, capacity, 1, chunk)?;
     let table = &memory.weights().ple_table;
     let hash = PleHash::new(spec, checkpoint, table)?;
     let mut reader = PleReader::with_threads(PleReader::MAX_DEPTH, threads)?;
@@ -533,7 +538,16 @@ fn generate_flash_next(
         Ok(vec![("temperature", f64::from(sampling.temperature).to_le_bytes().to_vec()), ("seed", seed.to_le_bytes().to_vec()),
             ("sample_start", u32::try_from(len - 1)?.to_le_bytes().to_vec())])
     };
-    let admission = memory.admit()?;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let where_ple = match ple {
+        PleMode::Resident => format!("resident ({:.2} GiB of the weights)",
+            gib(memory.weights().buffers.iter().filter(|b| b.group == "ple_table").map(|b| b.bytes).sum())),
+        PleMode::Disk => "on disk".to_string(),
+    };
+    // Before the CUDA context and any copy, so a resident table that does not fit costs nothing.
+    let admission = memory.admit().with_context(|| format!("{:.2} GiB of weights with the PLE table {where_ple} plus {:.2} GiB of buffers do not fit{}",
+        gib(memory.weights().bytes), gib(memory.total_bytes() - memory.weights().bytes),
+        if ple == PleMode::Resident { "; --ple disk leaves the table on disk" } else { "" }))?;
     let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
     // SAFETY: everything below runs on the engine's one new stream. cudarc's events would be recorded
     // inside the prompt chunks' graphs.
@@ -542,8 +556,10 @@ fn generate_flash_next(
     let stream = engine.stream().clone();
     let device = memory.allocate(&stream, checkpoint, &admission)?;
     // Startup cost, which SHA-1269's page-cache advice trades against the driver's allocations.
-    println!("load: checkpoint opened in {open_secs:.1} s, weights copied in {:.1} s and read back in {:.1} s",
+    println!("load: checkpoint opened in {open_secs:.1} s, weights copied in {:.1} s and read back in {:.1} s; PLE table {where_ple}",
         device.weights.load_secs, device.weights.verify_secs);
+    println!("MemAvailable: {:.1} GiB before the copy, {} with the weights resident", gib(device.weights.mem_available_before),
+        device.weights.mem_available_after.map_or("unknown".into(), |a| format!("{:.1} GiB", gib(a))));
     // The binder and arena use the same manifest, exact checkpoint, and address layout.
     let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device, pdl)? };
     println!("PDL: {} of {} launches behind programmatic edges", graph.programmatic_edges(), bound.launches.len());
@@ -570,9 +586,21 @@ fn generate_flash_next(
     let first = if let Some(chunk) = memory.chunk() {
         let t = std::time::Instant::now();
         let mut runner = ChunkRunner::new(&engine, &manifest, &program, &bound, &memory, graph.device(), chunk)?;
+        if ple == PleMode::Resident {
+            runner.read_rows_on_device(&memory, graph.device(), &hash)?;
+        }
         engine.stream().synchronize()?;
         drop(admission);
-        println!("load: prompt chunk memory and shared-expert copies in {:.1} s", t.elapsed().as_secs_f64());
+        println!("load: prompt chunk memory and shared-expert copies in {:.1} s; MemAvailable {}", t.elapsed().as_secs_f64(),
+            sparkforge::weights::mem_available().map_or("unknown".into(), |a| format!("{:.1} GiB", gib(a))));
+        // What the PLE part of a time to first token is.
+        let on_device = runner.rows_on_device();
+        // Resident, the rows are copied on the GPU inside the chunks, so no separate time is measured for them.
+        let rows_part = |read: f64, cache: &str| if on_device {
+            "PLE rows copied on the GPU inside the chunk time".to_string()
+        } else {
+            format!("{:.1} ms reading PLE rows{cache}", read * 1e3)
+        };
         let mut ids = Vec::new();
         // One prompt from an empty state: its first output token, the time to it and the part of that
         // spent reading PLE rows. The reads of chunks after the first run beside the GPU.
@@ -599,8 +627,8 @@ fn generate_flash_next(
         let tokens = chunk.tokens();
         // Before the benchmark, so that this read of its PLE rows is as cold as the page cache is.
         let mut result = ingest(prompt)?;
-        println!("Flash Next: {:.1} ms to first token ({} prompt tokens in chunks of up to {tokens}, {:.0} tok/s; {:.1} ms reading PLE rows)",
-            result.1 * 1e3, prompt.len(), prompt.len() as f64 / result.1, result.2 * 1e3);
+        println!("Flash Next: {:.1} ms to first token ({} prompt tokens in chunks of up to {tokens}, {:.0} tok/s; PLE table {where_ple}; {})",
+            result.1 * 1e3, prompt.len(), prompt.len() as f64 / result.1, rows_part(result.2, ""));
         for &l in bench_prefill {
             let repeated: Vec<u32> = prompt.iter().copied().cycle().take(l).collect();
             ingest(&repeated)?;
@@ -609,8 +637,8 @@ fn generate_flash_next(
                 let (_, s, r) = ingest(&repeated)?;
                 (secs, read) = (secs + s / BENCH_PREFILLS as f64, read + r / BENCH_PREFILLS as f64);
             }
-            println!("prefill {l} tokens: {:.1} ms to the first token, {:.0} tok/s ({:.1} ms reading PLE rows from the page cache; chunks of up to {tokens}, mean of {BENCH_PREFILLS} after a warm-up)",
-                secs * 1e3, l as f64 / secs, read * 1e3);
+            println!("prefill {l} tokens: {:.1} ms to the first token, {:.0} tok/s (PLE table {where_ple}; {}; chunks of up to {tokens}, mean of {BENCH_PREFILLS} after a warm-up)",
+                secs * 1e3, l as f64 / secs, rows_part(read, " from the page cache"));
         }
         if !bench_prefill.is_empty() {
             // Decode continues from the prompt's own state.
@@ -767,8 +795,9 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or context sweeps");
         let open_secs = opened.elapsed().as_secs_f64();
-        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, hc_exact, cuda_include, sampling, pdl, storage);
+        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, hc_exact, cuda_include, sampling, pdl, storage, speculate.ple);
     }
+    anyhow::ensure!(speculate.ple == sparkforge::load_plan::PleMode::Disk, "--ple resident applies to Flash Next checkpoints, which have a PLE table");
     anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
     anyhow::ensure!(!token_by_token, "--token-by-token applies to Flash Next prompts");
     anyhow::ensure!(!hc_exact, "--hc-exact applies to Flash Next prompts");
@@ -1447,7 +1476,7 @@ fn main() -> Result<()> {
             let ple = sparkforge::speculation::ple_mode(mtp, ple.map(|p| match p {
                 PleArg::Disk => sparkforge::load_plan::PleMode::Disk,
                 PleArg::Resident => sparkforge::load_plan::PleMode::Resident,
-            }))?;
+            }));
             let on = |s: Option<Switch>| s.map(|s| matches!(s, Switch::On));
             let spec = Speculate { mtp, index_share: on(mtp_index_share), draft_head: on(mtp_draft_head), ple };
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_exact, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
