@@ -14,10 +14,10 @@
 //!   caches start as NaN, so a position outside the window that is written shows.
 use super::drafter::SCORE_ROUNDING;
 use super::speculate::{plain_on, plain_on_watched, plain_watched, STEPS};
-use super::Row;
+use super::{Row, TOL};
 use crate::codegen::Generated;
 use crate::drafter::pass::{Launch, Memory, Pass};
-use crate::drafter::reference::{misselected, scores, Weights};
+use crate::drafter::reference::{misprojected, misselected, scores, Weights};
 use crate::drafter::{plan::DrafterPlan, weights::DrafterCheckpoint, BlockShape};
 use crate::engine::block_drafter::{self as block, chunked_check_tokens, context_position, round_check_bytes, window_part, Drafter, Prompted};
 use crate::engine::graph::{DecodeGraph, Part};
@@ -415,20 +415,21 @@ pub struct Recorded {
 
 /// Decodes `steps` greedy tokens after each of `prompts` with plain decode, over one load of both models ([`each_prompt`]), and
 /// runs the drafter's block from every pending token (OpenSpec change `record-draft-scores`). The scores are the CPU
-/// reference's from the candidates, logits and hidden states the block left on the device, and each draft must be the
-/// choice they give. Every step's context goes to the drafter's cache, as after a round.
+/// reference's from the candidates, logits and hidden states the block left on the device. Each draft must be the choice they
+/// give, and each hidden row the projection of its own position's row of the block's output. Every step's context goes to the drafter's cache, as after a round.
 pub fn record_scores(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, mut each: impl FnMut(usize, Recorded) -> Result<()>) -> Result<()> {
     let spec = &m.drafter_plan.spec;
-    let tables = |name: &str| ["predecessors", "successors"].contains(&name);
+    let tables = |name: &str| ["predecessors", "successors", "selector_hidden"].contains(&name);
     let beside = m.drafter.layout.iter().filter(|p| tables(&p.name)).map(|p| p.bytes()).sum();
     let mut weights = None;
     each_prompt(m, prompts, steps, chunks_from, |_| beside, |i, graph, l, prompted| {
         if weights.is_none() { weights = Some(Weights::read_only(m.drafter, tables)?); }
         let weights = weights.as_ref().context("just read")?;
-        let (before, after) = (weights.get("predecessors")?, weights.get("successors")?);
+        let (before, after, projection) = (weights.get("predecessors")?, weights.get("successors")?, weights.get("selector_hidden")?);
         let (s, block, context, n) = (graph.stream().clone(), l.drafter.draft()?, l.drafter.step_context_as_a_round()?, prompts[i].len());
-        let (count, k) = (m.shape.drafts as usize, spec.top_k as usize);
+        let (count, k, h) = (m.shape.drafts as usize, spec.top_k as usize, spec.hidden as usize);
         let held = |name: &str, len: usize| -> Result<Vec<u8>> { Ok(read(&s, l.drafter.memory().buffers[name])?[..len].to_vec()) };
+        let bf16 = |name: &str, len: usize| -> Result<Vec<u16>> { Ok(held(name, len * 2)?.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect()) };
         let mut blocks = vec![];
         let output = plain_on_watched(graph, l.memory, m.checkpoint, &m.plan.model, prompts[i].iter().copied().chain([prompted.first]).collect(), steps, |graph, pending, pos| {
             if pos > n {
@@ -440,10 +441,14 @@ pub fn record_scores(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_
             unsafe { l.drafter.launch(&s, &block) }.with_context(|| format!("the block at {pos}"))?;
             let (ids, logits) = (words(&held("candidate_ids", count * k * 4)?), words(&held("candidate_logits", count * k * 4)?));
             let candidates: Vec<Vec<(u32, f32)>> = ids.chunks(k).zip(logits.chunks(k)).map(|(i, l)| i.iter().zip(l).map(|(&i, &l)| (i, f32::from_bits(l))).collect()).collect();
-            let hidden: Vec<u16> = held("selector_hidden", count * spec.selector_rank as usize * 2)?.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
+            let hidden = bf16("selector_hidden", count * spec.selector_rank as usize)?;
             let drafts = words(&held("drafts", count * 4)?);
             if let Some(d) = misselected(spec, &candidates, &hidden, before, after, pending, &drafts, SCORE_ROUNDING) {
                 bail!("prompt {i}, position {pos}: draft {} is not the choice its scores give", d + 1);
+            }
+            // The block's first row is the pending token's; draft d comes from row d + 1.
+            if let Some(d) = misprojected(spec, projection, &bf16("normed", (count + 1) * h)?[h..], &hidden, TOL) {
+                bail!("prompt {i}, position {pos}: the scores of draft {} come from another row's hidden states", d + 1);
             }
             let scores = scores(spec, &candidates, &hidden, before, after, pending, &drafts);
             blocks.push(Scored { drafts, agreed: 0, cut: false, scores });

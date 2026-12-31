@@ -171,6 +171,17 @@ pub fn misselected(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u1
     }).or_else(|| (got.len() != candidates.len()).then_some(got.len().min(candidates.len())))
 }
 
+/// The first row of the selector's `hidden` that is not `projection` times the same row of `rows`, the block's normed rows behind the
+/// drafts, within `tol` of the row's largest value. [`misselected`] cannot see a row of another position that leaves the choice as it was.
+pub fn misprojected(s: &DrafterSpec, projection: &[u16], rows: &[u16], hidden: &[u16], tol: f64) -> Option<usize> {
+    let rank = s.selector_rank as usize;
+    assert!(rows.len() / s.hidden as usize * rank == hidden.len(), "not one hidden row per normed row");
+    rows.chunks(s.hidden as usize).zip(hidden.chunks(rank)).position(|(x, got)| {
+        let got: Vec<f32> = got.iter().map(|&v| bf2f(v)).collect();
+        crate::estimate::max_err_scaled(&got, &project(projection, rank, x)) > tol
+    })
+}
+
 /// The drafter's packed weights as BF16 bits, by the names of `weights::layout`.
 pub struct Weights(pub HashMap<String, Vec<u16>>);
 

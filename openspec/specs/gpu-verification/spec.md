@@ -1949,10 +1949,11 @@ selector score at each draft position, highest first. A count that the output's 
 ### Requirement: Recorded scores are the drafter's own
 
 The recorded scores SHALL be computed from the candidates, logits and hidden states that the drafter's kernels left on the device. The recording run SHALL
-fail, naming the position, if a draft is not the choice those scores give, within the tolerance of the drafter's selection check.
+fail, naming the position, if a draft is not the choice those scores give, within the tolerance of the drafter's selection check, or if a draft's hidden states are
+not the selector's projection of that draft's row of the block's output, within 1/64 of the row's largest value.
 
 #### Scenario: A wrong score
-- **WHEN** a recorded score is computed from another position's hidden states
+- **WHEN** a recorded score is computed from another row's hidden states, whether or not the same candidate still scores highest
 - **THEN** the run fails and names the position
 
 ### Requirement: A route chunk of any length is the file's tokens in order, repeated

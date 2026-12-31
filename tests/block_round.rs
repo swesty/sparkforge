@@ -329,7 +329,13 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
 
 /// Saves the real drafter's scores and accepted counts at every output position (OpenSpec change `record-draft-scores`): one JSON
 /// line a prompt, `{"name", "drafts", "block_rows", "recorded"}`, over one load ([`on_the_checkpoints`]). Its times mean nothing.
-/// Run it with `--ignored`.
+/// The records go to standard output, which the test harness hides without `--nocapture`. With that comment's variables set, keep them with
+///
+/// ```sh
+/// cargo test --release --features cuda --test block_round the_checkpoints_draft_scores_on_gb10 -- --ignored --exact --nocapture > scores.log
+/// ```
+///
+/// and read the lines that start with `{`, one for each prompt.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GB10 with nothing else loaded, the target, the drafter and prompts (see the comment)"]
