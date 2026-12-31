@@ -32,6 +32,9 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 | sparkforge, QSA attention rewritten (SHA-915) | 28.8 / 28.7 tok/s | 140 s / – / 1,129 s |
 | sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | – / **2.63 s** / – (prompt chunks, SHA-1361) |
 
+- **Answers can differ from run to run, even at temperature 0.** The default prompt path trades exact repeatability for speed. Pass
+  `--repeatable` to `generate` for the same output every time from the same build, machine, prompt and options. It costs time on the
+  prompt (REPEATABLE_COST) and 1.68 GB of memory; decode speed is the same.
 - **Decode** runs at 31.5–31.8 tok/s at 4K (31.5–31.8 ms a step), 11–12% faster than vLLM without speculation and 26–27%
   behind its production recipe, which uses speculative decoding. The last gain came from storing `lm_head` and the
   HyperConnection down matrices in a lossless 12-bit form: same output tokens, and 6,861 MB read per token in place
@@ -50,7 +53,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
   chunk. A prompt's output can differ from run to run at temperature 0, because the routed experts' rows are added in the order they finish in. On this checkpoint a fixed order gives the same bits in every run,
-  but `down` then takes 21.1 ms a layer at 16K instead of 7.8 (SHA-1477), so it is not the default and `generate` has no option for it.
+  but `down` then takes 21.1 ms a layer at 16K instead of 7.8 (SHA-1477), so it is an option, `--repeatable`, and not the default.
 - **Decode checked against Hugging Face's model code** (SHA-1225, `660cca7`): `sparkforge gate` passes on both prompt sets, 12 prompts
   and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
   Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
@@ -215,7 +218,7 @@ numbers recorded in the PR. CI has no GPU: it runs only
   than `qwen4_exp`; partial rotary on dense models. `--format` overrides the quantization check.
 - Qwen3.8 Flash Next (`qwen4_exp`) has an experimental batch-one text path in `generate`.
   It runs a CUDA graph per token with a disk-backed PLE gather before each replay. Pass
-  `--temperature 0.8 --seed 42` for reproducible sampling, or omit the seed to draw a new one.
+  `--temperature 0.8 --seed 42 --repeatable` for reproducible sampling, or omit the seed to draw a new one.
   The default temperature of 0 selects greedy decoding. Full-checkpoint
   parity and throughput are pending. `weights` checks the checkpoint tensor by tensor, and
   `load-weights` copies its weights into GPU memory.
@@ -226,15 +229,15 @@ numbers recorded in the PR. CI has no GPU: it runs only
   - Greedy output is plain decode's, token for token, from the same prompt state. A GPU test checks this on a small
     random checkpoint; it is opt-in, as the other GPU tests are:
     `SPARKFORGE_TEST_SPECULATE=1 cargo test --release --features cuda --test verify_program a_speculative_run_matches_plain_decode_on_gb10`. Above temperature 0 the drafts are accepted by rejection sampling, and `--seed` makes a run
-    repeatable with `--token-by-token`. Prompt chunks are not bit-repeatable (the MoE down adds rows with atomics),
-    so a chunked run with the same seed can differ at a near tie.
+    repeatable with `--repeatable` or `--token-by-token`. Without either, prompt chunks are not bit-repeatable (the MoE down adds rows
+    with atomics), so a chunked run with the same seed can differ at a near tie.
   - `--mtp-index-share on|off`: whether drafts after the first reuse the first draft's indexer selection. The default
     is the checkpoint's `index_share_for_mtp_iteration`, and on when the checkpoint does not set it, as vLLM serves the
     model.
   - `--mtp-draft-head on|off`: whether drafts are scored with a 4-bit copy of `lm_head`, made while the model loads
     (0.36 GB more GPU memory), instead of the full head. On by default. The full head still checks every draft, so
     from the same prompt state greedy output is the same either way. Prompt chunks, the default, do not repeat that state
-    bit for bit, so two chunked runs can differ at a near tie; use `--token-by-token` to compare the settings exactly.
+    bit for bit, so two chunked runs can differ at a near tie; use `--repeatable` to compare the settings exactly.
     On Flash Next the copy takes 10.4 to 11.8 ms off a round of about 75, with the same acceptance. A model that cannot
     have the copy uses the full head and says why.
   - Speculation needs the PLE table resident in GPU memory (`--ple resident`, the default with `--mtp`). With

@@ -465,7 +465,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   fixed order that rounds at each add, as the atomics do, was not run. The real checkpoint does the same at 100, 1,024 and 16,384 tokens
   (`60dba44`): 27 of 27 repeats differ with atomics, 0 of 27 with a fixed order (sparkforge-probes `SHA-1477-fixed-order-down`:
   `review1-repeats.txt`, `repeats-checkpoint.txt`; the test is `a_chunk_repeats_exactly_if_the_experts_rows_are_added_in_a_fixed_order`).
-  `ChunkRunner::set_combine` picks the order; `generate` always uses atomics.
+  The chunk plan picks the order (`ChunkPlan::with_combine`): atomics, or the fixed order with `generate --repeatable` (SHA-1546).
 
 - `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
   (SHA-757), between the MXFP8 GEMMs of its projections. `prep` appends K and V in FP8 and writes the index queries and the

@@ -34,6 +34,7 @@ pub struct ChunkPlan {
     lowrank_bytes: u64,
     values: Arena,
     moe_scratch: u64,
+    combine: Combine,
     missing: BTreeMap<&'static str, BTreeSet<&'static str>>,
 }
 
@@ -129,8 +130,24 @@ impl ChunkPlan {
             lowrank_bytes: u64::from(tokens) * u64::from(hybrid.hc.lowrank) * 2,
             values: Arena::overlay(&lifetimes)?,
             moe_scratch: moe_prefill::scratch_bytes(layer, grouped, Combine::Atomic),
+            combine: Combine::Atomic,
             missing,
         })
+    }
+
+    /// The same chunks with the routed experts' rows added as `mode` says ([`Combine::Atomic`] unless this is called).
+    /// [`Combine::Ordered`] leaves the same bits in every run, and its F32 rows count in [`ChunkPlan::moe_scratch`].
+    pub fn with_combine(mut self, program: &DecodeProgram<'_>, mode: Combine) -> Result<Self> {
+        let layer = program.plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
+        let grouped = program.plan.moe_prefill.as_ref().context("a prompt chunk needs a grouped MoE prefill plan")?;
+        self.moe_scratch = moe_prefill::scratch_bytes(layer, grouped, mode);
+        self.combine = mode;
+        Ok(self)
+    }
+
+    /// How a [`super::chunk::ChunkRunner`] made for this plan adds the routed experts' rows.
+    pub fn combine(&self) -> Combine {
+        self.combine
     }
 
     /// Tokens in the longest chunk.

@@ -185,7 +185,7 @@ The rest of this section is about the `55547ff` runs and the traces behind them.
   speed to quote, and they used the full head for drafts.
 - **Direct observation:** on the two prose prompts (2.3 tokens a round) `--mtp 4` decoded at 36.2 and 35.4 tok/s at `55547ff`, faster than plain
   decode (31.3). With the full head it was slower (29.8 and 29.7).
-- **Caveat:** chunked prompts are not bit-repeatable (the MoE down adds rows with atomics), so chunked output can differ
+- **Caveat:** chunked prompts are not bit-repeatable without `--repeatable` (the MoE down adds rows with atomics), so chunked output can differ
   from plain decode's at near ties; the token-by-token rows are the exact ones.
 
 ## 2. How the decode step got from 57 ms to 32 ms

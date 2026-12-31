@@ -392,10 +392,13 @@ mod device {
             scratch.routes = Some(DeviceRoutes::empty(s, layer, grouped)?);
             let pre_entry = crate::codegen::hc_down_pre_entry(STREAM_ROWS);
             let pre = generated.kernels.iter().find(|k| k.entry == pre_entry && k.status == "generated").map(|k| (k.grid, k.block));
-            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, combine: Combine::Atomic, rows, pre, _values: values })
+            let mut runner = Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, combine: Combine::Atomic, rows, pre, _values: values };
+            runner.set_combine(chunk.combine())?;
+            Ok(runner)
         }
 
-        /// Chooses how the chunks after this call add the routed experts' rows: [`Combine::Atomic`] unless it is called.
+        /// Chooses how the chunks after this call add the routed experts' rows: as the chunk plan says ([`ChunkPlan::combine`])
+        /// unless it is called.
         /// [`Combine::Ordered`] adds them in the same order in every run, and holds one F32 row per routed row
         /// (1.68 GB for Flash Next at 16K). If it fails, the runner keeps a mode that it has the memory for.
         pub fn set_combine(&mut self, mode: Combine) -> Result<()> {
