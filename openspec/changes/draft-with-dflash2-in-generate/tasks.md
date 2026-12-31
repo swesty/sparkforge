@@ -19,10 +19,10 @@
 
 ## 4. Measurement
 
-- [ ] 4.1 Greedy output equal to plain decode's on the fleet prompts, `--token-by-token`
-- [ ] 4.2 Accepted tokens per round against vLLM's on the same prompts
+- [x] 4.1 Greedy output equal to plain decode's on the fleet prompts, `--token-by-token`
+- [x] 4.2 Accepted tokens per round against vLLM's on the same prompts
 - [ ] 4.3 Compare 8-row blocks with k + 1 rows, pick the best count, and compare plain, MTP and DFlash2 on code, arithmetic and prose at short and long contexts
 
 ## 5. Documents
 
-- [ ] 5.1 Update README, `docs/performance.md`, `docs/kernels.md` and the playbooks; verify `cargo test --test knowledge`
+- [x] 5.1 Update README, `docs/performance.md`, `docs/kernels.md` and the playbooks; verify `cargo test --test knowledge`
