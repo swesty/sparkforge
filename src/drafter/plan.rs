@@ -178,6 +178,16 @@ fn buffers(s: &DrafterSpec, ring: u32, attn: &DrafterAttnPlan) -> Vec<Buffer> {
 }
 
 impl DrafterPlan {
+    /// The most positions one context appends.
+    pub fn longest_context(&self) -> u32 { self.spec.window.min(self.max_pos) }
+
+    /// Where a check puts a block that follows a context of `before` positions: past the first wrap of the ring, with
+    /// a whole window on both sides, as far as the model has positions. `before` is at most a block, and both fit
+    /// in any plan with two blocks of positions.
+    pub fn check_start(&self, before: u32) -> u32 {
+        (2 * self.ring).max(5000).min(self.max_pos - self.longest_context()).max(before)
+    }
+
     /// Plans `spec` for the target model planned in `target`, on the same GPU.
     pub fn new(spec: &DrafterSpec, target: &Plan) -> Result<Self> {
         spec.check_target(&target.model)?;

@@ -240,6 +240,25 @@ fn a_window_of_one_block_is_planned() {
     assert_eq!((p.ring, p.buffer("rotary")), (24, Some(8 * 128 * 2)));
 }
 
+/// A check's context and block both lie inside the model, however few positions it has beyond the window.
+#[test]
+fn checked_rounds_fit_the_positions() {
+    let target = target(TARGET, Bf16Storage::Auto);
+    for (window, max_pos) in [(8, 16), (8, 17), (8, 262_144), (2048, 16), (2048, 2048), (2048, 2049), (2048, 4100), (2048, 262_144)] {
+        let mut c = config();
+        (c["sliding_window"], c["max_position_embeddings"]) = (json!(window), json!(max_pos));
+        let p = DrafterPlan::new(&DrafterSpec::from_json(&c.to_string()).unwrap(), &target).unwrap();
+        assert_eq!(p.max_pos, max_pos);
+        assert!(p.check_start(0) + p.longest_context() <= max_pos);
+        for rows in 2..=8 {
+            let start = p.check_start(rows);
+            assert!(rows <= start && start + rows <= max_pos, "{rows} rows at {start}, window {window}, {max_pos} positions");
+        }
+    }
+    let p = DrafterPlan::new(&spec(), &target).unwrap();
+    assert_eq!(p.check_start(8), 5000, "past the first wrap when there is room");
+}
+
 /// With the shortest window accepted, the last row of a full block still sees the first.
 #[test]
 fn the_anchor_reaches_the_last_of_eight_rows() {
@@ -447,6 +466,10 @@ fn a_close_choice_excuses_only_the_other_close_candidate() {
     assert_eq!(wrong(&[20, 11]), Some(0), "not a candidate");
     assert_eq!(wrong(&[u32::MAX, 11]), Some(0), "never written");
     assert_eq!(wrong(&[4]), Some(1), "a missing draft");
+    // Of two equal scores just below the best, only the lower id can have won.
+    let near = [vec![(4, 2.0), (7, 1.99995), (9, 1.99995)]];
+    let after = |got| dref::misselected(&s, &near, &[0; 16], &a, &b, 0, &[got], 1e-4);
+    assert_eq!((after(4), after(7), after(9)), (None, None, Some(0)));
     // Scores that are exactly equal leave no choice.
     let tied = [vec![(9, 1.0), (4, 1.0)]];
     let wrong = |got| dref::misselected(&s, &tied, &[0; 16], &a, &b, 0, &[got], 1e-4);

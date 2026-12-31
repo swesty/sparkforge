@@ -145,15 +145,15 @@ fn ranked(s: &DrafterSpec, row: &[(u32, f32)], hidden: &[u16], predecessors: &[u
 }
 
 /// The first of the drafts `got` that no selector whose scores are within `tol` of these could have chosen, each
-/// scored after the draft that `got` holds before it. Exactly equal scores leave no choice: the lowest id.
+/// scored after the draft that `got` holds before it. A candidate never beats a lower id with exactly its score.
 #[allow(clippy::too_many_arguments)]
 pub fn misselected(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32], tol: f64) -> Option<usize> {
     let mut before = anchor;
     candidates.iter().zip(hidden.chunks(s.selector_rank as usize)).enumerate().find_map(|(d, (row, h))| {
         let scored = ranked(s, row, h, predecessors, successors, before);
         let (best, top) = scored[0];
-        let score = got.get(d).and_then(|g| scored.iter().find(|c| c.0 == *g)).map(|c| c.1);
-        let fits = score.is_some_and(|v| got[d] == best || (v < top && top - v <= tol));
+        let fits = got.get(d).and_then(|g| scored.iter().find(|c| c.0 == *g))
+            .is_some_and(|&(id, v)| id == best || (top - v <= tol && scored.iter().all(|c| c.1 != v || c.0 >= id)));
         before = *got.get(d)?;
         (!fits).then_some(d)
     }).or_else(|| (got.len() < candidates.len()).then_some(got.len()))

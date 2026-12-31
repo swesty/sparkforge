@@ -27,8 +27,6 @@ use std::sync::Arc;
 const NAN: u16 = 0x7fc0;
 /// Selector scores this close may rank either way in the kernel's f32.
 const SCORE_ROUNDING: f64 = 1e-4;
-/// Where most blocks start, if the ring has wrapped by then and the positions reach that far ([`far`]).
-const POSITION: u32 = 5000;
 /// Rows before and after the token tables that no kernel may read.
 const GUARD: usize = 1;
 /// Overlapped passes compared at each block size: a kernel that reads too early does so only on some runs.
@@ -83,13 +81,6 @@ fn halves(b: &[u8]) -> Vec<u16> { b.chunks_exact(2).map(|b| u16::from_le_bytes([
 fn in_place(step: Step, buffer: &str) -> bool {
     matches!((step, buffer), (Step::Tap, "taps") | (_, "k_cache" | "v_cache") | (Step::BlockAppend(_), "qkv") | (Step::ConvOut(..), "residual"))
 }
-
-/// The most positions one context of `p` appends.
-fn longest(p: &DrafterPlan) -> u32 { p.spec.window.min(p.max_pos) }
-
-/// A position past the first wrap of the ring with a whole window before it and one after it, as far as the
-/// model has positions.
-fn far(p: &DrafterPlan) -> u32 { POSITION.max(2 * p.ring).min(p.max_pos - longest(p)) }
 
 /// A drafter with random weights on the device, its host copy, and the target's `lm_head` and embedding.
 struct Bench<'a> {
@@ -233,7 +224,7 @@ impl<'a> Bench<'a> {
         }
         let memory = Memory { weights: spans, buffers: buffers.iter().map(|(n, b)| (*n, span(&s, b))).collect(), embedding: inside(&s, &table, guard * h * 2), head: head_spans, head_scratch };
         let pass = Pass::new(plan, g, tg, memory)?;
-        Ok(Self { plan, s, engine, target, pass, weights, head, anchor: 0, embedded: [vec![], vec![]], tables: [table, predecessors], position: far(plan), buffers, _held: held, worst: vec![] })
+        Ok(Self { plan, s, engine, target, pass, weights, head, anchor: 0, embedded: [vec![], vec![]], tables: [table, predecessors], position: plan.check_start(0), buffers, _held: held, worst: vec![] })
     }
 
     fn set_anchor(&mut self, anchor: u32) -> Result<()> {
@@ -545,7 +536,7 @@ impl<'a> Bench<'a> {
     /// no such prompt: its GEMMs only run a context of one position.
     fn prompt(&mut self, rng: &mut Rng) -> Result<()> {
         let s = self.spec();
-        let (start, step, len) = (self.position, MAX_BLOCK_ROWS, longest(self.plan));
+        let (start, step, len) = (self.position, MAX_BLOCK_ROWS, self.plan.longest_context());
         if len <= step { return Ok(()); }
         let taps = self.context(rng, len, start)?;
         let whole = [self.read("k_cache")?, self.read("v_cache")?];
@@ -627,7 +618,7 @@ impl<'a> Bench<'a> {
         let s = self.spec();
         let taps = rng.bf16((rows * s.tap_width()) as usize);
         self.set("taps", &taps)?;
-        let start = self.position;
+        let start = self.plan.check_start(rows);
         self.fill_cache(rng, 0..s.layers, 0..start, start)?;
         self.at("context_position", start - rows)?;
         self.at("position", start)?;
@@ -759,12 +750,13 @@ impl<'a> Bench<'a> {
 
 /// Every check, then with `--bench` the times. `target` and `tg` are the target model's module, for its `lm_head`.
 pub fn run(plan: &DrafterPlan, g: &Generated, engine: &Engine, p: &Plan, tg: &Generated, target: &Engine, o: &Opts) -> Result<Vec<Row>> {
+    ensure!(plan.max_pos >= 2 * MAX_BLOCK_ROWS, "the drafter's checks need {} positions, a context and a block of {MAX_BLOCK_ROWS} rows; the models have {}", 2 * MAX_BLOCK_ROWS, plan.max_pos);
     // One stream, no cross-stream hazards.
     unsafe { engine.ctx().disable_event_tracking() };
     let mut rng = Rng(o.seed | 1);
     let mut b = Bench::random(plan, g, engine, p, tg, target, &mut rng)?;
     let rng = &mut rng;
-    let (longest, start) = (longest(plan), b.position);
+    let (longest, start) = (plan.longest_context(), b.position);
     for rows in [1, MAX_BLOCK_ROWS, longest] { b.taps(rng, rows)?; }
     // From just before the ring wraps, if the model has positions there.
     let some = longest.min(100);
@@ -910,7 +902,7 @@ impl Bench<'_> {
     fn times(&mut self, rng: &mut Rng, ev: &Evictor, g: &Generated, tg: &Generated, cuda_include: &str) -> Result<Vec<Row>> {
         let mut out = vec![];
         let s = self.spec();
-        let (start, len) = (self.position, longest(self.plan));
+        let (start, len) = (self.position, self.plan.longest_context());
         self.fill_cache(rng, 0..s.layers, 0..start, start)?;
         self.at("position", start)?;
         self.at("context_position", start)?;
