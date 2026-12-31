@@ -243,6 +243,14 @@ impl Ctx<'_> {
     /// The layer call on `e`'s kernels for `l`; with `routes`, the replayed route tables and (with
     /// `--bench`) the bench as well.
     fn layer_suite(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, sk: &mp::SharedKernels, routes: bool) -> Result<()> {
+        // The route files first, so a malformed one fails before the random experts are built
+        // (codex-review fp:5c9bf3497da3). One read for both phases (codex-review fp:7a8c23bab7ea,
+        // fp:16557e21750a): the bench times the routes the table check replayed, not the files as
+        // they are by then.
+        let replayed = match (routes, self.o.moe_routes.clone()) {
+            (true, Some(dir)) => Some(mp::read_route_dir(&dir, self.p.model.layers, g.experts, g.topk)?),
+            _ => None,
+        };
         let random = RandomLayer::generate(&mut self.rng, l, g, self.o.seed)?;
         let dev = DeviceLayer::upload(e, &random)?;
         let mut scratch = mp::MoePrefillScratch::new(e.stream(), l, g, true)?;
@@ -250,11 +258,8 @@ impl Ctx<'_> {
         if !routes {
             return Ok(());
         }
-        match self.o.moe_routes.clone() {
-            Some(dir) => {
-                // One read for both phases (codex-review fp:7a8c23bab7ea, fp:16557e21750a): the bench
-                // times the routes the table check replayed, not the files as they are by then.
-                let routes = mp::read_route_dir(&dir, self.p.model.layers, g.experts, g.topk)?;
+        match replayed {
+            Some(routes) => {
                 self.replayed_tables(e, l, g, &routes, &mut scratch).context("replayed route tables")?;
                 if self.o.bench {
                     self.layer_bench(e, l, g, sk, &random, &dev, &mut scratch, &routes, check_err).context("MoE prefill bench")?;
@@ -704,7 +709,7 @@ impl Ctx<'_> {
             let host = RouteTable::build(&ids, &w, t, g.topk, g.experts, g.bm)?;
             chunks.push((*layer, ids, w, host));
         }
-        let copies = chunks.iter().map(|c| mp::bench_stage_copies(c.3.touched(), g.hidden, g.inter, l2)).max().unwrap_or(1);
+        let copies = chunks.iter().map(|c| mp::bench_stage_copies(g, c.3.touched(), l2)).max().unwrap_or(1);
         let [guw, gus, dnw, dns] = &r.packed;
         let need = (copies as u64 - 1) * [guw, gus, dnw, dns].iter().map(|b| b.len() as u64).sum::<u64>();
         let (free, _) = cudarc::driver::result::mem_get_info()?;

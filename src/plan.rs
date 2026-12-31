@@ -717,6 +717,11 @@ impl MoePrefillPlan {
         [if self.down_stationary { self.bm / MOE_PREFILL_DOWN_ROWS } else { self.down_group }, tiles, 1]
     }
 
+    /// The `down` stage's launches: one per N group of [`MoePrefillPlan::down_group`] 128-column N-tiles.
+    pub fn down_groups(&self) -> u32 {
+        self.hidden / MOE_PREFILL_BN / self.down_group
+    }
+
     /// Rows of one `gemm_moe_down_fp4*` block.
     pub fn down_rows(&self) -> u32 {
         if self.down_stationary { MOE_PREFILL_DOWN_ROWS } else { self.bm }

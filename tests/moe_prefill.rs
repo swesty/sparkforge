@@ -712,12 +712,12 @@ fn route_bytes(tokens: u32, k: u32, ids: &[i32], weights: &[f32]) -> Vec<u8> {
 #[test]
 fn a_route_file_round_trips_and_chunks_repeat_its_first_tokens() {
     // 3 tokens of 2 experts.
-    let ids = [5, 1, 0, 7, 2, 2];
+    let ids = [5, 1, 0, 7, 2, 3];
     let w = [0.5f32, 0.25, 0.75, 0.125, 1.0, 0.0625];
     let r = parse_routes(&route_bytes(3, 2, &ids, &w), 8).unwrap();
     assert_eq!((r.tokens, r.k, r.ids.as_slice(), r.weights.as_slice()), (3, 2, &ids[..], &w[..]));
     let (ci, cw, repeated) = r.chunk(5);
-    assert_eq!(ci, [5, 1, 0, 7, 2, 2, 5, 1, 0, 7]);
+    assert_eq!(ci, [5, 1, 0, 7, 2, 3, 5, 1, 0, 7]);
     assert_eq!((cw[6], cw[9], repeated), (0.5, 0.125, 2));
     let (ci, _, repeated) = r.chunk(2);
     assert_eq!((ci, repeated), (vec![5, 1, 0, 7], 0));
@@ -988,24 +988,6 @@ fn a_block_scale_two_e4m3_codes_from_the_reference_fails_at_an_exponent_boundary
 }
 
 #[test]
-fn bench_copies_cover_three_l2_for_every_timed_stage_with_ten_experts() {
-    use sparkforge::moe_prefill::{bench_copies, bench_stage_copies, down_expert_bytes, expert_bytes};
-    let (h, i, l2) = (2560, 640, 24u64 << 20);
-    // The review's case: every token on the same ten experts. down reads 9,216,000 bytes a launch,
-    // gate_up twice that, the whole layer three times.
-    let down = 10 * down_expert_bytes(h, i);
-    assert_eq!((down, 3 * down), (9_216_000, 10 * expert_bytes(h, i)));
-    let copies = bench_stage_copies(10, h, i, l2);
-    assert_eq!(copies, 9);
-    for (stage, bytes) in [("down", down), ("gate_up", 2 * down), ("layer", 3 * down)] {
-        assert!(copies as u64 * bytes >= 3 * l2, "{stage}: {copies} x {bytes} B");
-        assert!(bench_copies(bytes, l2) <= copies, "{stage}");
-    }
-    // A real chunk's hundreds of experts need one copy.
-    assert_eq!(bench_stage_copies(436, h, i, l2), 1);
-}
-
-#[test]
 fn a_route_header_whose_length_overflows_is_an_error_not_a_panic() {
     // The review's case: 2^31 tokens of 2^30 slots in an 8-byte file.
     let mut b = (1u32 << 31).to_le_bytes().to_vec();
@@ -1221,21 +1203,156 @@ fn the_atomic_check_covers_every_token_and_column_and_names_the_worst_token() {
     assert!(atomic_worst(&table, h, &seed, &ordered, &right, &rows[h..]).is_err());
 }
 
+// ---- SHA-1316: grouped NVFP4 prefill hardening (codex-review follow-ups from PRs #155 and #156) ----
+
+/// fp:6620304c087c: only 0x48..=0xbe come from a normal E4M3 scale; 0xbf would become E4M3's NaN.
 #[test]
-fn bench_copies_count_the_bytes_between_two_reads_of_one_expert() {
-    use sparkforge::moe_prefill::{bench_stage_copies, down_expert_bytes};
-    let (h, i, l2) = (2560, 640, 24u64 << 20);
-    let e = down_expert_bytes(h, i);
-    assert_eq!((e, 82 * e), (921_600, 75_571_200));
-    // The review's case: 82 experts are over 3 x L2 a launch, but one copy leaves only 81 between
-    // two reads of an expert.
-    assert!(82 * e > 3 * l2 && 81 * e < 3 * l2);
-    assert_eq!(bench_stage_copies(82, h, i, l2), 2);
-    assert_eq!(bench_stage_copies(83, h, i, l2), 1);
-    // For every count up to a real chunk's, c copies leave at least 3 x L2 between two reads.
-    for touched in 1..=512usize {
-        let c = bench_stage_copies(touched, h, i, l2) as u64;
-        assert!(c * touched as u64 * e - e >= 3 * l2, "{touched} experts, {c} copies");
-        assert!(c == 1 || (c - 1) * touched as u64 * e - e < 3 * l2, "{touched} experts: {c} is not the least");
+fn only_s0e5m3_bytes_of_normal_e4m3_scales_count_as_normal() {
+    use sparkforge::repack::s0e5m3_is_normal;
+    for b in 0..=255u8 {
+        assert_eq!(s0e5m3_is_normal(b), (0x48..=0xbe).contains(&b), "{b:#04x}");
     }
+    let p = grouped(4096);
+    for (i, what) in [(1, "gate_up.scale"), (3, "down.scale")] {
+        for bad in [0xbfu8, 0xff] {
+            let mut f = fakes(&p);
+            let mut d = vec![0x78u8; f[i].bytes];
+            d[7] = bad;
+            f[i].data = Some(d);
+            let e = layer_refusal(&p, &f);
+            assert!(e.contains(LAYER) && e.contains(&format!("1 {what} bytes are")), "{bad:#04x}: {e}");
+        }
+    }
+}
+
+/// fp:5c9bf3497da3: a token naming one expert twice, or a routing weight that is not finite,
+/// fails when the file is parsed, before any expert weights are generated, wherever it is.
+#[test]
+fn a_route_file_with_a_repeated_expert_or_a_non_finite_weight_is_refused_when_parsed() {
+    let (tokens, k) = (5000u32, 2u32);
+    let ids: Vec<i32> = (0..tokens as usize * 2).map(|i| (i % 8) as i32).collect();
+    let w = vec![0.5f32; ids.len()];
+    parse_routes(&route_bytes(tokens, k, &ids, &w), 8).unwrap();
+    // Token 0, the first chunk's first token, and token 4,500, past a 4,096-token chunk.
+    for t in [0usize, 4500] {
+        let mut bad = ids.clone();
+        bad[2 * t + 1] = bad[2 * t];
+        let e = format!("{:#}", parse_routes(&route_bytes(tokens, k, &bad, &w), 8).unwrap_err());
+        assert!(e.contains(&format!("token {t}: expert id {} is in slots 0 and 1", bad[2 * t])), "{e}");
+    }
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bad = w.clone();
+        bad[2 * 4500 + 1] = v;
+        let e = format!("{:#}", parse_routes(&route_bytes(tokens, k, &ids, &bad), 8).unwrap_err());
+        assert!(e.contains("token 4500, slot 1: routing weight") && e.contains("is not finite"), "{e}");
+    }
+}
+
+/// fp:fa216e44fe37: a chunk of T tokens is the file's first T tokens, its first tokens repeated
+/// after its last until there are T, whatever the file's length.
+#[test]
+fn chunks_of_a_route_file_shorter_or_longer_than_the_chunk_are_defined() {
+    let k = 1u32;
+    let file = |tokens: u32| {
+        let ids: Vec<i32> = (0..tokens as i32).map(|t| t % 512).collect();
+        parse_routes(&route_bytes(tokens, k, &ids, &vec![1.0; tokens as usize]), 512).unwrap()
+    };
+    // 4,095 tokens: the 4K chunk is all of them and token 0 again.
+    let (ids, _, repeated) = file(4095).chunk(4096);
+    assert_eq!((ids.len(), ids[4094], ids[4095], repeated), (4096, 4094 % 512, 0, 1));
+    // 16,385 tokens: the 16K chunk is the first 16,384, as the 4K chunk is the first 4,096.
+    let r = file(16_385);
+    let (ids, _, repeated) = r.chunk(16_384);
+    assert_eq!((ids.len(), ids[16_383], repeated), (16_384, 16_383 % 512, 0));
+    assert_eq!(r.chunk(4096).0, ids[..4096]);
+}
+
+/// fp:fec323f76ad2: a block of scale byte 0 holds only zero codes, and its references must be ones
+/// the quantizer rounds to scale 0.
+#[test]
+fn a_block_of_scale_zero_is_held_to_the_quantizers_underflow_rule() {
+    use sparkforge::moe_prefill::{intermediate_excess, SCALE_UNDERFLOW};
+    let i = 16;
+    let cols: Vec<usize> = (0..i).collect();
+    let row = |code: u8| {
+        let mut r = quantize_rows_f32(&[0.0; 16], i, 1.0);
+        r[0] = code;
+        r[8] = 0x00;
+        r
+    };
+    let refs = |v: f64| {
+        let mut r = vec![0.0f64; i];
+        r[0] = v;
+        r
+    };
+    // The review's cases at input scale 1: [0.012, 0, ...] stored with code 7 fails, and the
+    // correctly underflowed [0.003, 0, ...] with zero codes passes.
+    assert_eq!(intermediate_excess(&row(0x07), i, 1.0, &cols, &refs(0.012)), f64::INFINITY);
+    assert_eq!(intermediate_excess(&row(0x07), i, 1.0, &cols[..1], &refs(0.012)[..1]), f64::INFINITY);
+    assert_eq!(intermediate_excess(&row(0x00), i, 1.0, &cols, &refs(0.003)), 0.0);
+    assert_eq!(intermediate_excess(&row(0x00), i, 1.0, &cols[..1], &refs(0.003)[..1]), 0.0);
+    // The quantizer itself gives [0.003, 0, ...] scale 0 and zero codes.
+    assert_eq!(quantize_rows_f32(&refs(0.003).iter().map(|&v| v as f32).collect::<Vec<_>>(), i, 1.0), row(0x00));
+    // A value past the underflow limit, stored as zero, is that far outside.
+    let limit = 6.0 * SCALE_UNDERFLOW;
+    assert_eq!(intermediate_excess(&row(0x00), i, 1.0, &cols[..1], &refs(limit)[..1]), 0.0);
+    assert_eq!(intermediate_excess(&row(0x00), i, 1.0, &cols[..1], &refs(0.012)[..1]), 0.012 - limit);
+    // At input scale 4 the limit is four times as wide.
+    assert_eq!(intermediate_excess(&row(0x00), i, 4.0, &cols[..1], &refs(0.012)[..1]), 0.0);
+}
+
+/// The least expert bytes certain to be read between two reads of one byte when a stage's
+/// launches rotate over `copies` copies, whatever order each launch's blocks run in. `step` lists
+/// each launch's slices on one copy as (slice, bytes). A launch can read a slice last and its next
+/// run on the same copy read it first, so only the launches strictly between those two runs are
+/// certain; their slices are collected as (copy, launch, slice), so bytes read twice count once.
+fn least_between(step: &[Vec<(u32, u64)>], copies: usize) -> u64 {
+    let l = step.len();
+    let launch = |n: usize| ((n / l) % copies, n % l);
+    (0..copies * l).map(|n| {
+        let mut seen = std::collections::HashMap::new();
+        for m in n + 1..n + copies * l {
+            let (c, j) = launch(m);
+            for &(slice, bytes) in &step[j] {
+                seen.insert((c, j, slice), bytes);
+            }
+        }
+        seen.values().sum::<u64>()
+    }).min().unwrap()
+}
+
+/// fp:c59c0b7bd307: the grouped bench's copies keep 3 x L2 of other reads between two reads of any
+/// expert byte for every launch order, in each timed stage, counted from the launches themselves.
+#[test]
+fn the_grouped_bench_rotation_holds_for_any_block_order() {
+    use sparkforge::moe_prefill::{bench_stage_copies, down_expert_bytes};
+    let l2 = GB10.l2_bytes;
+    for tokens in [4096, 16_384] {
+        let p = grouped(tokens);
+        let groups = p.hidden / 128 / p.down_group;
+        let d = down_expert_bytes(p.hidden, p.inter);
+        for touched in [1u32, 10, 82, 83, 200, 436, p.experts] {
+            // Each launch's slices, built from what the kernels read: gate_up reads every touched
+            // expert's gate and up rows, each down launch its N group's columns of each.
+            let gate_up: Vec<(u32, u64)> = (0..touched).map(|e| (e, 2 * d)).collect();
+            let downs: Vec<Vec<(u32, u64)>> = (0..groups).map(|g| (0..touched).map(|e| (e * groups + g, d / u64::from(groups))).collect()).collect();
+            let stages = [vec![gate_up.clone()], downs.clone(), std::iter::once(gate_up).chain(downs).collect::<Vec<_>>()];
+            let c = bench_stage_copies(&p, touched as usize, l2);
+            for (name, step) in ["gate_up", "down", "layer"].iter().zip(&stages) {
+                assert!(least_between(step, c) >= 3 * l2, "{tokens} tokens, {touched} experts, {name}: {c} copies");
+            }
+            assert!(c == 1 || stages.iter().any(|s| least_between(s, c - 1) < 3 * l2), "{tokens} tokens, {touched} experts: {c} is not the least");
+        }
+    }
+    // The review's case: 83 experts at 4,096 tokens. The old count, one copy when a launch's
+    // bytes less one expert's cover 3 x L2, leaves a down launch only the other N groups between
+    // two reads of a slice, and gate_up nothing at all.
+    let p = grouped(4096);
+    let d = down_expert_bytes(p.hidden, p.inter);
+    let groups = p.hidden / 128 / p.down_group;
+    assert!(83 * d - d >= 3 * l2 && groups > 1);
+    let downs: Vec<Vec<(u32, u64)>> = (0..groups).map(|g| (0..83).map(|e| (e * groups + g, d / u64::from(groups))).collect()).collect();
+    assert!(least_between(&downs, 1) < 3 * l2);
+    assert_eq!(least_between(&[(0..83).map(|e| (e, 2 * d)).collect()], 1), 0);
+    assert_eq!(bench_stage_copies(&p, 83, l2), 2);
 }
