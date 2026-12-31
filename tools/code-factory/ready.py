@@ -16,6 +16,9 @@ from github_api import GitHubClient, GitHubError, git, repository_slug  # noqa: 
 
 DEFAULT_LINEAR_TEAM = "SHA"
 LINEAR_TEAM_KEY = re.compile(r"^[A-Z][A-Z0-9]{1,9}$")
+REVIEW_CONTEXT = "codex-review"
+# Read by pattern, not tomllib: `wt ready` runs the caller's bare python3, which may predate 3.11.
+AUTOMATIC_REVIEW = re.compile(r'^review_mode\s*=\s*"automatic"\s*(?:#.*)?$', re.M)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -117,6 +120,45 @@ def require_only_requested_link(
         )
 
 
+def reviewed_automatically(repo: Path) -> bool:
+    try:
+        manifest = (repo / ".code-factory.toml").read_text()
+    except OSError:
+        return False
+    return bool(AUTOMATIC_REVIEW.search(manifest))
+
+
+def mark_review_pending(client: GitHubClient, repo: Path, sha: str) -> None:
+    """Show the coming review as pending on a commit that has no `codex-review` status yet.
+
+    T3 Code announces an optional check's success only if that check was already pending when the
+    required ones passed. `verify` usually passes before the reviewer's next sweep, so without
+    this an approval wakes nobody (SHA-1542). Only a repository the reviewer sweeps gets the
+    status, since nothing would ever replace it elsewhere. It is a signal, so failing to post it
+    warns and never stops the publish.
+    """
+    if not reviewed_automatically(repo):
+        return
+    try:
+        current = client.get(f"commits/{sha}/status", per_page=100) or {}
+        if any(item.get("context") == REVIEW_CONTEXT for item in current.get("statuses", [])):
+            return
+        client.post(
+            f"statuses/{sha}",
+            {
+                "state": "pending",
+                "context": REVIEW_CONTEXT,
+                "description": "Waiting for the Codex adversarial review to start",
+            },
+        )
+    except GitHubError as error:
+        print(
+            f"warning: could not mark {REVIEW_CONTEXT} as pending on {sha[:12]}, so a session "
+            f"watching this pull request may not be told when it is approved: {error}",
+            file=sys.stderr,
+        )
+
+
 def main() -> int:
     args = parser().parse_args()
     team = args.linear_team.strip().upper()
@@ -153,8 +195,10 @@ def main() -> int:
         print(link_line)
         return 0
 
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
     subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", branch], check=True)
     client = GitHubClient(slug)
+    mark_review_pending(client, repo, sha)
     owner = slug.split("/", 1)[0]
     pulls = client.get("pulls", state="open", head=f"{owner}:{branch}", per_page=10)
     if pulls:
