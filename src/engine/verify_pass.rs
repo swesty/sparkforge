@@ -332,16 +332,33 @@ impl DecodeProgram<'_> {
                             ("values", values),
                         ])?;
                     }
-                    for i in 0..rows {
-                        b.add(stage, "qsa_sparse_attention", &[
-                            ("q", row_view(stage, "queries", i)?),
-                            ("projection", row_view(stage, "projection", i)?),
-                            ("selected", row_view(stage, "selected", i)?),
-                            ("position", position(i)?),
+                    // The tensor-core attention takes every row in one launch (SHA-1315) when its
+                    // scratch holds them; it reads the rows at the strides codegen compiled in.
+                    if b.generated("qsa_sparse_attention_rows").is_some_and(|k| rows <= k.grid[2]) {
+                        let strides = crate::codegen::qsa_tc_row_strides(plan).context("qsa_sparse_attention_rows without row strides")?;
+                        let want = [rb.queries / 2, rb.projection / 2, rb.selected / 4, crate::codegen::ROW_POSITION_BYTES / 4];
+                        ensure!(strides == want, "qsa_sparse_attention_rows was generated for row strides {strides:?}, the verify pass lays rows out at {want:?}");
+                        b.add_qsa_attention_grid(stage, "qsa_sparse_attention_rows", &[
+                            ("q", wide(stage, "queries")),
+                            ("projection", wide(stage, "projection")),
+                            ("selected", wide(stage, "selected")),
+                            ("position", wide(Stage::Embed, "positions")),
                             ("keys", keys),
                             ("values", values),
-                            ("out", row_view(stage, "attention", i)?),
-                        ])?;
+                            ("out", wide(stage, "attention")),
+                        ], |[x, y, _]| [x, y, rows])?;
+                    } else {
+                        for i in 0..rows {
+                            b.add_qsa_attention(stage, "qsa_sparse_attention", &[
+                                ("q", row_view(stage, "queries", i)?),
+                                ("projection", row_view(stage, "projection", i)?),
+                                ("selected", row_view(stage, "selected", i)?),
+                                ("position", position(i)?),
+                                ("keys", keys),
+                                ("values", values),
+                                ("out", row_view(stage, "attention", i)?),
+                            ])?;
+                        }
                     }
                     b.add(stage, &width("gemv_qsa_o_proj"), &[
                         ("W", weight("o_proj.weight")),

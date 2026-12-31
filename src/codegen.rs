@@ -1918,6 +1918,380 @@ extern "C" __global__ void __launch_bounds__(qsa_attn_ns::D)
 }
 "#;
 
+/// Arguments of the tensor-core QSA sparse attention (SHA-1315), in launch order: those of
+/// [`QSA_SPARSE_ATTENTION`], then the split partials and the per-(row, KV head) arrival counters.
+pub const QSA_TC_ARGS: [&str; 9] = ["q", "projection", "selected", "position", "keys", "values", "out", "partials", "counter"];
+/// Selected slots per CTA of the tensor-core QSA attention: a split of the list. Fixed, so a row's
+/// result does not depend on how many rows a launch carries.
+pub const QSA_TC_CHUNK: u32 = 128;
+/// Threads per CTA of the tensor-core QSA attention.
+pub const QSA_TC_THREADS: u32 = 128;
+
+/// Whether the tensor-core QSA attention serves this shape: head_dim 256 (one 16-byte copy per lane
+/// covers a K or V row; 32 n-blocks of PV accumulators per thread) and at most 16 query heads per KV
+/// head (the rows of one m16 tile).
+pub fn qsa_tensor_core(head_dim: u32, heads: u32, kv_heads: u32) -> bool {
+    head_dim == 256 && kv_heads != 0 && heads.is_multiple_of(kv_heads) && heads / kv_heads <= 16
+}
+
+/// Splits of a selected list of `list` slots in the tensor-core QSA attention.
+pub fn qsa_tc_splits(list: u32) -> u32 {
+    list.div_ceil(QSA_TC_CHUNK)
+}
+
+/// Rows and extra list slots the tensor-core QSA attention's scratch must hold: the plan's widest
+/// verify pass, and the MTP drafts' shared list past the selection width.
+pub fn qsa_tc_scratch_rows(p: &Plan) -> (u32, u32) {
+    (p.verify_rows.iter().copied().max().unwrap_or(1).max(1), p.mtp.as_ref().map_or(0, |mt| mt.drafts))
+}
+
+/// Bytes of the tensor-core QSA attention's `partials` scratch for `rows` rows over lists of at
+/// most `list` slots: per (row, KV head, split), the unnormalised output of its query heads (f32,
+/// head_dim each), then per (row, KV head, split, head) the running maximum and denominator.
+pub fn qsa_tc_partial_bytes(rows: u32, kv_heads: u32, heads: u32, head_dim: u32, list: u32) -> u64 {
+    let units = u64::from(rows) * u64::from(kv_heads) * u64::from(qsa_tc_splits(list)) * u64::from(heads / kv_heads.max(1));
+    units * (u64::from(head_dim) + 2) * 4
+}
+
+/// Row strides, in elements, of the tensor-core QSA attention's inputs and output when a launch
+/// carries several rows (the verify pass's layout, `Decode::mtp_row_bytes`): queries and output,
+/// projection, selected list, position slot. `None` without a QSA indexer or output gate.
+pub fn qsa_tc_row_strides(p: &Plan) -> Option<[u64; 4]> {
+    let m = &p.model;
+    let h = m.hybrid.as_ref()?;
+    // The kernel reads a gate beside every query head (codex-review fp:621643bbd68b).
+    if !h.qsa.output_gate { return None; }
+    let indexer = p.qsa_indexer.as_ref()?;
+    let q = u64::from(m.q_dim());
+    let projection = q * (1 + u64::from(h.qsa.output_gate)) + 2 * u64::from(m.kv_dim()) + u64::from(h.qsa.index_qk_dim());
+    let selected = (u64::from(indexer.width) * 4).next_multiple_of(16) / 4;
+    Some([q, projection, selected, ROW_POSITION_BYTES / 4])
+}
+
+const QSA_TC_COMMON: &str = r#"
+namespace qsa_tc_ns {
+constexpr int WARPS = 4, T = 32 * WARPS, TK = 16, CH = 128, TPW = CH / (TK * WARPS);
+constexpr int KS = 272;  // bytes per staged K/V row: 256 + 16, so rows two apart start in different banks
+__device__ __forceinline__ unsigned tc_e4m3x2_f16x2(unsigned short v) {
+  unsigned r; asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v)); return r;
+}
+__device__ __forceinline__ unsigned tc_pack_bf16(float lo, float hi) {
+  unsigned r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r;
+}
+__device__ __forceinline__ unsigned tc_pack_f16(float lo, float hi) {
+  unsigned r; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r;
+}
+// Two E4M3 values to BF16, exactly: every E4M3 value is an FP16 and a BF16 value.
+__device__ __forceinline__ unsigned tc_e4m3x2_bf16x2(unsigned short v) {
+  const unsigned h = tc_e4m3x2_f16x2(v);
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+  return tc_pack_bf16(f.x, f.y);
+}
+__device__ __forceinline__ float tc_f16lo(unsigned v) { return __half2float(__ushort_as_half((unsigned short)(v & 0xffffu))); }
+__device__ __forceinline__ float tc_f16hi(unsigned v) { return __half2float(__ushort_as_half((unsigned short)(v >> 16))); }
+__device__ __forceinline__ float tc_ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+// e^d for a difference d of two natural-domain scores. Subtracting first keeps two close scores apart: scaling each
+// by log2(e) before the subtraction rounds them separately and loses their difference (codex-review fp:60e653854f41).
+// Near d = 0 a weight's distance from 1 is the whole signal, and ex2.approx is one FP32 spacing off there (1/32 of a
+// 2^-19 difference, measured); a cubic Taylor step rounds 1 + d to within half a spacing (its next term is under 2^-31).
+__device__ __forceinline__ float tc_exp_diff(float d) {
+  return fabsf(d) < 0x1p-7f ? 1.f + d * (1.f + d * (0.5f + d * (1.f / 6.f))) : tc_ex2(d * 1.4426950408889634f);
+}
+__device__ __forceinline__ void tc_mma_bf16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void tc_mma_f16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// No L2 cache-policy operand: ptxas before CUDA 13.4 miscompiles that form on SM12x (FlashInfer #10402).
+__device__ __forceinline__ void tc_cp16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+}
+"#;
+
+const QSA_TC_ATTENTION: &str = r#"// Tensor-core QSA sparse attention (SHA-1315). One CTA per (split of CH selected slots, KV head,
+// row): its 4 warps take 16 keys at a time, the KV head's query heads on the rows of an m16 tile.
+// QK runs on BF16 mma.sync (E4M3 -> BF16 is exact), PV on FP16 mma.sync (E4M3 -> FP16 exact, P
+// as the sum of two FP16 parts), each warp with an online FP32 softmax (scores and maxima in the natural domain, exp2 of each difference). Warps merge in a fixed
+// order by exchanging accumulators in their common fragment layout; each CTA publishes its
+// unnormalised partial, and the last CTA of a (row, KV head) merges the splits in split order,
+// applies the output gate and resets its counter. Nothing depends on the launch's row count, so a
+// row of a multi-row launch equals the one-row launch bit for bit. The list ends at its first -1.
+extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
+@NAME@(const bf16* q, const bf16* projection, const int* selected, const int* position,
+    const unsigned char* keys, const unsigned char* values, bf16* out, float* partials, unsigned* counter) {
+  pdl_entry();
+  using namespace qsa_tc_ns;
+  constexpr int D = qsa_attn_ns::D, Q = qsa_attn_ns::Q, KV = qsa_attn_ns::KV, HG = Q / KV, LIST = qsa_attn_ns::@LIST@;
+  constexpr int S = (LIST + CH - 1) / CH, QS = D + 8, NSCAN = (LIST + T - 1) / T;
+  // Row strides in elements (a multi-row launch reads the verify pass's row layout).
+  constexpr size_t QROW = @QROW@, PROW = @PROW@, SROW = @SROW@, POSROW = @POSROW@;
+  constexpr float C = qsa_attn_ns::SCALE;  // softmax scale: scores stay in the natural domain
+  // P is scaled by 2^15 before it is split into FP16 parts (e <= 1, so P <= 2^15 < 65504). A weight down to 2^-39 of
+  // the row's largest then stays above FP16's smallest subnormal instead of rounding to zero in both parts; the
+  // softmax denominator carries the same factor, so it cancels in o / L (codex-review fp:22ce3fcdc334).
+  constexpr float PS = 32768.f;
+  static_assert(D == 256 && Q % KV == 0 && HG <= 16 && CH % (TK * WARPS) == 0, "tensor-core QSA attention shape");
+  const int s = blockIdx.x, kv = blockIdx.y, r = blockIdx.z;
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31, g = lane >> 2, c = lane & 3;
+  const bf16* prow = projection + r * PROW;
+  // Only the last CTA of a (row, KV head) reads the output gate, and none knows it is last until the
+  // end, so each pulls its share of the gate's lines into L2 now.
+  if (t < HG * 4 && t % S == s) {
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(prow + ((kv * HG + t / 4) * 2 + 1) * D + (t % 4) * 64));
+  }
+  __shared__ __align__(128) unsigned char kvs[WARPS][2][TK][KS];
+  __shared__ __align__(16) bf16 qs[16][QS];
+  __shared__ float wm[WARPS][16], wl[WARPS][16];
+  __shared__ int wfirst[WARPS], last;
+  __shared__ int sk[CH];  // this split's list entries, kept from the scan
+  const int pos = position[r * POSROW];
+  const int* sel = selected + r * SROW;
+  const bf16* qr = q + r * QROW + (size_t)kv * HG * D;
+  const bool qvec = !(reinterpret_cast<unsigned long long>(qr) & 15);
+  for (int i = t; i < 16 * D / 8; i += T) {
+    const int row = i / (D / 8), col = i % (D / 8) * 8;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (row < HG) {
+      if (qvec) {
+        v = *reinterpret_cast<const uint4*>(qr + row * D + col);
+      } else {
+        unsigned short* h = reinterpret_cast<unsigned short*>(&v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) h[j] = __bfloat16_as_ushort(qr[row * D + col + j]);
+      }
+    }
+    *reinterpret_cast<uint4*>(&qs[row][col]) = v;
+  }
+  // Only whether the list's first -1 falls before this split's last slot matters, so scan
+  // [0, lim) with every load issued before any is tested; the split's own entries stay in smem.
+  {
+    const int lim = min(LIST, (s + 1) * CH);
+    int v[NSCAN];
+#pragma unroll
+    for (int j = 0; j < NSCAN; ++j) { const int i = j * T + t; v[j] = i < lim ? sel[i] : 0; }
+    int first = LIST;
+#pragma unroll
+    for (int j = 0; j < NSCAN; ++j) {
+      const int i = j * T + t;
+      if (v[j] < 0) first = min(first, i);
+      if (i >= s * CH && i < lim) sk[i - s * CH] = v[j];
+    }
+    first = __reduce_min_sync(0xffffffffu, first);
+    if (lane == 0) wfirst[warp] = first;
+  }
+  __syncthreads();
+  int n = wfirst[0];
+#pragma unroll
+  for (int w = 1; w < WARPS; ++w) n = min(n, wfirst[w]);
+
+  float acc[32][4];
+#pragma unroll
+  for (int j = 0; j < 32; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+  float m0 = NEG_INF, m1 = NEG_INF, l0 = 0.f, l1 = 0.f;  // rows g and g + 8 of the tile
+  // Lanes 0-15 stage K rows, 16-31 V rows, 16 bytes each. A K or V buffer not 16-byte aligned (a
+  // view one byte in, as verify tests) takes byte copies instead of cp.async.
+  const int chunk = lane & 15, isv = lane >> 4;
+  const unsigned char* src = isv ? values : keys;
+  const bool kvvec = !((reinterpret_cast<unsigned long long>(keys) | reinterpret_cast<unsigned long long>(values)) & 15);
+  unsigned char (*Ks)[KS] = kvs[warp][0];
+  unsigned char (*Vs)[KS] = kvs[warp][1];
+#pragma unroll 1
+  for (int tile = 0; tile < TPW; ++tile) {
+    const int base = s * CH + (tile * WARPS + warp) * TK;
+    int key = -1;
+    if (lane < TK && base + lane < n) { const int k = sk[base - s * CH + lane]; key = k > pos ? -1 : k; }
+    const unsigned alive = __ballot_sync(0xffffffffu, key >= 0) & 0xffffu;
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < TK; ++i) {
+      const int k = __shfl_sync(0xffffffffu, key, i);
+      unsigned char* dst = &kvs[warp][isv][i][chunk * 16];
+      if (k < 0) {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+      } else if (kvvec) {
+        tc_cp16(dst, src + ((size_t)k * KV + kv) * D + chunk * 16);
+      } else {
+        const unsigned char* from = src + ((size_t)k * KV + kv) * D + chunk * 16;
+#pragma unroll
+        for (int b = 0; b < 16; ++b) dst[b] = from[b];
+      }
+    }
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncwarp();
+    if (alive == 0) continue;
+    // S = Q K^T: 16 head rows x 16 keys, two n-blocks of 8 keys.
+    float sc[2][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < D / 16; ++ks) {
+      unsigned a[4];
+      a[0] = *reinterpret_cast<const unsigned*>(&qs[g][ks * 16 + 2 * c]);
+      a[1] = *reinterpret_cast<const unsigned*>(&qs[g + 8][ks * 16 + 2 * c]);
+      a[2] = *reinterpret_cast<const unsigned*>(&qs[g][ks * 16 + 2 * c + 8]);
+      a[3] = *reinterpret_cast<const unsigned*>(&qs[g + 8][ks * 16 + 2 * c + 8]);
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const unsigned char* kr = Ks[nb * 8 + g] + ks * 16 + 2 * c;
+        tc_mma_bf16(sc[nb], a, tc_e4m3x2_bf16x2(*reinterpret_cast<const unsigned short*>(kr)),
+                    tc_e4m3x2_bf16x2(*reinterpret_cast<const unsigned short*>(kr + 8)));
+      }
+    }
+    float mx0 = NEG_INF, mx1 = NEG_INF;
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb)
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const bool ok = alive >> (nb * 8 + 2 * c + j) & 1u;
+        sc[nb][j] = ok ? sc[nb][j] * C : NEG_INF;
+        sc[nb][2 + j] = ok ? sc[nb][2 + j] * C : NEG_INF;
+        mx0 = fmaxf(mx0, sc[nb][j]); mx1 = fmaxf(mx1, sc[nb][2 + j]);
+      }
+#pragma unroll
+    for (int o = 1; o < 4; o <<= 1) {
+      mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, o));
+      mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o));
+    }
+    const float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);  // finite: the tile has a live key
+    const float r0 = tc_exp_diff(m0 - n0), r1 = tc_exp_diff(m1 - n1);  // 0 while m was -inf
+    // P in two FP16 parts, P = hi + lo to about 2^-22: one FP16 rounding of P alone could make two
+    // near-equal weights equal and cancel large opposite values entirely (codex-review fp:6cbc381fe6e3).
+    unsigned pa[4], pl[4];
+    float p0 = 0.f, p1 = 0.f;
+#pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+      const float e0 = tc_exp_diff(sc[nb][0] - n0) * PS, e1 = tc_exp_diff(sc[nb][1] - n0) * PS;
+      const float e2 = tc_exp_diff(sc[nb][2] - n1) * PS, e3 = tc_exp_diff(sc[nb][3] - n1) * PS;
+      const unsigned top = tc_pack_f16(e0, e1), bot = tc_pack_f16(e2, e3);
+      pa[2 * nb] = top; pa[2 * nb + 1] = bot;
+      pl[2 * nb] = tc_pack_f16(e0 - tc_f16lo(top), e1 - tc_f16hi(top));
+      pl[2 * nb + 1] = tc_pack_f16(e2 - tc_f16lo(bot), e3 - tc_f16hi(bot));
+      p0 += e0 + e1; p1 += e2 + e3;
+    }
+    l0 = l0 * r0 + p0; l1 = l1 * r1 + p1;
+    m0 = n0; m1 = n1;
+    // O += P V: 16 head rows x D dims, D / 8 n-blocks of 8 dims, k = the 16 keys.
+#pragma unroll
+    for (int nb = 0; nb < 32; ++nb) {
+      const int d = nb * 8 + g;
+      const unsigned short v0 = Vs[2 * c][d] | Vs[2 * c + 1][d] << 8, v1 = Vs[2 * c + 8][d] | Vs[2 * c + 9][d] << 8;
+      const unsigned b0 = tc_e4m3x2_f16x2(v0), b1 = tc_e4m3x2_f16x2(v1);
+      acc[nb][0] *= r0; acc[nb][1] *= r0; acc[nb][2] *= r1; acc[nb][3] *= r1;
+      tc_mma_f16(acc[nb], pa, b0, b1);
+      tc_mma_f16(acc[nb], pl, b0, b1);
+    }
+  }
+#pragma unroll
+  for (int o = 1; o < 4; o <<= 1) { l0 += __shfl_xor_sync(0xffffffffu, l0, o); l1 += __shfl_xor_sync(0xffffffffu, l1, o); }
+  if (c == 0) { wm[warp][g] = m0; wm[warp][g + 8] = m1; wl[warp][g] = l0; wl[warp][g + 8] = l1; }
+  __syncthreads();  // every warp is done with its K/V tiles: the exchange below reuses them
+  float M0 = NEG_INF, M1 = NEG_INF;
+#pragma unroll
+  for (int w = 0; w < WARPS; ++w) { M0 = fmaxf(M0, wm[w][g]); M1 = fmaxf(M1, wm[w][g + 8]); }
+  const float s0 = wm[warp][g] == NEG_INF ? 0.f : tc_exp_diff(wm[warp][g] - M0);
+  const float s1 = wm[warp][g + 8] == NEG_INF ? 0.f : tc_exp_diff(wm[warp][g + 8] - M1);
+  // Warp merge by register exchange: lane L of one warp adds exactly what lane L of another wrote at
+  // [(nb * 4 + k) * 32 + L]. Fixed order: (w0 + w2) + (w1 + w3).
+#pragma unroll
+  for (int nb = 0; nb < 32; ++nb) { acc[nb][0] *= s0; acc[nb][1] *= s0; acc[nb][2] *= s1; acc[nb][3] *= s1; }
+  float* xr = reinterpret_cast<float*>(&kvs[0][0][0][0]);  // two regions of 32 x 128 floats
+  static_assert(sizeof(kvs) >= 2 * 32 * 128 * 4, "exchange regions");
+  if (warp >= 2) {
+#pragma unroll
+    for (int nb = 0; nb < 32; ++nb)
+#pragma unroll
+      for (int k = 0; k < 4; ++k) xr[(warp - 2) * 4096 + (nb * 4 + k) * 32 + lane] = acc[nb][k];
+  }
+  __syncthreads();
+  if (warp < 2) {
+#pragma unroll
+    for (int nb = 0; nb < 32; ++nb)
+#pragma unroll
+      for (int k = 0; k < 4; ++k) acc[nb][k] += xr[warp * 4096 + (nb * 4 + k) * 32 + lane];
+  }
+  __syncthreads();
+  if (warp == 1) {
+#pragma unroll
+    for (int nb = 0; nb < 32; ++nb)
+#pragma unroll
+      for (int k = 0; k < 4; ++k) xr[(nb * 4 + k) * 32 + lane] = acc[nb][k];
+  }
+  __syncthreads();
+  const size_t group = (size_t)r * KV + kv, mine = group * S + s;
+  float* part_o = partials;                                      // [rows][KV][S][HG][D]
+  float* part_ml = partials + (size_t)gridDim.z * KV * S * HG * D;  // [rows][KV][S][HG][2]
+  float* po = part_o + mine * HG * D;
+  if (warp == 0) {
+#pragma unroll
+    for (int nb = 0; nb < 32; ++nb) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) acc[nb][k] += xr[(nb * 4 + k) * 32 + lane];
+      const int d = nb * 8 + 2 * c;
+      // Rows past HG are padding of the m16 tile: a group of fewer than 8 heads has no row g.
+      if (g < HG) *reinterpret_cast<float2*>(po + g * D + d) = make_float2(acc[nb][0], acc[nb][1]);
+      if (g + 8 < HG) *reinterpret_cast<float2*>(po + (g + 8) * D + d) = make_float2(acc[nb][2], acc[nb][3]);
+    }
+  }
+  if (t < HG) {
+    float M = NEG_INF, L = 0.f;
+    for (int w = 0; w < WARPS; ++w) M = fmaxf(M, wm[w][t]);
+    for (int w = 0; w < WARPS; ++w) if (wm[w][t] != NEG_INF) L += wl[w][t] * tc_exp_diff(wm[w][t] - M);
+    part_ml[(mine * HG + t) * 2] = M; part_ml[(mine * HG + t) * 2 + 1] = L;
+  }
+  __threadfence();
+  __syncthreads();
+  if (t == 0) last = atomicAdd(&counter[group], 1u) == S - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  // Merge the splits in split order: per-head weights first (S independent loads per head), then
+  // four output elements per thread step with S independent 16-byte loads in flight.
+  __shared__ float wsplit[S][HG], total[HG];
+  const float* ml = part_ml + group * S * HG * 2;
+  if (t < HG) {
+    float m[S];
+#pragma unroll
+    for (int i = 0; i < S; ++i) m[i] = __ldcg(ml + (i * HG + t) * 2);
+    float M = NEG_INF;
+#pragma unroll
+    for (int i = 0; i < S; ++i) M = fmaxf(M, m[i]);
+    float L = 0.f;
+#pragma unroll
+    for (int i = 0; i < S; ++i) {
+      const float w = m[i] == NEG_INF ? 0.f : tc_exp_diff(m[i] - M);
+      wsplit[i][t] = w;
+      L += __ldcg(ml + (i * HG + t) * 2 + 1) * w;
+    }
+    total[t] = L;
+  }
+  __syncthreads();
+  const float4* pg4 = reinterpret_cast<const float4*>(part_o + group * S * HG * D);
+  bf16* orow = out + r * QROW;
+#pragma unroll 3
+  for (int e4 = t; e4 < HG * D / 4; e4 += T) {
+    const int e = e4 * 4, h = e / D, d = e % D, head = kv * HG + h;
+    float o[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < S; ++i) {
+      const float4 p = __ldcg(pg4 + (size_t)i * HG * D / 4 + e4);
+      const float w = wsplit[i][h];
+      o[0] += p.x * w; o[1] += p.y * w; o[2] += p.z * w; o[3] += p.w * w;
+    }
+    const float L = total[h];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float gate = __bfloat162float(prow[(head * 2 + 1) * D + d + j]);
+      const float sigmoid = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-gate))));
+      const float attn = L == 0.f ? 0.f : __bfloat162float(__float2bfloat16(o[j] / L));
+      orow[head * D + d + j] = __float2bfloat16(attn * sigmoid);
+    }
+  }
+  if (t == 0) counter[group] = 0;
+}
+"#;
+
 /// Arguments of the MTP layer's shared-draft selection (design D6), in launch order.
 pub const QSA_DRAFT_SELECTION_ARGS: [&str; 5] = ["rows", "anchors", "accepted", "pos_p", "selected"];
 
@@ -6480,22 +6854,43 @@ pub fn generate(p: &Plan) -> Generated {
                 ("EPS", format!("{:e}", m.rms_eps as f32)), ("SCALE", format!("{:e}", 1.0f32 / (m.head_dim as f32).sqrt())),
                 ("INV", frequencies.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", ")),
             ]);
-            src += &fill(QSA_SPARSE_ATTENTION, &[("NAME", "qsa_sparse_attention".into()), ("LIST", "WIDTH".into())]);
-            for (entry, heads, args) in [
-                ("qsa_qk_norm_rope_kv_append", m.heads + m.kv_heads, vec!["projection", "qw", "kw", "position", "q", "keys", "values"]),
-                ("qsa_sparse_attention", m.heads, vec!["q", "projection", "selected", "position", "keys", "values", "out"]),
-            ] {
-                kernels.push(KernelEntry { entry: entry.into(), file: "model.cu".into(), grid: [heads, 1, 1],
-                    block: m.head_dim, dyn_smem: 0, status: "generated", args });
+            kernels.push(KernelEntry { entry: "qsa_qk_norm_rope_kv_append".into(), file: "model.cu".into(),
+                grid: [m.heads + m.kv_heads, 1, 1], block: m.head_dim, dyn_smem: 0, status: "generated",
+                args: vec!["projection", "qw", "kw", "position", "q", "keys", "values"] });
+            // The tensor-core form (SHA-1315) where the shape allows it, else the per-head form. Both
+            // read one row; the tensor-core form also has a multi-row entry for the verify pass.
+            let tc = qsa_tensor_core(m.head_dim, m.heads, m.kv_heads);
+            let strides = qsa_tc_row_strides(p);
+            let attention = |src: &mut String, kernels: &mut Vec<KernelEntry>, name: &str, list: &str, slots: u32, rows: u32| {
+                if let (true, Some([qrow, prow, srow, posrow])) = (tc, strides) {
+                    *src += &fill(QSA_TC_ATTENTION, &[
+                        ("NAME", name.into()), ("LIST", list.into()), ("QROW", qrow.to_string()),
+                        ("PROW", prow.to_string()), ("SROW", srow.to_string()), ("POSROW", posrow.to_string()),
+                    ]);
+                    kernels.push(KernelEntry { entry: name.into(), file: "model.cu".into(),
+                        grid: [qsa_tc_splits(slots), m.kv_heads, rows], block: QSA_TC_THREADS, dyn_smem: 0,
+                        status: "generated", args: QSA_TC_ARGS.to_vec() });
+                } else {
+                    *src += &fill(QSA_SPARSE_ATTENTION, &[("NAME", name.into()), ("LIST", list.into())]);
+                    kernels.push(KernelEntry { entry: name.into(), file: "model.cu".into(), grid: [m.heads, 1, 1],
+                        block: m.head_dim, dyn_smem: 0, status: "generated",
+                        args: vec!["q", "projection", "selected", "position", "keys", "values", "out"] });
+                }
+            };
+            if tc && strides.is_some() {
+                src += QSA_TC_COMMON;
+            }
+            let width = hybrid.qsa.selected_positions();
+            attention(&mut src, &mut kernels, "qsa_sparse_attention", "WIDTH", width, 1);
+            // The verify pass's rows in one launch (tensor-core form only), at its widest width.
+            if let (true, Some(_), Some(&rows)) = (tc, strides, p.verify_rows.iter().max()) {
+                attention(&mut src, &mut kernels, "qsa_sparse_attention_rows", "WIDTH", width, rows);
             }
             // The MTP layer's drafts after the first with index sharing (design D6): the reused
             // selection with its causal tail, and attention over a list that long.
             if let (Some(mt), Some(qi)) = (&p.mtp, &p.qsa_indexer) {
-                let width = hybrid.qsa.selected_positions();
                 src += &format!("namespace qsa_attn_ns {{ constexpr int SHARED_WIDTH = {}; }}\n", width + mt.drafts);
-                src += &fill(QSA_SPARSE_ATTENTION, &[("NAME", "qsa_sparse_attention_shared".into()), ("LIST", "SHARED_WIDTH".into())]);
-                kernels.push(KernelEntry { entry: "qsa_sparse_attention_shared".into(), file: "model.cu".into(), grid: [m.heads, 1, 1],
-                    block: m.head_dim, dyn_smem: 0, status: "generated", args: vec!["q", "projection", "selected", "position", "keys", "values", "out"] });
+                attention(&mut src, &mut kernels, "qsa_sparse_attention_shared", "SHARED_WIDTH", width + mt.drafts, 1);
                 src += &fill(QSA_DRAFT_SELECTION, &[
                     ("WIDTH", qi.width.to_string()), ("ROW", (qi.width.next_multiple_of(4)).to_string()),
                     ("SOURCES", (mt.drafts + 1).to_string()), ("TAIL", mt.drafts.to_string()),

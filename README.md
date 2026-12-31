@@ -54,12 +54,11 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
   Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
   seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
-- **Speculative decoding** (SHA-775, SHA-1484): `generate --mtp 4 --token-by-token` decodes the fleet's 8 A/B prompts at
-  49.5 tok/s (35.4 to 66.2 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position
-  (0.762 / 0.563 / 0.404 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and the same output ids as plain decode. With
-  the prompt in chunks (the default) it reaches 48.5 tok/s. Drafts are scored with a 4-bit copy of `lm_head`; with the full
-  head the same build reaches 42.6. Timed at `55547ff`, before SHA-1432's faster verify kernels merged
-  ([docs/performance.md](docs/performance.md), section 1).
+- **Speculative decoding** (SHA-775, SHA-1484, SHA-1432): on the fleet's 8 A/B prompts, with the prompt fed token by token,
+  `generate --mtp 3` decodes at 53.3 tok/s (41.0 to 65.4 by prompt), `--mtp 4` at 52.6 and `--mtp 2` at 51.6, with the same
+  output ids as plain decode (31.3). vLLM's native MTP k=4 does 51.6 on the same prompts at best in three sessions. Its rate
+  includes HTTP streaming and sparkforge's does not. With its DFlash2 drafter vLLM is still faster (60.6). Timed at `f9eb3e1`;
+  the default, prompt chunks, has not been timed on that build ([docs/performance.md](docs/performance.md), section 1).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and MTP
   speculative decoding (SHA-775).
@@ -132,7 +131,7 @@ cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 1
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
     --steps 48 --bench-prefill 4096,16384   # Flash Next: prompt in chunks of up to 16,384 tokens; --token-by-token feeds it through the decode graph
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
-    --steps 256 --mtp 4 --json spec.json   # Flash Next speculative decode: 4 MTP drafts a round, checked in one 5-row pass; tok/s and acceptance by draft position
+    --steps 256 --mtp 3 --json spec.json   # Flash Next speculative decode: 3 MTP drafts a round, checked in one 4-row pass; tok/s and acceptance by draft position
     # Llama: add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
 ( set -euo pipefail   # any failure (mktemp, request writer, engine) stops before grading
   t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
@@ -233,8 +232,10 @@ numbers recorded in the PR. CI has no GPU: it runs only
     model.
   - `--mtp-draft-head on|off`: whether drafts are scored with a 4-bit copy of `lm_head`, made while the model loads
     (0.36 GB more GPU memory), instead of the full head. On by default. The full head still checks every draft, so
-    greedy output is the same either way. On Flash Next it takes 10.4 to 11.8 ms off each round of about 75, with the same
-    acceptance. A model that cannot have the copy uses the full head and says why.
+    from the same prompt state greedy output is the same either way. Prompt chunks, the default, do not repeat that state
+    bit for bit, so two chunked runs can differ at a near tie; use `--token-by-token` to compare the settings exactly.
+    On Flash Next the copy takes 10.4 to 11.8 ms off a round of about 75, with the same acceptance. A model that cannot
+    have the copy uses the full head and says why.
   - Speculation needs the PLE table resident in GPU memory (`--ple resident`, the default with `--mtp`). With
     `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
     105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so

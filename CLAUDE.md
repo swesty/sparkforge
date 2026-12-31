@@ -3,6 +3,23 @@
 This repo uses **OpenSpec** for spec-driven development, layered with the global PAI
 framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work here.
 
+## Ask before any work on a Spark
+
+**Don't do any work on a Spark (spark-1 to spark-5) until Shawn has said yes to that Spark in this conversation.**
+
+- **Work** is anything that uses its memory, CPU, GPU or disk, or changes something there. That includes `nvcc` and `cargo` builds,
+  `nsys export` and `nsys stats`, Python scripts, and copying files to it. "CPU only" is still work: CPU and GPU share one memory
+  pool, and a loaded model can leave less than 4 GB free. Looking (`free`, `ps`, `nvidia-smi`, logs) is fine.
+- **spark-5 is this repo's only test machine.** Ask once per ticket and conversation, and say what you'll run. That yes covers the
+  ticket's builds, runs and trace exports there, and `spark-reap.sh` at the end. Stopping the vLLM lane still needs its own yes each time.
+- **spark-1 to spark-4 are not spare build machines.** They serve production models, and spark-3 and spark-4 run one model
+  together. If spark-5 is busy, wait for your turn or ask. Don't move the job to another Spark.
+- **These are not a yes:** an idle GPU, a ticket, a script or README that names the host, an earlier session, or approval for a
+  different Spark.
+
+On 2026-12-30 a session on this repo compiled with `nvcc` on spark-4, using only the CPU. That killed the model running across
+spark-3 and spark-4 for three hours.
+
 ## This repo
 
 - **Target:** NVIDIA DGX Spark only (GB10, cc 12.1, `sm_121a`). `openspec/config.yaml` lists the

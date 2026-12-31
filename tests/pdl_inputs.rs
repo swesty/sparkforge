@@ -22,6 +22,9 @@ const CONSTANT_POINTERS: [&str; 10] = ["gscale", "gs", "sfg", "sfu", "sf", "S", 
 /// The weight parameters a local pointer with one of those names may be made from.
 const WEIGHT_BASES: [&str; 11] = ["SF", "gscale", "sfg", "Td", "Ti", "Ed", "Ei", "table_down", "table_inject", "escapes_down", "escapes_inject"];
 
+/// Helpers that load weights with `__ldg`; every call passes them weight parameters.
+const LDG_HELPERS: [&str; 4] = ["decode8", "mx8_dot", "mx8_dot_rolled", "mx8_rows_acc"];
+
 fn spec(config: &str) -> ModelSpec { ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap() }
 
 /// Flash Next with every verify width, or with the MTP round's kernels (which are generated for one width).
@@ -43,10 +46,15 @@ fn params(src: &str, entry: &str) -> Vec<String> {
     src[at..end].split(',').map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
 }
 
-fn declared_constant(param: &str) -> bool { param.starts_with("const ") && param.contains("__restrict__") }
+/// Whether `param` points to const data, with the qualifier on either side of the type (`const T*` or `T const*`).
+fn points_to_const(param: &str) -> bool {
+    param.rsplit_once('*').is_some_and(|(pointee, _)| pointee.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "const"))
+}
+
+fn declared_constant(param: &str) -> bool { points_to_const(param) && param.contains("__restrict__") }
 
 fn constant_name(param: &str) -> bool {
-    param.starts_with("const ") && CONSTANT_POINTERS.contains(&param.rsplit([' ', '*']).next().unwrap())
+    points_to_const(param) && CONSTANT_POINTERS.contains(&param.rsplit([' ', '*']).next().unwrap())
 }
 
 /// Whether nothing in a step or round writes `buffer`: checkpoint weights, and the tables the engine fills once
@@ -97,17 +105,21 @@ fn no_waiting_launch_declares_a_step_input_constant() {
         let lists = launch_lists(&p, &g, mtp);
         assert!(lists.iter().flat_map(|b| &b.launches).filter(|l| l.pdl).count() > 1000, "the lists hold the step's launches");
         assert_eq!(constant_step_inputs(src, &lists), BTreeSet::new(), "{storage:?}, MTP {mtp}");
-        // The check sees a declaration put back.
-        let edited = src.replacen("gdn_recurrence(const bf16* in,", "gdn_recurrence(const bf16* __restrict__ in,", 1);
-        let found = constant_step_inputs(&edited, &lists);
-        assert!(!found.is_empty() && found.iter().all(|f| f.starts_with("gdn_recurrence `const bf16* __restrict__ in`")), "{found:?}");
+        // The check sees a declaration put back, in either spelling.
+        for input in ["const bf16* __restrict__ in", "bf16 const* __restrict__ in"] {
+            let edited = src.replacen("gdn_recurrence(const bf16* in,", &format!("gdn_recurrence({input},"), 1);
+            let found = constant_step_inputs(&edited, &lists);
+            assert!(!found.is_empty() && found.iter().all(|f| f.starts_with(&format!("gdn_recurrence `{input}`"))), "{found:?}");
+        }
     }
 }
 
 /// `src` without comments and without the bodies of the kernels that do not wait.
-fn waiting_code(src: &str, g: &Generated) -> String {
+fn waiting_code(src: &str, g: &Generated) -> String { without_kernels(src, g, |entry| !g.pdl.iter().any(|w| w == entry)) }
+
+fn without_kernels(src: &str, g: &Generated, drop: impl Fn(&str) -> bool) -> String {
     let mut code = codegen::strip_comments(src);
-    for k in g.kernels.iter().filter(|k| k.status == "generated" && !g.pdl.contains(&k.entry)) {
+    for k in g.kernels.iter().filter(|k| k.status == "generated" && drop(&k.entry)) {
         let Some(body) = codegen::kernel_body(src, &k.entry) else { continue };
         let at = body.as_ptr() as usize - src.as_ptr() as usize;
         code.replace_range(at..at + body.len(), &" ".repeat(body.len()));
@@ -135,6 +147,16 @@ fn renamed_step_data(code: &str) -> Vec<String> {
     }).collect()
 }
 
+/// The helpers outside a kernel that load through `__ldg`. A helper's parameter name says nothing about what its
+/// callers pass, so each one is listed in `LDG_HELPERS` after its calls were read.
+fn ldg_helpers(src: &str, g: &Generated) -> BTreeSet<String> {
+    let code = without_kernels(src, g, |_| true);
+    code.match_indices("__ldg(").map(|(i, _)| {
+        let head = &code[code[..i].rfind("__device__").expect("a helper")..i];
+        head[..head.find('(').unwrap()].split_whitespace().last().unwrap().to_string()
+    }).collect()
+}
+
 /// `__ldg` makes the same promise whatever the declaration says. Helpers outside a kernel count too: the sparse
 /// attention kernels read the K/V rows an earlier kernel of the step appended through one.
 #[test]
@@ -147,6 +169,8 @@ fn waiting_kernels_use_ldg_only_on_weights() {
         let other: Vec<String> = ldg_pointers(&code).into_iter().filter(|p| !CONSTANT_POINTERS.contains(&p.as_str())).collect();
         assert!(other.is_empty(), "{}: {other:?}", g.arch);
         assert_eq!(renamed_step_data(&code), Vec::<String>::new(), "{}", g.arch);
+        let helpers: Vec<String> = ldg_helpers(&g.files[0].1, g).into_iter().filter(|h| !LDG_HELPERS.contains(&h.as_str())).collect();
+        assert!(helpers.is_empty(), "{}: {helpers:?}", g.arch);
     }
     let edit = |g: &Generated, from: &str, to: &str| {
         let src = &g.files[0].1;
@@ -157,6 +181,10 @@ fn waiting_kernels_use_ldg_only_on_weights() {
     assert!(ldg_pointers(&edit(&mtp16, "const int e = ids[slot];", "const int e = __ldg(ids + slot);")).contains("ids"), "checkpoint storage with MTP is read");
     let renamed = edit(&flash, "const int e = ids[slot];", "const int* experts = ids; const int e = __ldg(experts + slot);");
     assert_eq!(renamed_step_data(&renamed), ["const int* experts = ids"], "the check sees step data under a weight's name");
+    let helper = flash.files[0].1.replacen("const float gate = *sg;", "const float gate = read_gate(sg);", 1);
+    assert!(helper.contains("read_gate(sg)"));
+    let helper = format!("__device__ float read_gate(const float* gs) {{ return __ldg(gs); }}\n{helper}");
+    assert!(ldg_helpers(&helper, &flash).contains("read_gate"), "the check sees step data passed to a helper under a weight's name");
 }
 
 /// The dense models' launches are not bound by `DecodeProgram`, so their waiting kernels are checked by parameter name.
