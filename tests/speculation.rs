@@ -3,7 +3,8 @@
 //! flag, then the checkpoint, then on (design D6).
 use sparkforge::config::ModelSpec;
 use sparkforge::load_plan::PleMode::{Disk, Resident};
-use sparkforge::speculation::{check_first_token, choose, ple_mode, refuse_with_mtp, Decode};
+use sparkforge::drafter::{BlockShape, DrafterSpec};
+use sparkforge::speculation::{check_first_token, choose, choose_block, drafting_option, ple_mode, refuse_benchmarks, Decode};
 
 const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
 
@@ -84,7 +85,7 @@ fn drafts_score_with_the_4_bit_head_unless_turned_off() {
         d => panic!("{d:?}"),
     };
     assert_eq!([None, Some(true), Some(false)].map(head), [true, true, false]);
-    assert_eq!(choose(&spec(FLASH_NEXT), None, None, Some(true), Disk).unwrap_err().to_string(), "--mtp-draft-head applies with --mtp");
+    assert_eq!(choose(&spec(FLASH_NEXT), None, None, Some(true), Disk).unwrap_err().to_string(), "--mtp-draft-head applies with --mtp or --drafter");
 }
 
 /// A model that can have the 4-bit copy gets it; one that cannot keeps its plan and says why.
@@ -93,35 +94,79 @@ fn a_model_that_cannot_have_the_copy_keeps_the_full_head() {
     use sparkforge::plan::{build, PlanOpts};
     use sparkforge::speculation::with_draft_head;
     let plan = |m: &ModelSpec, mtp| build(m, &sparkforge::target::GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp });
-    let (copied, why) = with_draft_head(plan(&spec(FLASH_NEXT), Some(4)));
+    let (copied, why) = with_draft_head(plan(&spec(FLASH_NEXT), Some(4)), &[]);
     assert!(copied.draft_head().is_some() && why.is_none(), "{why:?}");
     let mut tied = spec(FLASH_NEXT);
     tied.tie_embeddings = true;
     let before = plan(&tied, Some(4));
-    let (kept, why) = with_draft_head(before.clone());
+    let (kept, why) = with_draft_head(before.clone(), &[]);
     assert_eq!(serde_json::to_value(&kept).unwrap(), serde_json::to_value(&before).unwrap());
     let why = why.unwrap();
-    assert!(why.starts_with("MTP drafts score with the full lm_head: ") && why.contains("ties it to the embedding"), "{why}");
+    assert!(why.starts_with("drafts score with the full lm_head: ") && why.contains("ties it to the embedding"), "{why}");
 }
 
 /// `--mtp` refuses `--check` and the benchmarks before the checkpoint is opened, so `--mtp 4
 /// --ple disk --bench-prefill 4096` cannot fall back to timing plain decode.
 #[test]
-fn mtp_refuses_checks_and_benchmarks_even_when_speculation_would_turn_off() {
-    for (check, ctx, prefill) in [(1, vec![], vec![]), (0, vec![4096], vec![]), (0, vec![], vec![4096])] {
-        let e = refuse_with_mtp(Some(4), check, &ctx, &prefill).unwrap_err().to_string();
-        assert!(e.starts_with("--mtp decodes text without reference checks or benchmarks"), "{e}");
-        refuse_with_mtp(None, check, &ctx, &prefill).unwrap();
+fn drafting_refuses_checks_and_benchmarks_even_when_speculation_would_turn_off() {
+    for option in ["--mtp", "--drafter"] {
+        for (check, ctx, prefill) in [(1, vec![], vec![]), (0, vec![4096], vec![]), (0, vec![], vec![4096])] {
+            let e = refuse_benchmarks(Some(option), check, &ctx, &prefill).unwrap_err().to_string();
+            assert!(e.starts_with(&format!("{option} decodes text without reference checks or benchmarks")), "{e}");
+            refuse_benchmarks(None, check, &ctx, &prefill).unwrap();
+        }
+        refuse_benchmarks(Some(option), 0, &[], &[]).unwrap();
     }
-    refuse_with_mtp(Some(4), 0, &[], &[]).unwrap();
 }
 
 #[test]
-fn the_ple_mode_defaults_to_resident_with_mtp_and_disk_without() {
-    assert_eq!(ple_mode(Some(4), None).unwrap(), Resident);
+fn only_one_option_may_choose_what_drafts() {
+    assert_eq!([(false, false), (true, false), (false, true)].map(|(m, d)| drafting_option(m, d).unwrap()), [None, Some("--mtp"), Some("--drafter")]);
+    let e = drafting_option(true, true).unwrap_err().to_string();
+    assert!(e.contains("--mtp") && e.contains("--drafter"), "{e}");
+}
+
+fn drafter() -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-dflash2.json").unwrap()).unwrap()
+}
+
+/// `--drafts` and `--drafter-block` each default from the other, and both from the trained block.
+#[test]
+fn a_block_is_as_trained_unless_its_drafts_or_rows_are_given() {
+    let (m, d) = (spec(FLASH_NEXT), DrafterSpec::from_json(&drafter().to_string()).unwrap());
+    let shape = |drafts, rows| match choose_block(&m, &d, drafts, rows, None, Resident)? {
+        Decode::Block { shape: BlockShape { rows, drafts }, draft_head: true } => anyhow::Ok((drafts, rows)),
+        other => panic!("{other:?}"),
+    };
+    for (asked, want) in [((None, None), (7, 8)), ((Some(3), None), (3, 4)), ((None, Some(6)), (5, 6)), ((Some(3), Some(8)), (3, 8)), ((Some(1), None), (1, 2))] {
+        assert_eq!(shape(asked.0, asked.1).unwrap(), want, "{asked:?}");
+    }
+    for asked in [(Some(0), None), (Some(8), None), (Some(4), Some(4)), (None, Some(9)), (None, Some(1)), (None, Some(0)), (Some(u32::MAX), None)] {
+        let e = format!("{:#}", shape(asked.0, asked.1).unwrap_err());
+        assert!(e.starts_with("--drafts and --drafter-block"), "{asked:?}: {e}");
+    }
+    assert!(matches!(choose_block(&m, &d, None, None, Some(false), Resident).unwrap(), Decode::Block { draft_head: false, .. }));
+}
+
+#[test]
+fn a_drafter_needs_its_target_and_a_resident_table() {
+    let d = DrafterSpec::from_json(&drafter().to_string()).unwrap();
+    let Decode::Plain { reason: Some(r) } = choose_block(&spec(FLASH_NEXT), &d, None, None, None, Disk).unwrap() else { panic!("expected plain decode") };
+    assert!(r.starts_with("speculation is off because the PLE table is on disk"), "{r}");
+    // Refused whatever the PLE mode.
+    for ple in [Disk, Resident] {
+        let e = format!("{:#}", choose_block(&spec("configs/llama-3.1-8b.json"), &d, None, None, None, ple).unwrap_err());
+        assert!(e.contains("2560") && e.contains("4096"), "{e}");
+    }
+}
+
+#[test]
+fn the_ple_mode_defaults_to_resident_when_drafting_and_disk_without() {
+    assert_eq!(ple_mode(Some("--mtp"), None).unwrap(), Resident);
+    assert_eq!(ple_mode(Some("--drafter"), None).unwrap(), Resident);
     assert_eq!(ple_mode(None, None).unwrap(), Disk);
-    assert_eq!(ple_mode(Some(4), Some(Disk)).unwrap(), Disk);
-    assert_eq!(ple_mode(None, Some(Resident)).unwrap_err().to_string(), "--ple resident applies with --mtp: plain decode reads the PLE table from disk");
+    assert_eq!(ple_mode(Some("--mtp"), Some(Disk)).unwrap(), Disk);
+    assert_eq!(ple_mode(None, Some(Resident)).unwrap_err().to_string(), "--ple resident applies with --mtp or --drafter: plain decode reads the PLE table from disk");
 }
 
 // Task 5.3: the host loop over rounds (design D8; spec speculative-decoding, "A round runs from
@@ -372,6 +417,20 @@ mod rounds {
         let r = SpecReport::new(K, true, true, 0.0, None, 40, 812.5, Some(31.25), 777, &out, 0.25);
         assert!(r.lines()[0].contains("40 prompt tokens in chunks; 31.2 ms of it the MTP prefill"), "{}", r.lines()[0]);
         assert_eq!(serde_json::to_value(&r).unwrap()["mtp_prefill_ms"], 31.25);
+    }
+
+    #[test]
+    fn a_block_drafters_report_names_it_and_its_block() {
+        let out = run_rounds(&mut Device::new(10, &[], vec![(4, vec![1, 2, 3, 4, 5]), (4, vec![6, 7, 8, 9, 10])]), K, 10, VOCAB, &[]).unwrap();
+        let report = |chunks| SpecReport::new(K, false, true, 0.0, None, 40, 812.5, None, 777, &out, 0.25).with_block(8, chunks);
+        let json = serde_json::to_value(report(true)).unwrap();
+        assert_eq!((&json["drafter"], &json["drafts"], &json["block_rows"], &json["prompt_chunks"]), (&"dflash2".into(), &4.into(), &8.into(), &true.into()));
+        assert_eq!(json["acceptance"].as_array().unwrap().len(), 4);
+        assert!(json.get("index_share").is_none() && json.get("mtp_prefill_ms").is_none(), "{json}");
+        let first = report(true).lines()[0].clone();
+        assert!(first.contains("--drafter: 4 drafts a round from a block of 8 rows, 4-bit head"), "{first}");
+        assert!(first.contains("812.5 ms to first token (40 prompt tokens in chunks)"), "{first}");
+        assert!(report(false).lines()[0].contains("(40 prompt tokens, token by token)"), "{}", report(false).lines()[0]);
     }
 }
 

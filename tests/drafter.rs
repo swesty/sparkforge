@@ -468,6 +468,7 @@ fn a_close_choice_excuses_only_the_other_close_candidate() {
     assert_eq!(wrong(&[20, 11]), Some(0), "not a candidate");
     assert_eq!(wrong(&[u32::MAX, 11]), Some(0), "never written");
     assert_eq!(wrong(&[4]), Some(1), "a missing draft");
+    assert_eq!(wrong(&[4, 11, 7]), Some(2), "an extra draft");
     // Of two equal scores just below the best, only the lower id can have won.
     let near = [vec![(4, 2.0), (7, 1.99995), (9, 1.99995)]];
     let after = |got| dref::misselected(&s, &near, &[0; 16], &a, &b, 0, &[got], 1e-4);
@@ -495,6 +496,15 @@ fn rotation_pairs_the_halves_of_a_head_with_bf16_sines() {
     assert_eq!((y[3], y[67]), (bf16(angle.cos()), bf16(angle.sin())));
     assert!(y.iter().enumerate().all(|(i, &v)| v == 0.0 || i == 3 || i == 67));
     assert_ne!(y[3], angle.cos(), "a cosine kept in f64");
+}
+
+/// With fewer hidden rows than candidate rows, the drafts of the missing rows would go unjudged.
+#[test]
+#[should_panic(expected = "not one row per candidate row")]
+fn a_choice_is_not_judged_without_its_hidden_row() {
+    let (s, _) = small(8);
+    let zero = vec![0u16; 32 * 16];
+    dref::misselected(&s, &[vec![(4, 2.0)], vec![(11, 0.5)]], &[0; 16], &zero, &zero, 0, &[4, 12], 1e-4);
 }
 
 /// What a block computes, bit for bit.

@@ -1,6 +1,7 @@
 //! Memory preparation for a bound Flash Next decode program.
 use super::{arena::Arena, binding::BoundDecode, prefill::ChunkPlan, program::DecodeProgram};
 use crate::{
+    drafter::{plan::DrafterPlan, weights::DrafterCheckpoint},
     load_plan::{self, LoadPlan, PleMode, PleReader, PleTable},
     weights::{self, Admission, Checkpoint},
 };
@@ -19,7 +20,7 @@ pub fn gather_bytes(table: &PleTable, chunk: Option<&ChunkPlan>) -> Result<u64> 
 /// Positions a speculative arena holds for `capacity` committed ones (`drafts + 1` provisional ones
 /// past them, parent design decision 8), and the drafts a round.
 fn round_room(program: &DecodeProgram<'_>, capacity: u32) -> Result<(u32, u32)> {
-    let drafts = program.plan.mtp.as_ref().context("speculative memory needs the MTP layer planned (--mtp)")?.drafts;
+    let drafts = program.plan.round_drafts().context("speculative memory needs a drafter planned (--mtp or --drafter)")?;
     let room = capacity
         .checked_add(drafts + 1)
         .filter(|&room| room <= program.plan.model.max_pos)
@@ -54,7 +55,8 @@ impl DecodeMemory {
         let args = bound
             .launches
             .iter()
-            .flat_map(|launch| launch.args.iter().copied());
+            .flat_map(|launch| launch.args.iter().copied())
+            .chain(bound.reads.iter().copied());
         let weights = super::weights::assemble(checkpoint, weights, args.clone())?;
         let names: std::collections::BTreeSet<_> =
             weights.buffers.iter().map(|b| b.name.as_str()).collect();
@@ -140,6 +142,32 @@ impl DecodeMemory {
             .checked_add(gather)
             .and_then(|o| o.checked_add(streams))
             .context("speculative memory plus prompt chunks overflows")?;
+        Ok(memory)
+    }
+
+    /// Memory for rounds with the separate drafter `checkpoint`, planned as `drafter` for blocks of `block` rows: `bound`
+    /// is [`DecodeProgram::bind_block_speculation`]. The total also covers the drafter's weights, its buffers and its
+    /// largest host copy, and the prompt's PLE gather on the host. Refuses a `capacity` whose last block would pass the
+    /// last position of either model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_block_round(
+        program: &DecodeProgram<'_>,
+        bound: &BoundDecode<'_>,
+        checkpoint: &Checkpoint,
+        capacity: u32,
+        chunk: Option<ChunkPlan>,
+        (drafter, plan): (&DrafterCheckpoint, &DrafterPlan),
+        block: u32,
+    ) -> Result<Self> {
+        anyhow::ensure!(capacity.checked_add(block).is_some_and(|end| end <= plan.max_pos),
+            "{capacity} positions and a block of {block} rows exceed the {} positions both models have", plan.max_pos);
+        let (room, drafts) = round_room(program, capacity)?;
+        let mut memory = Self::prepare(program, bound, checkpoint, PleMode::Resident, room, drafts + 2, chunk)?;
+        let gather = gather_bytes(&memory.weights.ple_table, memory.chunk.as_ref())?;
+        memory.overhead = [gather, drafter.copy_bytes(), drafter.overhead_bytes(plan)]
+            .iter()
+            .try_fold(memory.overhead, |total, &bytes| total.checked_add(bytes))
+            .context("speculative memory plus the drafter overflows")?;
         Ok(memory)
     }
 

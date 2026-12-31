@@ -1624,6 +1624,9 @@ pub struct Plan {
     /// The MTP layer for speculative decoding (`PlanOpts::mtp`); absent without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtp: Option<MtpPlan>,
+    /// Drafts a round verifies when a separate drafter model makes them ([`Plan::with_block_drafter`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_drafts: Option<u32>,
     pub notes: Vec<String>,
 }
 
@@ -2762,6 +2765,22 @@ impl Plan {
         Ok(self)
     }
 
+    /// This plan for rounds of `drafts` drafts from a separate block drafter ([`crate::drafter`]): the round's
+    /// kernels are generated without the MTP layer's. The plan must have the verify width `drafts` + 1.
+    pub fn with_block_drafter(mut self, drafts: u32) -> anyhow::Result<Plan> {
+        anyhow::ensure!(self.mtp.is_none(), "a plan drafts with its MTP layer or with a separate drafter, not both");
+        anyhow::ensure!((1..MAX_VERIFY_ROWS).contains(&drafts), "{drafts} drafts per round is outside 1..{}", MAX_VERIFY_ROWS - 1);
+        anyhow::ensure!(self.model.hybrid.is_some(), "speculative rounds are generated for hybrid models only; {} is not one", self.model.arch);
+        anyhow::ensure!(self.verify_rows.contains(&(drafts + 1)), "a round of {drafts} drafts needs the verify width {}, and the plan has {:?}", drafts + 1, self.verify_rows);
+        self.block_drafts = Some(drafts);
+        Ok(self)
+    }
+
+    /// Drafts a speculative round verifies, from the MTP layer or a separate drafter.
+    pub fn round_drafts(&self) -> Option<u32> {
+        self.mtp.as_ref().map(|m| m.drafts).or(self.block_drafts)
+    }
+
     /// The 4-bit copy of `lm_head` at one row ([`Plan::with_draft_head`]).
     pub fn draft_head(&self) -> Option<&GemvPlan> {
         self.gemv.iter().find(|g| g.linear == DRAFT_HEAD)
@@ -3061,6 +3080,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         gdn_widths,
         moe_mixed_widths,
         mtp,
+        block_drafts: None,
         notes,
     })
 }
