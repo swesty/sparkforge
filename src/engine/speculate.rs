@@ -194,20 +194,18 @@ pub unsafe fn prompt<'c>(
     let mut ids = Vec::new();
     match (chunked, memory.chunk()) {
         (Some(c), Some(chunk)) => {
-            let mut reader = PleReader::with_threads(PleReader::MAX_DEPTH, PleReader::CHUNK_THREADS)?;
             let streams = Streams::new(c.engine.stream(), program, memory, prompt.len())?;
             let blocks = MtpBlocks::new(c.engine, c.generated, program, memory, graph.device())?.map(|b| (b, prompt.to_vec()));
             let mut runner = ChunkRunner::new(c.engine, c.generated, program, c.step, memory, graph.device(), chunk)?;
+            // The table is resident, so the chunks copy their PLE rows on the device (SHA-1458).
+            runner.read_rows_on_device(memory, graph.device(), &hash)?;
             c.engine.stream().synchronize()?;
             drop(c.admission.take());
             let started = std::time::Instant::now();
             // SAFETY: the decode graph is lent to the runner, so nothing else uses its memory, which
             // holds no ingested position; `streams` holds the whole prompt's rows.
             unsafe {
-                runner.ingest_streams(prompt, |range, out| {
-                    hash.chunk_rows(prompt, range, &mut ids)?;
-                    reader.gather(table, checkpoint, &ids, out)
-                }, &streams.out)
+                runner.ingest_streams(prompt, |_, _| Err(anyhow::anyhow!("the chunks' PLE rows are copied on the device, not gathered on the host")), &streams.out)
             }?;
             let first = runner.token()?;
             Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), prefill, streams: Some(streams), stop_tokens: stop_tokens.to_vec(), blocks })

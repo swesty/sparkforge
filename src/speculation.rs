@@ -18,14 +18,14 @@ pub enum Decode {
 }
 
 /// The PLE mode `generate` runs in: `--ple` when given, else resident with `--mtp` and on disk
-/// without. Refuses `--ple resident` without `--mtp`: plain decode gathers its PLE rows from disk.
-pub fn ple_mode(mtp: Option<u32>, ple: Option<PleMode>) -> Result<PleMode> {
-    Ok(match ple {
-        Some(PleMode::Resident) if mtp.is_none() => bail!("--ple resident applies with --mtp: plain decode reads the PLE table from disk"),
+/// without. Plain decode takes either: resident, its prompt chunks copy their PLE rows on the
+/// device (SHA-1458).
+pub fn ple_mode(mtp: Option<u32>, ple: Option<PleMode>) -> PleMode {
+    match ple {
         Some(mode) => mode,
         None if mtp.is_some() => PleMode::Resident,
         None => PleMode::Disk,
-    })
+    }
 }
 
 /// Refuses `--check`, `--bench-ctx` and `--bench-prefill` with `--mtp`, whether or not speculation

@@ -389,6 +389,10 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   `input_prefill::InputPrefill` checks every buffer before launching. 16,384 tokens: embedding 1.90 ms, PLE stage 19.89 ms
   (`knowledge/playbooks/ple.md`).
   `engine::chunk::ChunkRunner` calls it.
+- `ple_prefill_rows` — a prompt chunk's PLE rows copied on the GPU from the resident table (SHA-1458), with the host
+  `PleHash`'s hash and `ple_prefill_gather`'s layout, for `generate --ple resident` and `--mtp` prompts. 16,384 tokens:
+  144 µs on a 0.7 MB synthetic table that stays in L2 (probes `runs/2026-12-31-SHA-1458-verify-bench`, spark-5, `7d9d957`);
+  in a real prefill its time is inside the chunk's. The cold prose prompt took 2,605 and 2,685 ms with it, 2,811 to 2,815 on disk.
 
 - `hc_prefill_combine_down`, `hc_prefill_up`, `hc_prefill_unpack`, and with `--hc-exact` `hc_prefill_combine` and `hc_prefill_down` in place of the first — Flash Next's HyperConnection mixer over a
   prompt chunk (SHA-1360). The exact kernels have decode's BF16 rounding points: `combine` adds the pending block output and writes one norm

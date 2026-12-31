@@ -421,11 +421,11 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
     let e = round.admit_in(&lock, || Some(short)).map(drop).unwrap_err().to_string();
     assert!(e.starts_with(&format!("refusing to copy {:.2} GiB: MemAvailable is {:.2} GiB and 4 GiB must stay free", gib(round.total_bytes()), gib(short))), "{e}");
     drop(round.admit_in(&lock, || Some(round.total_bytes() + (4 << 30))).unwrap());
-    // With the prompt in chunks (task 5.5), the total adds the chunk's buffers, its PLE gather on the
-    // host and the MTP prefill's final streams: the prompt's rows, the chunk's injections at YS and
+    // With the prompt in chunks (task 5.5), the total adds the chunk's buffers and the MTP prefill's
+    // final streams: the prompt's rows, the chunk's injections at YS and
     // eight normalized rows.
     {
-        use sparkforge::engine::{chunk::StreamsOut, memory::gather_bytes, prefill::ChunkPlan};
+        use sparkforge::engine::{chunk::StreamsOut, memory::row_table_bytes, prefill::ChunkPlan};
         let config = tiny_chunk_config();
         let written = ModelSpec::from_json(&config.to_string(), None).unwrap();
         let ts = common::hybrid_tensors(&written, "layers.1.ple", common::TINY_TABLE_ROWS);
@@ -442,7 +442,13 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         let row = u64::from(round_plan.model.hybrid.as_ref().unwrap().hc.streams) * u64::from(round_plan.model.hidden) * 2;
         let ys = u64::from(codegen::hc_down_stride(&round_plan)) * 2;
         assert_eq!(StreamsOut::sizes(&pr, &chunk, prompt).unwrap(), [100 * row, u64::from(chunk.tokens()) * ys, 8 * row]);
-        let extra = chunk.bytes().unwrap() + gather_bytes(&round.weights().ple_table, Some(&chunk)).unwrap() + StreamsOut::bytes(&pr, &chunk, prompt).unwrap();
+        // No host gather for the chunks: they copy their PLE rows from the resident table, whose
+        // lookup tables admission counts (SHA-1458, codex-review fp:001efdfb5733 on #259).
+        let tables = row_table_bytes(&pr, &round.weights().ple_table).unwrap();
+        let heads = round.weights().ple_table.heads.len() as u64;
+        let shards = round.weights().ple_table.shards.len() as u64;
+        assert_eq!(tables, (u64::from(round_plan.model.hybrid.as_ref().unwrap().ple.ngram_size) + 2 * heads + 2 * shards) * 8);
+        let extra = chunk.bytes().unwrap() + StreamsOut::bytes(&pr, &chunk, prompt).unwrap() + tables;
         // The MTP prefill's blocks run in the memory the chunk frees, and only what they need beyond it is added.
         let blocks = sparkforge::engine::mtp_blocks::block_bytes(&round_plan, prompt).unwrap();
         let beyond = blocks.saturating_sub(chunk.bytes().unwrap());

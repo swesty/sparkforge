@@ -40,6 +40,7 @@ mod shared_drafts;
 mod speculate;
 mod mtp_layer;
 mod ple_rows;
+mod ple_prefill_rows;
 mod state_select;
 mod verify_pass;
 mod verify_rows;
@@ -5575,6 +5576,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.moe_prefill().context("grouped nvfp4 prefill")?;
     c.moe_layer_prefill().context("moe prefill layer")?;
     c.input_prefill().context("embedding and PLE prefill")?;
+    c.ple_prefill_rows().context("PLE prefill rows from the resident table")?;
     c.hc_prefill().context("HyperConnection mixer prefill")?;
     c.qsa_prefill().context("QSA prefill")?;
     c.gdn_prefill().context("Gated DeltaNet prefill")?;
