@@ -2581,6 +2581,76 @@ ple_ngram_rows(const int* history, const unsigned* position, const long long* __
 }
 "#;
 
+/// The shape `ple_ngram_rows` and `ple_prefill_rows` are generated for, or `None` when the PLE
+/// table is not one they copy: an NVFP4 table, as `ple_ngram_gather` reads, with its EOS, padding
+/// multiple and shard count in the config, and head rows that 8 lanes copy in 16-byte and 2-byte pieces.
+fn ple_rows_shape(m: &ModelSpec) -> Option<[(&'static str, String); 8]> {
+    let ple = &m.hybrid.as_ref()?.ple;
+    let nvfp4 = matches!(crate::plan::Formats::new(m).ple_table(), crate::config::WeightFormat::Nvfp4 | crate::config::WeightFormat::Nvfp4WeightOnly);
+    let (rbw, rbs) = (ple.head_dim() / 2, ple.head_dim() / 16);
+    let fits = nvfp4 && ple.heads() > 0 && ple.head_dim().is_multiple_of(16) && ple.ngram_size >= 2
+        && rbw % 16 == 0 && rbw / 16 <= 8 && rbs % 2 == 0 && rbs / 2 <= 8;
+    match (ple.eos_token, ple.split_parts) {
+        (Some(eos), Some(parts)) if fits => Some([("HEADS", ple.heads().to_string()), ("PER", ple.heads_per_ngram.to_string()),
+            ("ORDERS", (ple.ngram_size - 1).to_string()), ("RBW", rbw.to_string()), ("RBS", rbs.to_string()), ("EOS", eos.to_string()),
+            ("MULT", ple.vocab_multiple.unwrap_or(1).to_string()), ("PARTS", parts.to_string())]),
+        _ => None,
+    }
+}
+
+/// Arguments of `ple_prefill_rows`, in launch order.
+pub const PLE_PREFILL_ROWS_ARGS: [&str; 9] = ["history", "start", "multipliers", "sizes", "offsets", "shard_weights", "shard_scales", "rows", "tokens"];
+
+const PLE_PREFILL_ROWS: &str = r#"
+namespace ple_prefill_rows_ns {
+constexpr int HEADS = @HEADS@, PER = @PER@, ORDERS = @ORDERS@, RBW = @RBW@, RBS = @RBS@, LANES = 8;
+constexpr long long EOS = @EOS@;
+constexpr unsigned long long MULT = @MULT@, PARTS = @PARTS@;
+static_assert(HEADS == PER * ORDERS && RBW % 16 == 0 && RBW / 16 <= LANES && RBS % 2 == 0 && RBS / 2 <= LANES, "PLE row shape");
+}
+// `ple_ngram_rows` for every token of a prompt chunk, from the resident table: token t is at
+// position p = start + t, and `history` holds the ids of p and of every position before it
+// (`embed_prefill` writes the chunk's). The same hash and row as the host `PleHash`, copied into
+// `rows` in the layout `ple_prefill_gather` reads: all tokens' HEADS x RBW weight bytes, then all
+// tokens' HEADS x RBS scale bytes. Block b takes tokens b, b + gridDim.x, ...; thread (h, lane)
+// copies one 16-byte weight chunk and one 2-byte scale chunk of head h's row.
+extern "C" __global__ void __launch_bounds__(ple_prefill_rows_ns::HEADS * ple_prefill_rows_ns::LANES)
+ple_prefill_rows(const int* history, int start, const long long* __restrict__ multipliers,
+                 const long long* __restrict__ sizes, const long long* __restrict__ offsets,
+                 const unsigned char* const* __restrict__ shard_weights, const unsigned char* const* __restrict__ shard_scales,
+                 unsigned char* __restrict__ rows, int tokens) {
+  using namespace ple_prefill_rows_ns;
+  const int h = threadIdx.x / LANES, lane = threadIdx.x % LANES, order = h / PER;
+  unsigned long long total = 0;
+#pragma unroll
+  for (int i = 0; i < HEADS; ++i) total += (unsigned long long)sizes[i];
+  const unsigned long long per_shard = (total + MULT - 1) / MULT * MULT / PARTS;
+  const long long size = sizes[h];
+  unsigned char* const scales = rows + (size_t)tokens * HEADS * RBW;
+  for (int t = blockIdx.x; t < tokens; t += gridDim.x) {
+    const long long p = (long long)start + t;
+    // Unsigned arithmetic has the bits of the host's wrapping i64 multiply and xor.
+    unsigned long long hash = (unsigned long long)(long long)history[p] * (unsigned long long)multipliers[0];
+    bool stopped = false;
+    for (int o = 0; o <= order; ++o) {
+      const long long q = p - 1 - o;
+      long long tok = EOS;
+      if (!stopped && q >= 0 && history[q] != EOS) tok = history[q];
+      else stopped = true;
+      hash ^= (unsigned long long)tok * (unsigned long long)multipliers[o + 1];
+    }
+    long long r = (long long)hash % size;
+    if (r < 0) r += size;
+    const unsigned long long g = (unsigned long long)offsets[h] + (unsigned long long)r;
+    const unsigned long long shard = g / per_shard, row = g % per_shard;
+    if (lane < RBW / 16)
+      reinterpret_cast<uint4*>(rows + (size_t)t * HEADS * RBW + h * RBW)[lane] = reinterpret_cast<const uint4*>(shard_weights[shard] + row * RBW)[lane];
+    if (lane < RBS / 2)
+      reinterpret_cast<unsigned short*>(scales + (size_t)t * HEADS * RBS + h * RBS)[lane] = reinterpret_cast<const unsigned short*>(shard_scales[shard] + row * RBS)[lane];
+  }
+}
+"#;
+
 /// Arguments of `ple_history_save`: a PLE layer's history ring, then the block it is saved into.
 pub const PLE_HISTORY_SAVE_ARGS: [&str; 2] = ["history", "block"];
 
@@ -2956,17 +3026,12 @@ fn ple_row_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
     // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
     if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {
-        let nvfp4 = matches!(crate::plan::Formats::new(m).ple_table(), crate::config::WeightFormat::Nvfp4 | crate::config::WeightFormat::Nvfp4WeightOnly);
-        let (rbw, rbs) = (ple.head_dim() / 2, ple.head_dim() / 16);
-        let fits = nvfp4 && ple.ngram_size >= 2 && rbw % 16 == 0 && rbw / 16 <= 8 && rbs % 2 == 0 && rbs / 2 <= 8;
-        let (status, args) = match (ple.eos_token, ple.split_parts) {
-            (Some(eos), Some(parts)) if fits => {
-                *src += &fill(PLE_NGRAM_ROWS, &[("HEADS", ple.heads().to_string()), ("PER", ple.heads_per_ngram.to_string()),
-                    ("ORDERS", (ple.ngram_size - 1).to_string()), ("RBW", rbw.to_string()), ("RBS", rbs.to_string()), ("EOS", eos.to_string()),
-                    ("MULT", ple.vocab_multiple.unwrap_or(1).to_string()), ("PARTS", parts.to_string())]);
+        let (status, args) = match ple_rows_shape(m) {
+            Some(shape) => {
+                *src += &fill(PLE_NGRAM_ROWS, &shape);
                 ("generated", PLE_NGRAM_ROWS_ARGS.to_vec())
             }
-            _ => ("planned", vec![]),
+            None => ("planned", vec![]),
         };
         kernels.push(KernelEntry { entry: "ple_ngram_rows".into(), file: "model.cu".into(), grid: [1, 1, 1], block: ple.heads() * 8, dyn_smem: 0, status, args });
         let bytes = ple_history_bytes(p).expect("a hybrid plan");
@@ -7054,6 +7119,17 @@ pub fn generate(p: &Plan) -> Generated {
         if let Some(i) = &p.input_prefill {
             src += &input_prefill_source(i, m.rms_eps);
             kernels.extend(input_prefill_entries(i));
+            // A chunk's PLE rows from the resident table, when `generate` holds it in GPU memory
+            // (SHA-1458). With the table on disk the host reads them instead.
+            let block = m.hybrid.as_ref().map_or(0, |h| h.ple.heads() * 8);
+            let (status, args) = match ple_rows_shape(m) {
+                Some(shape) => {
+                    src += &fill(PLE_PREFILL_ROWS, &shape);
+                    ("generated", PLE_PREFILL_ROWS_ARGS.to_vec())
+                }
+                None => ("planned", vec![]),
+            };
+            kernels.push(KernelEntry { entry: "ple_prefill_rows".into(), file: "model.cu".into(), grid: [i.row_blocks, 1, 1], block, dyn_smem: 0, status, args });
         }
         if let Some(x) = &p.hc_prefill {
             src += &hc_prefill_source(x, m.rms_eps);

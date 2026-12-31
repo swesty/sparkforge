@@ -99,6 +99,17 @@ pub fn chunked_check_tokens(per_chunk: usize, window: usize) -> usize {
     window.div_ceil(per_chunk).max(2) * per_chunk + 5
 }
 
+/// Bytes `verify::block_round` keeps beside the two loaded models, for a target whose streams take `row` bytes a position
+/// and whose arena takes `arena`: the reference drafter's buffers, both drafters' caches read back, the tapped streams of
+/// plain decode's `steps` positions on the host and of the chunked prompt's `chunked` positions on the device, and a copy
+/// of the arena. `None` on overflow.
+pub fn round_check_bytes(drafter: &DrafterPlan, steps: usize, chunked: usize, row: usize, arena: u64) -> Option<u64> {
+    let caches = drafter.buffers.iter().filter(|b| ["k_cache", "v_cache"].contains(&b.name)).map(|b| b.bytes);
+    let own = drafter.buffers.iter().map(|b| b.bytes).chain(caches.clone()).chain(caches).try_fold(arena, u64::checked_add)?;
+    let streams = steps.checked_add(chunked)?.checked_mul(row)?.checked_mul(drafter.spec.taps.len())?;
+    own.checked_add(u64::try_from(streams).ok()?)
+}
+
 #[cfg(feature = "cuda")]
 pub use device::{capture, finish, ingest, prompt, run, set_up, Drafter, Programs, Prompted};
 
@@ -312,15 +323,17 @@ mod device {
     }
 
     /// Takes `prompt` in as chunks, its last `window` positions also into the drafter's cache. `watch` is called behind
-    /// each stage of each chunk, as in [`ChunkRunner::ingest_staged`]. `s` is the runner's stream.
+    /// each stage of each chunk, as in [`ChunkRunner::ingest_staged`]. `s` is the runner's stream, and the runner copies its
+    /// PLE rows on the device ([`ChunkRunner::read_rows_on_device`]).
     ///
     /// # Safety
     /// As [`ChunkRunner::ingest_staged`], and nothing else may use the drafter's memory until the queued work is done.
     pub unsafe fn ingest(
         runner: &mut ChunkRunner<'_>, s: &CudaStream, drafter: &Drafter<'_>, prompt: &[u32],
-        gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>, mut watch: impl FnMut(&Range<usize>, Stage, &ChunkBuffers<'_>) -> Result<()>,
+        mut watch: impl FnMut(&Range<usize>, Stage, &ChunkBuffers<'_>) -> Result<()>,
     ) -> Result<()> {
         let window = drafter.plan.longest_context() as usize;
+        let gather = |_, _: &mut [u8]| Err(anyhow::anyhow!("the chunks' PLE rows are copied on the device, not gathered on the host"));
         // SAFETY: the caller's. The taps read a mixer's streams right behind it and write the drafter's own memory.
         unsafe {
             runner.ingest_staged(prompt, gather, |range, stage, buffers| {
@@ -356,20 +369,16 @@ mod device {
         let mut ids = Vec::new();
         let (first, secs) = match (chunked, memory.chunk()) {
             (Some(c), Some(chunk)) => {
-                let mut reader = PleReader::with_threads(PleReader::MAX_DEPTH, PleReader::CHUNK_THREADS)?;
                 let s = c.engine.stream().clone();
                 let mut runner = ChunkRunner::new(c.engine, c.generated, program, c.step, memory, graph.device(), chunk)?;
+                // The table is resident, so the chunks copy their PLE rows on the device (SHA-1458).
+                runner.read_rows_on_device(memory, graph.device(), &hash)?;
                 s.synchronize()?;
                 drop(c.admission.take());
                 let started = std::time::Instant::now();
                 // SAFETY: the decode graph is lent to the runner, so nothing else uses its memory, which holds no
                 // ingested position.
-                unsafe {
-                    ingest(&mut runner, &s, drafter, prompt, |range, out| {
-                        hash.chunk_rows(prompt, range, &mut ids)?;
-                        reader.gather(table, checkpoint, &ids, out)
-                    }, |_, _, _| Ok(()))
-                }?;
+                unsafe { ingest(&mut runner, &s, drafter, prompt, |_, _, _| Ok(())) }?;
                 (runner.token()?, started.elapsed().as_secs_f64())
             }
             (chunked, _) => {

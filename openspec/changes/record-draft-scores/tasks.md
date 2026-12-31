@@ -9,7 +9,7 @@
 
 ## 2. Verification on a GB10
 
-- [ ] 2.1 On the small checkpoint, compare the records with the drafts of real rounds at the same positions, and show that the check catches scores from another position's hidden states and a missing context; verify with `SPARKFORGE_TEST_BLOCK_ROUND=1 cargo test --release --features cuda --test block_round` on spark-5
+- [ ] 2.1 On the small checkpoint, compare the records with the drafts of real rounds at the same positions, and show that the check catches scores from another position's hidden states and a missing context; verify with `cargo test --release --features cuda --test block_round a_round_matches_plain_decode_on_gb10 -- --ignored` on spark-5
 
 ## 3. Measurement on spark-5, in one lane stop
 

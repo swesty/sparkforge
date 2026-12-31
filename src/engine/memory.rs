@@ -17,6 +17,14 @@ pub fn gather_bytes(table: &PleTable, chunk: Option<&ChunkPlan>) -> Result<u64> 
         .context("disk PLE workspace overflows")
 }
 
+/// Bytes of the tables `ple_prefill_rows` reads (`ChunkRunner::read_rows_on_device`): one 8-byte word per
+/// hash multiplier (the n-gram size), two per head (rows and first row) and two per shard (weight and scale
+/// addresses).
+pub fn row_table_bytes(program: &DecodeProgram<'_>, table: &PleTable) -> Result<u64> {
+    let ngram = program.plan.model.hybrid.as_ref().context("PLE rows need a hybrid model")?.ple.ngram_size;
+    Ok((u64::from(ngram) + 2 * table.heads.len() as u64 + 2 * table.shards.len() as u64) * 8)
+}
+
 /// Positions a speculative arena holds for `capacity` committed ones (`drafts + 1` provisional ones
 /// past them, parent design decision 8), and the drafts a round.
 fn round_room(program: &DecodeProgram<'_>, capacity: u32) -> Result<(u32, u32)> {
@@ -39,8 +47,11 @@ pub struct DecodeMemory {
 }
 
 impl DecodeMemory {
-    /// With `chunk`, the total also covers batched prompt ingestion: the chunk's own buffers and
-    /// its PLE gather.
+    /// With `chunk`, the total also covers batched prompt ingestion: the chunk's own buffers and,
+    /// with the PLE table on disk, its PLE gather. A resident table's chunks copy their rows on the
+    /// device (`ChunkRunner::read_rows_on_device`), so the total covers the tables that copy reads
+    /// ([`row_table_bytes`]), and one token's gather on the host, for decode steps that still read
+    /// their rows there (SHA-1458).
     pub fn prepare(
         program: &DecodeProgram<'_>,
         bound: &BoundDecode<'_>,
@@ -86,7 +97,12 @@ impl DecodeMemory {
                     .context("decode arena plus disk PLE workspace overflows")?,
             )
         } else {
+            // Resident: a decode step's host gather, and with prompt chunks the tables their row copy reads.
+            let tables = if chunk.is_some() { row_table_bytes(program, &weights.ple_table)? } else { 0 };
             overhead
+                .checked_add(gather_bytes(&weights.ple_table, None)?)
+                .and_then(|o| o.checked_add(tables))
+                .context("decode arena plus a decode step's PLE workspace overflows")?
         };
         weights
             .bytes
@@ -123,8 +139,9 @@ impl DecodeMemory {
     }
 
     /// [`Self::prepare_round`] with the prompt in chunks (task 5.5; design D7): the total also covers
-    /// the chunk's own buffers, its PLE gather on the host, and the buffers the MTP prefill reads a
-    /// prompt of `prompt` tokens' final streams from ([`super::chunk::StreamsOut::bytes`]).
+    /// the chunk's own buffers and the buffers the MTP prefill reads a prompt of `prompt` tokens'
+    /// final streams from ([`super::chunk::StreamsOut::bytes`]). The chunks copy their PLE rows on
+    /// the device from the resident table (SHA-1458), so no chunk gather runs on the host.
     pub fn prepare_round_chunked(
         program: &DecodeProgram<'_>,
         bound: &BoundDecode<'_>,
@@ -136,19 +153,16 @@ impl DecodeMemory {
         let streams = super::chunk::StreamsOut::bytes(program, &chunk, prompt)?;
         let (room, drafts) = round_room(program, capacity)?;
         let mut memory = Self::prepare(program, bound, checkpoint, PleMode::Resident, room, drafts + 2, Some(chunk))?;
-        let gather = gather_bytes(&memory.weights.ple_table, memory.chunk.as_ref())?;
         memory.overhead = memory
             .overhead
-            .checked_add(gather)
-            .and_then(|o| o.checked_add(streams))
+            .checked_add(streams)
             .context("speculative memory plus prompt chunks overflows")?;
         Ok(memory)
     }
 
     /// Memory for rounds with the separate drafter `checkpoint`, planned as `drafter` for blocks of `block` rows: `bound`
     /// is [`DecodeProgram::bind_block_speculation`]. The total also covers the drafter's weights, its buffers and its
-    /// largest host copy, and the prompt's PLE gather on the host. Refuses a `capacity` whose last block would pass the
-    /// last position of either model.
+    /// largest host copy. Refuses a `capacity` whose last block would pass the last position of either model.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_block_round(
         program: &DecodeProgram<'_>,
@@ -163,8 +177,7 @@ impl DecodeMemory {
             "{capacity} positions and a block of {block} rows exceed the {} positions both models have", plan.max_pos);
         let (room, drafts) = round_room(program, capacity)?;
         let mut memory = Self::prepare(program, bound, checkpoint, PleMode::Resident, room, drafts + 2, chunk)?;
-        let gather = gather_bytes(&memory.weights.ple_table, memory.chunk.as_ref())?;
-        memory.overhead = [gather, drafter.copy_bytes(), drafter.overhead_bytes(plan)]
+        memory.overhead = [drafter.copy_bytes(), drafter.overhead_bytes(plan)]
             .iter()
             .try_fold(memory.overhead, |total, &bytes| total.checked_add(bytes))
             .context("speculative memory plus the drafter overflows")?;
