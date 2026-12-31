@@ -409,6 +409,7 @@ over the layers that use them; section 1 has the measured prompt.
 | Flash Next step runtime (graph per step, arenas, sampler, PLE) | SHA-774 | merged | PR #68 (`675dad5`) |
 | QSA sparse attention rewrite (23.5 → 0.50 ms per step) | SHA-915 | merged | PR #82 (`71ae378`) |
 | PDL across the decode graph (−0.56 ms per token) | SHA-948 | merged | PR #89 (`a91d498`) |
+| Waiting kernels read step data with ordinary loads, a correctness fix: 31.76 → 31.81 ms per token over 6 pairs at 4K, within noise; a slowdown of up to about 1% is not ruled out | SHA-1466 | merged with this change | sparkforge-probes `SHA-1466-pdl-step-inputs` |
 | HyperConnection down, one row per CTA | SHA-941 | merged; no gain in the step | PR #90 (`1338fe6`) |
 | `moe_mixed_down` prefetch under PDL; faster `moe_router` top-k | SHA-995, SHA-942 | merged | PRs #126, #147 |
 | Lossless 12-bit storage, on by default (step below the 32 ms target) | SHA-916 | merged | PRs #151, #153, #157 |
