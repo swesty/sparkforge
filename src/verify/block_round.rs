@@ -144,6 +144,18 @@ struct CacheCopy {
 impl CacheCopy {
     fn read(s: &CudaStream, m: &Memory) -> Result<Self> { Ok(Self { k: read(s, m.buffers["k_cache"])?, v: read(s, m.buffers["v_cache"])? }) }
 
+    /// Puts the copy back, after all earlier work on the stream.
+    fn write(&self, s: &CudaStream, m: &Memory) -> Result<()> {
+        for (name, bytes) in [("k_cache", &self.k), ("v_cache", &self.v)] {
+            let at = m.buffers[name];
+            ensure!(bytes.len() as u64 == at.bytes, "a copy of {} bytes for {name}'s {}", bytes.len(), at.bytes);
+            s.synchronize()?;
+            // SAFETY: the span is live device memory of the copy's length, and nothing queued uses it any more.
+            unsafe { result::memcpy_htod_sync(at.ptr, bytes) }.with_context(|| format!("writing {name}"))?;
+        }
+        Ok(())
+    }
+
     /// The keys and values of position `pos`, a layer at a time.
     fn at<'c>(&'c self, p: &DrafterPlan, pos: usize) -> impl Iterator<Item = &'c [u8]> {
         let (row, ring) = (p.spec.kv_dim() as usize * 2, p.ring as usize);
@@ -456,17 +468,18 @@ impl Chooser for Always {
 }
 
 /// Times `steps` greedy tokens after each of `prompts` with every one of `kinds` in order, over one load of both models with a plan of
-/// several counts. Each starts from a copy of the state the prompt left, taken in one token at a time, and is compared with
-/// plain decode from it.
-pub fn time_counts(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, kinds: &[Replay], mut each: impl FnMut(usize, Vec<Timed>) -> Result<()>) -> Result<()> {
-    let (ring, longest) = (m.drafter_plan.ring as usize, prompts.iter().map(Vec::len).max().context("no prompts")?);
-    // The drafter's cache is not in the copy: what a run appends must not reach the prompt's positions.
-    ensure!(longest + steps + m.shape.rows as usize <= ring, "{longest} prompt tokens and {steps} more go around the drafter's cache of {ring}");
-    each_prompt(m, prompts, steps, longest, |memory| memory.arena().bytes(), |i, graph, l, prompted| {
-        let state = graph.read_arena()?;
+/// several counts. Each starts from a copy of the state the prompt left, the drafter's cache included, and is compared with plain decode
+/// from it. A prompt longer than `chunks_from` goes in as chunks.
+pub fn time_counts(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, kinds: &[Replay], mut each: impl FnMut(usize, Vec<Timed>) -> Result<()>) -> Result<()> {
+    let cache: u64 = m.drafter_plan.buffers.iter().filter(|b| ["k_cache", "v_cache"].contains(&b.name)).map(|b| b.bytes).sum();
+    each_prompt(m, prompts, steps, chunks_from, |memory| memory.arena().bytes() + cache, |i, graph, l, prompted| {
+        let (state, s) = (graph.read_arena()?, graph.stream().clone());
+        // Rounds after a long prompt go around the cache and over its last window.
+        let cache = CacheCopy::read(&s, l.drafter.memory())?;
         let plain = plain_on(graph, l.memory, m.checkpoint, &m.plan.model, prompts[i].iter().copied().chain([prompted.first]).collect(), steps)?;
         let timed = kinds.iter().map(|&replay| {
             graph.write_arena(&state)?;
+            cache.write(&s, l.drafter.memory())?;
             graph.stream().synchronize()?;
             let (mut always, mut rule) = (Always(0), CountRule::new());
             let chooser: Option<&mut dyn Chooser> = match replay {

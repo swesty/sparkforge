@@ -29,9 +29,9 @@ fn planned(m: &ModelSpec, prefill_tokens: u32, ctx: u32, drafts: u32, draft_head
 /// The draft counts to choose from, and their plan.
 const COUNTS: [u32; 4] = sparkforge::speculation::AUTO_DRAFTS;
 
-fn planned_counts(m: &ModelSpec, prefill_tokens: u32, ctx: u32, draft_head: bool) -> Plan {
-    let verify_rows = COUNTS.iter().map(|k| k + 1).collect();
-    let p = plan::build_stored(m, &GB10, &PlanOpts { prefill_tokens, ctx, verify_rows, mtp: None }, Bf16Storage::Auto).unwrap().with_draft_counts(&COUNTS).unwrap();
+fn planned_counts(m: &ModelSpec, prefill_tokens: u32, ctx: u32, counts: &[u32], draft_head: bool) -> Plan {
+    let verify_rows = counts.iter().map(|k| k + 1).collect();
+    let p = plan::build_stored(m, &GB10, &PlanOpts { prefill_tokens, ctx, verify_rows, mtp: None }, Bf16Storage::Auto).unwrap().with_draft_counts(counts).unwrap();
     if draft_head { p.with_draft_head(&(2..=MAX_DRAFTS).collect::<Vec<_>>()).unwrap() } else { p }
 }
 
@@ -135,7 +135,7 @@ fn source(g: &Generated) -> &str { &g.files.iter().find(|(name, _)| name == "mod
 #[test]
 fn rounds_of_several_counts_share_every_buffer() {
     let spec = ModelSpec::from_json(&read(FLASH_NEXT), None).unwrap();
-    let plan = planned_counts(&spec, 2048, 4096, true);
+    let plan = planned_counts(&spec, 2048, 4096, &COUNTS, true);
     assert_eq!((plan.block_drafts, plan.buffer_rows(3), plan.buffer_rows(8)), (Some(7), 8, 8));
     let (g, program) = (codegen::generate(&plan), DecodeProgram::build(&plan, 1).unwrap());
     let places = program.drafter_places(&drafter(&[5, 15, 25, 35, 45], &plan)).unwrap();
@@ -178,7 +178,7 @@ fn rounds_of_several_counts_share_every_buffer() {
 #[test]
 fn each_count_has_the_accept_kernels_of_a_fixed_one() {
     let spec = ModelSpec::from_json(&read(FLASH_NEXT), None).unwrap();
-    let g = codegen::generate(&planned_counts(&spec, 2048, 4096, true));
+    let g = codegen::generate(&planned_counts(&spec, 2048, 4096, &COUNTS, true));
     let part = |src: &str, name: &str| {
         let at = src.find(&format!("namespace {name} {{")).unwrap_or_else(|| panic!("no {name}"));
         let sampled = at + src[at..].find("accept_sampled").unwrap();
@@ -329,7 +329,7 @@ fn a_round_matches_plain_decode_on_gb10() {
     let mut failed = vec![];
     // Fixed counts, then rounds that change theirs.
     for (drafts, rows, counts) in [(4, 8, false), (4, 5, false), (7, 8, false), (1, 2, false), (7, 8, true)] {
-        let plan = if counts { planned_counts(&spec, 64, 256, false) } else { planned(&spec, 64, 256, drafts, false) };
+        let plan = if counts { planned_counts(&spec, 64, 256, &COUNTS, false) } else { planned(&spec, 64, 256, drafts, false) };
         let drafter_plan = DrafterPlan::new(&drafter.spec, &plan).unwrap();
         let (generated, drafter_generated) = (codegen::generate(&plan), drafter_codegen::generate(&drafter_plan, &GB10));
         let (engine, drafter_engine) = (Engine::load(&generated, INCLUDE).unwrap(), Engine::load(&drafter_generated, INCLUDE).unwrap());
@@ -379,7 +379,7 @@ fn a_round_matches_plain_decode_on_gb10() {
 /// scored with the 4-bit head. It needs the memory of both models, so nothing else may be loaded. It fails unless all of these are
 /// set: `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and `SPARKFORGE_DFLASH2_CHECKPOINT` name the two checkpoints' directories,
 /// `SPARKFORGE_BLOCK_PROMPTS` a JSON list of `{"name", "ids"}`, and `SPARKFORGE_BLOCK_SHAPE` is the drafts a round and the
-/// block's rows (`5,8`), or `counts` for rounds that choose between 2, 4, 6 and 7 drafts from a block of 8. `SPARKFORGE_BLOCK_FULL_HEAD=1` scores drafts with the full `lm_head`, as vLLM does, instead of its
+/// block's rows (`5,8`), or `counts` for rounds of several counts ([`TIMED`]) from a block of 8. `SPARKFORGE_BLOCK_FULL_HEAD=1` scores drafts with the full `lm_head`, as vLLM does, instead of its
 /// 4-bit copy.
 #[cfg(feature = "cuda")]
 fn on_the_checkpoints(run: impl FnOnce(&sparkforge::verify::Models<'_>, &[serde_json::Value], &[Vec<u32>], bool)) {
@@ -402,7 +402,7 @@ fn on_the_checkpoints(run: impl FnOnce(&sparkforge::verify::Models<'_>, &[serde_
     let draft_head = std::env::var("SPARKFORGE_BLOCK_FULL_HEAD").as_deref() != Ok("1");
     let ctx = (ids.iter().map(Vec::len).max().unwrap() + STEPS - 1) as u32 + rows;
     let tokens = sparkforge::engine::prefill::CHUNK_TOKENS;
-    let plan = if counts { planned_counts(&spec, tokens, ctx, draft_head) } else { planned(&spec, tokens, ctx, drafts, draft_head) };
+    let plan = if counts { planned_counts(&spec, tokens, ctx, &TIMED, draft_head) } else { planned(&spec, tokens, ctx, drafts, draft_head) };
     let drafter_plan = DrafterPlan::new(&drafter.spec, &plan).unwrap();
     let (generated, drafter_generated) = (codegen::generate(&plan), drafter_codegen::generate(&drafter_plan, &GB10));
     let started = std::time::Instant::now();
@@ -422,6 +422,9 @@ fn on_the_checkpoints(run: impl FnOnce(&sparkforge::verify::Models<'_>, &[serde_
 const STEPS: usize = 384;
 #[cfg(feature = "cuda")]
 const CHUNKS_FROM: usize = 1024;
+/// The counts [`on_the_checkpoints`] plans for `counts`: those the rule picks from, and 5, the best fixed count.
+#[cfg(feature = "cuda")]
+const TIMED: [u32; 5] = [2, 4, 5, 6, 7];
 
 /// The real models' rounds against plain decode, prompt by prompt, over one load ([`on_the_checkpoints`]). Run it with
 /// `--ignored`.
@@ -447,19 +450,19 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
     });
 }
 
-/// What reading each round's result costs, and the mean round of each count, on the real models with `SPARKFORGE_BLOCK_SHAPE=counts`
-/// ([`on_the_checkpoints`]): 7 drafts in batches and with the read, twice in turn, then 2, 4 and 6 with the read, then the counts the
-/// rule picks, from the same state after each prompt. One JSON line a run. Run it with `--ignored --exact --nocapture`.
+/// The rule against 5 drafts, what reading each round's result costs, and the mean round of each count, on the real models with
+/// `SPARKFORGE_BLOCK_SHAPE=counts` ([`on_the_checkpoints`]): 5 drafts and the rule's before and after 7 drafts in batches, then 7, 2, 4 and 6
+/// with the read, all from the same state after each prompt. One JSON line a run. Run it with `--ignored --exact --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GB10 with nothing else loaded, the target, the drafter and prompts (see the comment)"]
 fn the_checkpoints_cost_of_choosing_on_gb10() {
     on_the_checkpoints(|models, prompts, ids, _| {
         use sparkforge::verify::Replay::{self, Batches, Read, Rule};
-        let kinds = [Batches, Read(7), Batches, Read(7), Read(2), Read(4), Read(6), Rule];
+        let kinds = [Read(5), Rule, Batches, Read(7), Read(2), Read(4), Read(6), Rule, Read(5)];
         let (mut differ, mut total) = (vec![], vec![(0.0, 0); kinds.len()]);
         let started = std::time::Instant::now();
-        sparkforge::verify::time_counts(models, ids, STEPS, &kinds, |i, runs| {
+        sparkforge::verify::time_counts(models, ids, STEPS, CHUNKS_FROM, &kinds, |i, runs| {
             for (t, sum) in runs.iter().zip(&mut total) {
                 let (secs, o) = (t.rounds.decode_secs, &t.rounds.outcome);
                 *sum = (sum.0 + secs, sum.1 + o.replays);
@@ -474,7 +477,7 @@ fn the_checkpoints_cost_of_choosing_on_gb10() {
             let (secs, rounds) = kinds.iter().zip(&total).filter(|(k, _)| **k == kind).fold((0.0, 0), |a, (_, t)| (a.0 + t.0, a.1 + t.1));
             secs * 1e3 / rounds as f64
         };
-        let counts: serde_json::Map<_, _> = COUNTS.iter().map(|&k| (k.to_string(), mean(Read(k)).into())).collect();
+        let counts: serde_json::Map<_, _> = TIMED.iter().map(|&k| (k.to_string(), mean(Read(k)).into())).collect();
         println!("{}", serde_json::json!({ "added_ms_a_round": mean(Read(7)) - mean(Batches), "batched_ms": mean(Batches), "ms_by_count": counts }));
         assert!(differ.is_empty(), "{differ:#?}");
     });
