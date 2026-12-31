@@ -33,16 +33,18 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 | sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | – / **2.63 s** / – (prompt chunks, SHA-1361) |
 
 - **Answers can differ from run to run, even at temperature 0.** The default prompt path trades exact repeatability for speed. Pass
-  `--repeatable` to `generate` for the same output every time from the same build, machine, prompt and options. It costs time on the
-  prompt (REPEATABLE_COST) and 1.68 GB of memory; decode speed is the same.
+  `--repeatable` to `generate` for the same output every time from the same build, machine, prompt and options. It adds
+  0.64 s to a 16K prompt (2.63 to 3.27 s) and takes 1.68 GB more memory; decode speed is the same. On the real checkpoint 30 of 30 questions
+  got the same answer twice with it, and 16 of 30 without (SHA-1546).
 - **Decode** runs at 31.5–31.8 tok/s at 4K (31.5–31.8 ms a step), 11–12% faster than vLLM without speculation and 26–27%
   behind its production recipe, which uses speculative decoding. The last gain came from storing `lm_head` and the
   HyperConnection down matrices in a lossless 12-bit form: same output tokens, and 6,861 MB read per token in place
   of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
   merged as `c5b9214`; `main` has not been timed since.
 - **Time to first token:** a cold 16K prompt takes 2.63 s, 1.79× faster than vLLM without speculation and 1.75 times the
-  1.5 s target. Timed at `c3390aa`, where the prompt kernels round their own outputs to MXFP8 (SHA-1457); 2.73 s on `main` before it, in the same session. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
-  because more of the PLE table is read from the SSD. `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
+  1.5 s target. Timed at `c3390aa`, where the prompt kernels round their own outputs to MXFP8 (SHA-1457); 2.73 s on `main` before it, in the same session. Both have the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
+  because more of the PLE table is read from the SSD. `--ple resident` keeps the table in GPU memory and copies the rows there:
+  the prose prompt then took 2.61 and 2.69 s against 2.81 s on disk at `7d9d957`, for 26.8 GiB more memory (SHA-1458). `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
   are from when it fed the decode graph one token at a time. The GPU is never idle in a chunk, so only faster kernels can
   close the gap: the HyperConnection mixers took a third of it and the routed experts 28% at `f0842da`
   ([docs/performance.md](docs/performance.md), section 1).

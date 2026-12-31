@@ -258,6 +258,7 @@ spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
   (measured: the same directory). The cause is the prefill MoE
   `down`, which adds BF16 values with atomics in no fixed order: with a fixed order 0 of 81 repeats differ, with atomics 81 of 81
   on the small random model, and 0 and 27 of 27 on the checkpoint (measured: probes:SHA-1477-fixed-order-down).
+  Whole answers repeat with `generate --repeatable`, 30 of 30 (measured: probes:SHA-1546-repeatable), so use it to compare two versions' text.
 - **An earlier test, on 256 positions, failed one of four rules fixed before the run.** The rule asked that the two prefills differ from each other by no more
   than the shipped one differs from decode, as median rms logit difference: 0.2470 against 0.2136. The other three rules passed:
   distance from decode, top-1 agreement and time.

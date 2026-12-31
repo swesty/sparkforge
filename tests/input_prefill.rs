@@ -1,9 +1,9 @@
 //! The input stages at prefill (OpenSpec change `add-input-prefill`), host side: the plan, the
 //! generated kernels and the checks before a launch.
 use serde_json::{json, Value};
-use sparkforge::codegen::{self, INPUT_PREFILL_KERNELS};
+use sparkforge::codegen::{self, INPUT_PREFILL_KERNELS, PLE_PREFILL_ROWS_ARGS};
 use sparkforge::config::ModelSpec;
-use sparkforge::input_prefill::{check_embed, check_ple, EmbedChunk, Pending, PleChunk, PleWeights, Span};
+use sparkforge::input_prefill::{check_embed, check_ple, check_rows, EmbedChunk, Pending, PleChunk, PleRowTables, PleShape, PleWeights, Span};
 use sparkforge::plan::{self, InputPrefillPlan, Plan, PlanOpts};
 use sparkforge::target::{Target, GB10};
 
@@ -133,4 +133,77 @@ fn an_embedding_call_checks_the_history_up_to_the_chunks_last_position() {
     assert_eq!(check_embed(&i, &wide, 14, 100).unwrap_err().to_string(), "the embedded rows is written and overlaps the embedding table");
     let history = EmbedChunk { history: inside(x.history.bytes), ..x };
     assert_eq!(check_embed(&i, &history, 14, 100).unwrap_err().to_string(), "the token history is written and overlaps the embedding table");
+}
+
+/// SHA-1458: a chunk's PLE rows copied on the device from the resident table, generated with the
+/// table's shape (16 heads of 8 per n-gram order, rows of 80 weight and 10 scale bytes, EOS 248044,
+/// padded to a multiple of 128 over 128 shards) and launched over the input stages' row blocks.
+#[test]
+fn flash_next_generates_the_chunk_row_copy_from_the_resident_table() {
+    let p = plan_on(&raw(), &GB10);
+    let g = codegen::generate(&p);
+    let k = g.kernels.iter().find(|k| k.entry == "ple_prefill_rows").expect("ple_prefill_rows is in the manifest");
+    let rows = p.input_prefill.as_ref().unwrap().row_blocks;
+    assert_eq!((k.status, k.grid, k.block, k.dyn_smem, k.args.as_slice()), ("generated", [rows, 1, 1], 128, 0, PLE_PREFILL_ROWS_ARGS.as_slice()));
+    let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
+    assert!(src.contains("namespace ple_prefill_rows_ns {\nconstexpr int HEADS = 16, PER = 8, ORDERS = 2, RBW = 80, RBS = 10, LANES = 8;\n\
+        constexpr long long EOS = 248044;\nconstexpr unsigned long long MULT = 128, PARTS = 128;"));
+    // The manifest's arguments are the kernel's, in order.
+    let at = src.find("ple_prefill_rows(const").unwrap();
+    let signature = &src[at + "ple_prefill_rows(".len()..at + src[at..].find(')').unwrap()];
+    let names: Vec<&str> = signature.split(',').map(|a| a.trim().rsplit([' ', '*']).next().unwrap()).collect();
+    assert_eq!(names, PLE_PREFILL_ROWS_ARGS);
+    // A table with no shard count in the config cannot be addressed by shard, so the kernel is only planned.
+    let mut unsplit = raw();
+    assert!(unsplit["text_config"].as_object_mut().unwrap().remove("split_ngram_parts").is_some());
+    let p = plan_on(&unsplit, &GB10);
+    assert!(p.input_prefill.is_some(), "the input stages stay planned: {:?}", p.notes);
+    let g = codegen::generate(&p);
+    let k = g.kernels.iter().find(|k| k.entry == "ple_prefill_rows").unwrap();
+    assert_eq!((k.status, k.args.len()), ("planned", 0));
+    assert!(!g.files[0].1.contains("ple_prefill_rows_ns"));
+}
+
+fn row_tables(start: u64, t: u64) -> (PleShape, PleRowTables, Span) {
+    let span = |k: u64, bytes: u64| Span { ptr: k << 32, bytes };
+    let shape = PleShape { heads: 16, ngram: 3, shards: 128 };
+    let x = PleRowTables { history: span(1, (start + t) * 4), multipliers: span(2, 24), sizes: span(3, 128), offsets: span(4, 128),
+        shard_weights: span(5, 1024), shard_scales: span(6, 1024) };
+    (shape, x, span(7, t * 1440))
+}
+
+#[test]
+fn a_row_copy_with_a_short_misaligned_or_shared_buffer_is_refused() {
+    let i = input();
+    for (start, t) in [(0, 1), (14, 9), (0, 16_384), (16_384, 16_384)] {
+        let (shape, x, rows) = row_tables(start, t);
+        check_rows(&i, shape, &x, rows, start as u32, t as u32).unwrap();
+    }
+    let (shape, x, rows) = row_tables(14, 100);
+    let refused = |shape: PleShape, x: &PleRowTables, rows: Span| format!("{:#}", check_rows(&i, shape, x, rows, 14, 100).unwrap_err());
+    assert_eq!(format!("{:#}", check_rows(&i, shape, &x, rows, 0, 16_385).unwrap_err()), "a chunk of 16385 tokens is not in 1..=16384");
+    // The hash reads the ids before the chunk, which earlier chunks wrote.
+    assert_eq!(refused(shape, &PleRowTables { history: Span { bytes: 113 * 4, ..x.history }, ..x }, rows), "the token history holds 452 bytes; 100 tokens need 456");
+    assert_eq!(refused(shape, &x, Span { bytes: 143_999, ..rows }), "the packed rows holds 143999 bytes; 100 tokens need 144000");
+    assert!(refused(shape, &x, Span { ptr: rows.ptr + 4, ..rows }).contains("the packed rows at") && refused(shape, &x, Span { ptr: rows.ptr + 4, ..rows }).contains("16-byte aligned"));
+    assert_eq!(refused(PleShape { shards: 129, ..shape }, &x, rows), "the shard weights holds 1024 bytes; 100 tokens need 1032");
+    assert_eq!(refused(PleShape { ngram: 4, ..shape }, &x, rows), "the hash multipliers holds 24 bytes; 100 tokens need 32");
+    assert!(refused(PleShape { heads: 0, ..shape }, &x, rows).contains("has no rows to copy"));
+    // The copy may not write over the ids it hashes.
+    assert_eq!(refused(shape, &x, Span { ptr: x.history.ptr, ..rows }), "the packed rows is written and overlaps the token history");
+}
+
+/// `verify`'s synthetic PLE tables always split into the config's shards (codex-review fp:7786926473ce on #259): with
+/// padding to 128 rows, and with none, where the head sizes alone must sum to a multiple of the shard count.
+#[test]
+fn synthetic_ple_tables_split_into_their_shards() {
+    use sparkforge::engine::ple::synthetic_head_sizes;
+    for (heads, mult, parts) in [(16, 128, 128), (16, 1, 128), (16, 1, 1), (4, 3, 10), (1, 7, 128)] {
+        let sizes = synthetic_head_sizes(heads, mult, parts).unwrap();
+        assert_eq!(sizes.len(), heads);
+        assert!(sizes.windows(2).all(|w| w[0] != w[1]), "{sizes:?}");
+        assert!((sizes.iter().sum::<u64>().div_ceil(mult) * mult).is_multiple_of(parts), "{heads} {mult} {parts}: {sizes:?}");
+    }
+    assert_eq!(synthetic_head_sizes(16, 128, 128).unwrap(), (0..16).map(|i| 211 + 37 * i).collect::<Vec<u64>>(), "Flash Next's sizes are unchanged");
+    assert!(synthetic_head_sizes(16, 0, 128).is_err());
 }

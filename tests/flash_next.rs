@@ -175,8 +175,12 @@ fn with_grouped_prefill(mut kernels: Vec<&'static str>) -> Vec<&'static str> {
 }
 
 /// `kernels` followed by the token embedding's and PLE's prefill kernels.
+/// The input stages' prefill kernels, then the chunk row copy from a resident PLE table (SHA-1458).
+const INPUT_PREFILL: [&str; 7] = [codegen::INPUT_PREFILL_KERNELS[0], codegen::INPUT_PREFILL_KERNELS[1], codegen::INPUT_PREFILL_KERNELS[2],
+    codegen::INPUT_PREFILL_KERNELS[3], codegen::INPUT_PREFILL_KERNELS[4], codegen::INPUT_PREFILL_KERNELS[5], "ple_prefill_rows"];
+
 fn with_input_prefill(mut kernels: Vec<&'static str>) -> Vec<&'static str> {
-    kernels.extend(codegen::INPUT_PREFILL_KERNELS);
+    kernels.extend(INPUT_PREFILL);
     kernels
 }
 
@@ -239,7 +243,7 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
     // `moe_mixed_gate_up` and `moe_mixed_down`, the QSA indexer op is two kernels, three entries implement sampling,
     // the MXFP8 prefill GEMMs and their quantizer add seven, the grouped NVFP4 prefill adds five, and the MoE layer, the input stages, the mixers, QSA and Gated DeltaNet at prefill their own.
-    let layer = codegen::MOE_LAYER_PREFILL_KERNELS.len() + codegen::INPUT_PREFILL_KERNELS.len() + HC_PREFILL.len() + QSA_PREFILL.len() + GDN_PREFILL.len();
+    let layer = codegen::MOE_LAYER_PREFILL_KERNELS.len() + INPUT_PREFILL.len() + HC_PREFILL.len() + QSA_PREFILL.len() + GDN_PREFILL.len();
     assert_eq!(g.kernels.len(), p.ops.len() + 10 + 7 + layer);
     assert_eq!(generated(&g), (with_gdn_prefill(with_qsa_prefill(with_hc_prefill(with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), &MX8_GEMMS))), &HC_PREFILL))), 33 + 7 + layer));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
@@ -455,7 +459,7 @@ fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_mixers_and
     assert!(p.moe_layer.is_none());
     let g = codegen::generate(&p);
     assert_eq!(generated(&g), (with_gdn_prefill(with_qsa_prefill(with_hc_prefill(with_input_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&want), true, true), &MX8_GEMMS)), &HC_PREFILL))),
-        24 + 7 + codegen::INPUT_PREFILL_KERNELS.len() + HC_PREFILL.len() + QSA_PREFILL.len() + GDN_PREFILL.len()));
+        24 + 7 + INPUT_PREFILL.len() + HC_PREFILL.len() + QSA_PREFILL.len() + GDN_PREFILL.len()));
     // The router is generated but no layer composes, so the top-k op stays in the manifest as planned.
     assert!(g.kernels.iter().any(|k| k.entry == "moe_route_topk" && k.status == "planned"), "moe_route_topk is listed as planned");
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
@@ -698,7 +702,7 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     assert_eq!(generated(&g), (with_hc_prefill(with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
         "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true),
         &["gemm_qsa_in_proj_mxfp8", "gemm_qsa_o_proj_mxfp8", "gemm_shared_gate_up", "gemm_shared_down"]))), &HC_PREFILL),
-        30 + 5 + codegen::MOE_LAYER_PREFILL_KERNELS.len() + codegen::INPUT_PREFILL_KERNELS.len() + HC_PREFILL.len()));
+        30 + 5 + codegen::MOE_LAYER_PREFILL_KERNELS.len() + INPUT_PREFILL.len() + HC_PREFILL.len()));
     // `gemm_qsa_in_proj_mxfp8` reads the mixer's rows in MXFP8 whatever its name ends in.
     assert!(p.hc_prefill.as_ref().unwrap().quantize, "the mixer writes MXFP8 for the suffixed projection");
     let mut v = raw();
