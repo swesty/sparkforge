@@ -242,8 +242,8 @@ numbers recorded in the PR. CI has no GPU: it runs only
     `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
     105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so
     nothing else large fits beside it.
-  - The prompt goes in as chunks, then the MTP layer's caches are filled in blocks of 2,048 positions; `--token-by-token` runs
-    both one position at a time. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
+  - The prompt goes in as chunks, then the MTP layer's caches are filled in blocks of 2,048 positions; with `--token-by-token`
+    the prompt goes in one position at a time and the MTP layer's caches are filled in groups of 8, then singly for what is left over. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
   - It prints the time to first token and the MTP prefill's part of it, decode tok/s over the tokens after the first,
     rounds and replays, mean tokens emitted per round, the acceptance rate at each draft position, and the output ids.
     `--json` writes the same fields: `ttft_ms`, `mtp_prefill_ms`, `decode_tokens`, `decode_secs`, `decode_tok_s`,

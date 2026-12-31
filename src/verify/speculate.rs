@@ -22,7 +22,7 @@
 //! - every position's final streams from `hc_down_pre_m8` (the short last chunk by row) must equal
 //!   decode's final mixer run on that row, bit for bit;
 //! - the MTP prefill in blocks (SHA-1433, [`crate::engine::mtp_blocks`]) must leave the MTP layer's
-//!   caches as one row at a time does from the same streams, within [`crate::mtp_caches::MAX_CACHE`] (FP8 keys and
+//!   caches as one row at a time does from the same streams, over the rows the prompt writes, within [`crate::mtp_caches::MAX_CACHE`] (FP8 keys and
 //!   values within a code step beside it), and the groups of 8 bit for bit; the reference's caches moved by one position must not pass;
 //! - from one copy of the arena, up to [`PAIRED_STEPS`] greedy tokens after each of the three prefills must be the same
 //!   tokens, so the accepted drafts by position compare without another text's noise (reported; groups must be equal);
@@ -35,7 +35,7 @@ use crate::engine::{binding::Buffer, chunk::{ChunkRunner, StreamsOut}, graph::De
     prefill::ChunkPlan, program::DecodeProgram, speculate::{self, MtpPrefillBy}};
 use crate::input_prefill::Span;
 use crate::load_plan::PleReader;
-use crate::mtp_caches::{compare, Form};
+use crate::mtp_caches::{self, compare, Form};
 use crate::plan::Plan;
 use crate::runtime::Engine;
 use crate::speculation::Outcome;
@@ -236,16 +236,19 @@ fn chunked(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, long: &[u32], r
         format!("{} over {} rounds", parts.join(" / "), o.rounds)
     };
     let (by_row, want_drafts, _, want_run) = prefilled(MtpPrefillBy::Rows)?;
+    let indexer = p.qsa_indexer.as_ref().context("the MTP layer's indexer is not planned")?;
+    // In the order of `CACHES`.
+    let due = mtp_caches::written(long.len(), crate::codegen::qsa_ring_slots(p, indexer) as usize, indexer.compress_ratio as usize);
     let runs = [(MtpPrefillBy::Groups, true), (MtpPrefillBy::Blocks, prompted.has_blocks())];
     for (by, _) in runs.into_iter().filter(|r| r.1) {
         let (caches, drafts, secs, run) = prefilled(by)?;
         let groups = by == MtpPrefillBy::Groups;
         let mut ok = !groups || drafts == want_drafts;
         let mut text = vec![];
-        for ((&(name, fp8), got), want) in CACHES.iter().zip(&caches).zip(&by_row) {
+        for (((&(name, fp8), got), want), rows) in CACHES.iter().zip(&caches).zip(&by_row).zip(due) {
             // One position of K/V, one raw key or one compressed key: rows of a whole number of 128s.
-            let form = Form { fp8, row: if fp8 { m.kv_dim() as usize } else { 128 } };
-            let (passed, report) = compare(form, got, want, groups);
+            let form = Form { fp8, row: if fp8 { m.kv_dim() as usize } else { indexer.head_dim as usize } };
+            let (passed, report) = compare(form, rows, got, want, groups);
             ok &= passed;
             text.push(format!("{name} {report}"));
         }

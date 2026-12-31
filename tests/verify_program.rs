@@ -686,7 +686,7 @@ fn a_speculative_run_matches_plain_decode_on_gb10() {
 /// the whole layer one token at a time, bit for bit) over the prompt's first 40 tokens, then
 /// `verify::speculate_chunked` (blocks and groups of 8 against single rows) over the whole prompt. It takes all of a
 /// GB10's memory, so it runs only if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` names the checkpoint's
-/// directory and `SPARKFORGE_FLASH_NEXT_MTP_PROMPT` a file with a JSON array of token ids.
+/// directory and `SPARKFORGE_FLASH_NEXT_MTP_PROMPT` a file with a JSON array of at least 40 token ids.
 #[cfg(feature = "cuda")]
 #[test]
 fn the_checkpoint_s_mtp_prefill_matches_on_gb10() {
@@ -695,6 +695,7 @@ fn the_checkpoint_s_mtp_prefill_matches_on_gb10() {
     };
     use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
     let prompt: Vec<u32> = serde_json::from_slice(&std::fs::read(ids).unwrap()).unwrap();
+    let head = prompt.get(..40).unwrap_or_else(|| panic!("SPARKFORGE_FLASH_NEXT_MTP_PROMPT needs at least 40 token ids, not {}", prompt.len()));
     let resolved = resolve_checkpoint_dir(std::path::Path::new(&dir)).unwrap();
     let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
     let ck = Checkpoint::open_dir(&resolved).unwrap();
@@ -706,7 +707,7 @@ fn the_checkpoint_s_mtp_prefill_matches_on_gb10() {
     // Prompt chunks are captured graphs: the engine's own stream, and no cudarc events inside them.
     unsafe { e.ctx().disable_event_tracking() };
     let e = e.on_new_stream().unwrap();
-    let mut rows = sparkforge::verify::mtp_prefill(&plan, &g, &e, &ck, &prompt[..40]).unwrap();
+    let mut rows = sparkforge::verify::mtp_prefill(&plan, &g, &e, &ck, head).unwrap();
     rows.extend(sparkforge::verify::speculate_chunked(&plan, &g, &e, &ck, &prompt).unwrap());
     for r in &rows {
         println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
