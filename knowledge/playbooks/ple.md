@@ -42,6 +42,7 @@ normalized rows of t-3, t-6 and t-9, so a kernel that writes them out and reads 
 | `ple_prefill_apply` | 5,348–5,372 µs | 219 GB/s, 84% of 262.6 | measured |
 | `ple_prefill_commit` (history ring) | 4.5–5.1 µs | – | measured |
 | **PLE stage, five launches** | **19.87–20.07 ms** | – | measured |
+| `ple_prefill_rows` (rows from the resident table, SHA-1458) | 144.1 µs | synthetic 0.7 MB table in L2; not a DRAM figure | measured |
 
 Source: probes:runs/2026-12-27-SHA-1364-input-prefill-wide-filter-r1 to -r3 (spark-5, driver 580.178.04, CUDA 13.0,
 beside the idle vLLM lane; each time is a median after an L2 eviction, and the range covers the three runs). Operands
@@ -50,6 +51,9 @@ are random, not captured from the model. The chunk runner calls these kernels fo
 **Against vLLM:** its PLE stage took 31.9 ms for 15,360 tokens, and the stream combine before it, which
 `ple_prefill_apply` does itself, 3.4 ms: 37.7 ms scaled to 16,384 tokens (measured in the lab's trace
 `E-prefill-16k-current`; the scaling is arithmetic). Its time is in a full prefill and ours is isolated.
+
+`ple_prefill_rows`: probes:runs/2026-12-31-SHA-1458-verify-bench (spark-5, `7d9d957`, CUDA 13.0, the lane stopped). Its
+table is small enough to stay in L2, so the real table's scattered DRAM reads will be slower (unverified by how much).
 
 At one token, `gemv_ple_key_proj` takes 210.7 µs and `gemv_ple_value_proj` 55.5 µs (measured:
 [../bench-timing.md](../bench-timing.md)).
@@ -63,6 +67,18 @@ At one token, `gemv_ple_key_proj` takes 210.7 µs and `gemv_ple_value_proj` 55.5
 - **Load width matters.** The filter's 32 values per thread are contiguous. Reading them as thirty-two 2-byte loads
   instead of four 16-byte loads cost 0.46 ms of `ple_prefill_apply` (5.82 against 5.36 ms, measured:
   probes:runs/2026-12-27-SHA-1364-input-prefill-r1, -r2 against the runs above).
+- **The resident table takes the PLE read out of the time to first token.** A cold 16,384-token prose prompt took 2,605
+  and 2,685 ms with `--ple resident` against 2,811 to 2,815 ms with the 216 to 218 ms host read (measured:
+  probes:runs/2026-12-31-SHA-1458-prose-resident-2, -3 and prose-disk-1 to -3, `7d9d957`, spark-5, page cache dropped,
+  `gpu_shared: no`, `cpu_shared: no`). The cost is 26.8 GiB of GPU memory, 14.9 to 15.7 GiB left free after the
+  prompt chunk's memory against 42.6 to 42.7 on disk, and about 25 s more load. The 80 ms between the two resident runs
+  is unexplained.
+- **Overlapping the disk read with the GPU is closed, not built (SHA-1458).** With the table on disk, a one-chunk prompt
+  reads every row before its first kernel. Only the PLE stage, before layer 1, needs them, so an overlap could hide the
+  embedding and layer 0: about 61 ms if layer 0 takes the average of the 2,909 ms of kernels over 48 layers in the
+  `f0842da` trace (unverified inference), against a 216 to 218 ms read. Chunks after the first already read beside the
+  GPU. The resident table removes the whole read for anyone with 27 GiB to spare; vLLM's distinct-id `preadv` reads
+  (below) remain the way to shorten the disk read itself.
 - **The largest errors are BF16 ties, not chunking.** The gate is rounded to BF16 after a rounded dot product and
   score. Near a tie, a different summation order picks the neighbouring gate and moves a stream's whole row. Over
   262,144 token-streams, the chunk kernel landed a step away from the f64 reference 92 times and the decode kernel 93
@@ -106,12 +122,11 @@ does this stage in one pass.
   `ple_prefill_apply` reads them, but at 420 MB they cannot stay in L2 (inference). Decision experiment: a node-level
   trace of the first batched Flash Next prefill (SHA-1361), which stops the spark-5 lane; ask first.
 
-- **How fast is a device-side row gather for a prompt chunk?** With the table resident, the rows can be copied on the
-  GPU (`ple_ngram_rows` does it for MTP verify rows) instead of read on the host, where `ingest` reads them today
-  even with the table resident (code: `src/engine/speculate.rs`, `src/main.rs`, SHA-1458). Floor at 16,384 tokens:
-  about 64 MB of sectors read and written, 0.24 ms at 262.6 GB/s (unverified arithmetic; scattered reads run slower).
-  Decision experiment: the kernel's row in `verify --prefill-tokens 16384 --bench`, then a cold 16K prompt in both
-  table modes, which stops the spark-5 lane; ask first.
+- **How long does `ple_prefill_rows` take on the real table?** Its `verify` row (144 µs) reads a synthetic table that
+  stays in L2; the 28.8 GB table's rows come from DRAM, scattered. Floor at 16,384 tokens: about 64 MB of sectors,
+  0.24 ms at 262.6 GB/s (unverified arithmetic). It cannot be much more, since the resident runs saved 128 to 208 ms of a
+  216 to 218 ms read. Decision experiment: an nsys trace of `generate --ple resident` on the prose prompt, which stops the
+  spark-5 lane; ask first.
 
 ## Measuring on GB10
 
