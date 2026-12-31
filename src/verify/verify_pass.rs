@@ -36,6 +36,7 @@ use crate::plan::Plan;
 use crate::runtime::Engine;
 use crate::weights::Checkpoint;
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 
 /// The lowest index of the largest logit (NaN never wins, so -inf can; all NaN gives 0), as
 /// `argmax_advance` and `argmax_rows` choose.
@@ -70,15 +71,14 @@ struct Pass {
     header: [u32; 2],
 }
 
-/// The recurrent state a plain step reads: per layer its buffer and the bytes from its start.
-type State = Vec<(Buffer, Vec<u8>)>;
+/// The recurrent state a plain step reads: per layer its buffer and the SHA-256 of its bytes. Digests,
+/// because one Flash Next state is 115 MB, the check keeps k + 2 of them with the model loaded, and
+/// GB10's host and GPU share one memory pool.
+type State = Vec<(Buffer, [u8; 32])>;
 
-/// The buffers of `a` whose bytes differ from `b`'s, with how many do.
+/// The buffers of `a` whose bytes differ from `b`'s.
 fn state_differs(a: &State, b: &State) -> Vec<String> {
-    a.iter().zip(b).filter_map(|((buffer, x), (_, y))| {
-        let off = x.iter().zip(y).filter(|(p, q)| p != q).count() + x.len().abs_diff(y.len());
-        (off > 0).then(|| format!("{buffer:?}: {off} of {} bytes differ", x.len()))
-    }).collect()
+    a.iter().zip(b).filter(|((_, x), (_, y))| x != y).map(|((buffer, _), _)| format!("{buffer:?} differs")).collect()
 }
 
 /// The arena programs and the PLE gather that feeds them.
@@ -165,12 +165,12 @@ impl Runner<'_> {
         unsafe { self.graph.replay_also(self.fold) }
     }
 
+    /// The state's digests, read one buffer at a time.
     fn state(&mut self) -> Result<State> {
         self.state.iter().map(|&(buffer, bytes)| {
-            let mut b = self.graph.read(buffer)?;
+            let b = self.graph.read(buffer)?;
             ensure!(b.len() >= bytes, "{buffer:?} holds {} bytes, not {bytes}", b.len());
-            b.truncate(bytes);
-            Ok((buffer, b))
+            Ok((buffer, Sha256::digest(&b[..bytes]).into()))
         }).collect()
     }
 }
