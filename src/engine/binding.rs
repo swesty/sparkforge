@@ -28,7 +28,7 @@ pub enum Buffer {
     Wide(Stage, &'static str, u32),
     /// Byte view into a verify-pass output (`Wide`), usually one row of it.
     RowView(Stage, &'static str, u32, u64),
-    /// Byte view into a layer's state: a state slot or a saved block.
+    /// Byte view into a layer's state: a history slot or a saved block.
     LayerView(u32, &'static str, u64),
     Null,
 }
