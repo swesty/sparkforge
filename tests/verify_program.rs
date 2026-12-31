@@ -425,7 +425,7 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
     // final streams: the prompt's rows, the chunk's injections at YS and
     // eight normalized rows.
     {
-        use sparkforge::engine::{chunk::StreamsOut, prefill::ChunkPlan};
+        use sparkforge::engine::{chunk::StreamsOut, memory::row_table_bytes, prefill::ChunkPlan};
         let config = tiny_chunk_config();
         let written = ModelSpec::from_json(&config.to_string(), None).unwrap();
         let ts = common::hybrid_tensors(&written, "layers.1.ple", common::TINY_TABLE_ROWS);
@@ -442,8 +442,13 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         let row = u64::from(round_plan.model.hybrid.as_ref().unwrap().hc.streams) * u64::from(round_plan.model.hidden) * 2;
         let ys = u64::from(codegen::hc_down_stride(&round_plan)) * 2;
         assert_eq!(StreamsOut::sizes(&pr, &chunk, prompt).unwrap(), [100 * row, u64::from(chunk.tokens()) * ys, 8 * row]);
-        // No host gather for the chunks: they copy their PLE rows from the resident table (SHA-1458).
-        let extra = chunk.bytes().unwrap() + StreamsOut::bytes(&pr, &chunk, prompt).unwrap();
+        // No host gather for the chunks: they copy their PLE rows from the resident table, whose
+        // lookup tables admission counts (SHA-1458, codex-review fp:001efdfb5733 on #259).
+        let tables = row_table_bytes(&pr, &round.weights().ple_table).unwrap();
+        let heads = round.weights().ple_table.heads.len() as u64;
+        let shards = round.weights().ple_table.shards.len() as u64;
+        assert_eq!(tables, (u64::from(round_plan.model.hybrid.as_ref().unwrap().ple.ngram_size) + 2 * heads + 2 * shards) * 8);
+        let extra = chunk.bytes().unwrap() + StreamsOut::bytes(&pr, &chunk, prompt).unwrap() + tables;
         let chunked = DecodeMemory::prepare_round_chunked(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity, chunk, prompt).unwrap();
         assert_eq!(chunked.total_bytes(), round.total_bytes() + extra);
         assert_eq!((chunked.weights().bytes, chunked.arena().bytes()), (round.weights().bytes, round.arena().bytes()));

@@ -16,6 +16,14 @@ pub fn gather_bytes(table: &PleTable, chunk: Option<&ChunkPlan>) -> Result<u64> 
         .context("disk PLE workspace overflows")
 }
 
+/// Bytes of the tables `ple_prefill_rows` reads (`ChunkRunner::read_rows_on_device`): one 8-byte word per
+/// hash multiplier (the n-gram size), two per head (rows and first row) and two per shard (weight and scale
+/// addresses).
+pub fn row_table_bytes(program: &DecodeProgram<'_>, table: &PleTable) -> Result<u64> {
+    let ngram = program.plan.model.hybrid.as_ref().context("PLE rows need a hybrid model")?.ple.ngram_size;
+    Ok((u64::from(ngram) + 2 * table.heads.len() as u64 + 2 * table.shards.len() as u64) * 8)
+}
+
 /// Positions a speculative arena holds for `capacity` committed ones (`drafts + 1` provisional ones
 /// past them, parent design decision 8), and the drafts a round.
 fn round_room(program: &DecodeProgram<'_>, capacity: u32) -> Result<(u32, u32)> {
@@ -40,8 +48,9 @@ pub struct DecodeMemory {
 impl DecodeMemory {
     /// With `chunk`, the total also covers batched prompt ingestion: the chunk's own buffers and,
     /// with the PLE table on disk, its PLE gather. A resident table's chunks copy their rows on the
-    /// device (`ChunkRunner::read_rows_on_device`), and the total covers one token's gather on the
-    /// host, for decode steps that still read their rows there (SHA-1458).
+    /// device (`ChunkRunner::read_rows_on_device`), so the total covers the tables that copy reads
+    /// ([`row_table_bytes`]), and one token's gather on the host, for decode steps that still read
+    /// their rows there (SHA-1458).
     pub fn prepare(
         program: &DecodeProgram<'_>,
         bound: &BoundDecode<'_>,
@@ -86,8 +95,11 @@ impl DecodeMemory {
                     .context("decode arena plus disk PLE workspace overflows")?,
             )
         } else {
+            // Resident: a decode step's host gather, and with prompt chunks the tables their row copy reads.
+            let tables = if chunk.is_some() { row_table_bytes(program, &weights.ple_table)? } else { 0 };
             overhead
                 .checked_add(gather_bytes(&weights.ple_table, None)?)
+                .and_then(|o| o.checked_add(tables))
                 .context("decode arena plus a decode step's PLE workspace overflows")?
         };
         weights

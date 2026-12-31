@@ -446,7 +446,8 @@ mod device {
                 }
                 anyhow::bail!("the PLE shard {name} is not a loaded tensor")
             };
-            // Five tables of 8-byte words: multipliers, head sizes, head offsets, shard weights, shard scales.
+            // Five tables of 8-byte words: multipliers, head sizes, head offsets, shard weights, shard scales
+            // (`memory::row_table_bytes`, which admission counts).
             let mut words: Vec<Vec<u64>> = vec![
                 hash.multipliers().iter().map(|&m| m as u64).collect(),
                 table.heads.iter().map(|&(_, n)| n).collect(),
@@ -466,8 +467,10 @@ mod device {
             };
             let [multipliers, sizes, offsets, shard_weights, shard_scales] = [0, 1, 2, 3, 4].map(|i| span(words[i].len()));
             let history = self.buffers.embed()?.history;
+            // Only once the tables are on the device: a failure leaves the runner gathering on the host.
+            s.synchronize()?;
             self.device_rows = Some((PleRowTables { history, multipliers, sizes, offsets, shard_weights, shard_scales }, tables));
-            Ok(s.synchronize()?)
+            Ok(())
         }
 
         /// Whether chunks copy their PLE rows on the device ([`ChunkRunner::read_rows_on_device`]).

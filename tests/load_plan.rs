@@ -652,7 +652,7 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
 
 #[test]
 fn decode_memory_counts_a_prompt_chunk_and_refuses_one_with_missing_kernels() {
-    use sparkforge::engine::{memory::{gather_bytes, DecodeMemory}, prefill::ChunkPlan, program::DecodeProgram};
+    use sparkforge::engine::{memory::{gather_bytes, row_table_bytes, DecodeMemory}, prefill::ChunkPlan, program::DecodeProgram};
     let mut config = common::decodable_tiny_config();
     // The grouped prefill GEMMs need expert widths of whole 128s.
     for width in ["moe_intermediate_size", "shared_expert_intermediate_size"] {
@@ -671,9 +671,11 @@ fn decode_memory_counts_a_prompt_chunk_and_refuses_one_with_missing_kernels() {
     let chunk = || ChunkPlan::new(&program, &bound, 4096).unwrap();
     let prepare = |mode, chunk| DecodeMemory::prepare(&program, &bound, &ck, mode, 128, 1, chunk).unwrap();
 
-    // Resident rows need no gather, so only the chunk's own buffers are added.
-    let resident = prepare(PleMode::Resident, Some(chunk())).total_bytes() - prepare(PleMode::Resident, None).total_bytes();
-    assert_eq!(resident, chunk().bytes().unwrap());
+    // Resident rows need no gather on the host: the chunk adds its own buffers and the tables its
+    // row copy on the device reads (SHA-1458).
+    let with_chunk = prepare(PleMode::Resident, Some(chunk()));
+    let resident = with_chunk.total_bytes() - prepare(PleMode::Resident, None).total_bytes();
+    assert_eq!(resident, chunk().bytes().unwrap() + row_table_bytes(&program, &with_chunk.weights().ple_table).unwrap());
     // On disk the gather runs after the load, so the total takes the larger of the two. This
     // table's rows are small: the load's staging buffer is the larger.
     let disk = prepare(PleMode::Disk, Some(chunk()));
