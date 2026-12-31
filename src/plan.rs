@@ -2038,6 +2038,13 @@ fn format_slug(f: WeightFormat) -> String {
     }
 }
 
+/// Whether the MXFP8 GEMM of `linear` reads the attention mixer's output: GDN's or QSA's input projection, under its
+/// plain name or, where another format is more common, with its format suffix ([`class_linears`]).
+fn reads_mixer(linear: &str) -> bool {
+    let suffix = format!("_{}", format_slug(WeightFormat::Mxfp8));
+    ["gdn_in_proj", "qsa_in_proj"].contains(&linear.strip_suffix(&suffix).unwrap_or(linear))
+}
+
 /// One linear per format group of a class: the most common format keeps the plain name, the
 /// others get a format suffix (for example `gdn_in_proj_qkv_bf16`).
 fn class_linears(name: &str, n: u32, k: u32, copies: u32, active: u32, groups: &[(WeightFormat, u32)], notes: &mut Vec<String>) -> Vec<Linear> {
@@ -2940,7 +2947,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), &mx8_gemm, t, &mut notes);
     let input_prefill = plan_input_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
     let hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)),
-        mx8_gemm.iter().any(|g| ["gdn_in_proj", "qsa_in_proj"].contains(&g.linear.as_str())), t, &mut notes);
+        mx8_gemm.iter().any(|g| reads_mixer(&g.linear)), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     let gdn_widths: Vec<GdnWidth> = gdn.iter().flat_map(|d| verify_rows.iter().map(|&rows| plan_gdn_width(d, rows))).collect();
     if gdn.is_some() {

@@ -697,8 +697,10 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
     assert_eq!(generated(&g), (with_hc_prefill(with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
         "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true),
-        &["gemm_qsa_in_proj_mxfp8", "gemm_qsa_o_proj_mxfp8", "gemm_shared_gate_up", "gemm_shared_down"]))), &HC_PREFILL[..2]),
-        30 + 5 + codegen::MOE_LAYER_PREFILL_KERNELS.len() + codegen::INPUT_PREFILL_KERNELS.len() + 2));
+        &["gemm_qsa_in_proj_mxfp8", "gemm_qsa_o_proj_mxfp8", "gemm_shared_gate_up", "gemm_shared_down"]))), &HC_PREFILL),
+        30 + 5 + codegen::MOE_LAYER_PREFILL_KERNELS.len() + codegen::INPUT_PREFILL_KERNELS.len() + HC_PREFILL.len()));
+    // `gemm_qsa_in_proj_mxfp8` reads the mixer's rows in MXFP8 whatever its name ends in.
+    assert!(p.hc_prefill.as_ref().unwrap().quantize, "the mixer writes MXFP8 for the suffixed projection");
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));

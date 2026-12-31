@@ -463,13 +463,15 @@ impl Ctx<'_> {
         mp::shared_quant(e, sk, w, &dx, tokens as u32, scratch)?;
         let (row, scales) = (crate::fp4::quant_row_bytes(h), h / mx8::BLOCK);
         let got = [s.memcpy_dtov(&scratch.shared_x_values)?, s.memcpy_dtov(&scratch.shared_x_scales)?, s.memcpy_dtov(&scratch.q)?];
+        let gates = s.memcpy_dtov(&scratch.shared_gates)?;
         poison(&s, scratch, l.topk as usize)?;
         mp::separate_quantizers(e, sk, w, &dx, tokens as u32, scratch)?;
         let want = [s.memcpy_dtov(&scratch.shared_x_values)?, s.memcpy_dtov(&scratch.shared_x_scales)?, s.memcpy_dtov(&scratch.q)?];
         let n: Vec<usize> = got.iter().zip(&want).map(|(a, b)| differing(a, b)).collect();
-        let past = got.iter().zip([h, scales, row]).map(|(b, r)| b[tokens * r..].iter().filter(|&&v| v != 0xff).count()).sum::<usize>();
+        let past = got.iter().zip([h, scales, row]).map(|(b, r)| b[tokens * r..].iter().filter(|&&v| v != 0xff).count()).sum::<usize>()
+            + gates[tokens..].iter().flat_map(|v| v.to_ne_bytes()).filter(|&v| v != 0xff).count();
         let err = if n.iter().sum::<usize>() + past == 0 { 0.0 } else { f64::INFINITY };
-        self.push("quant_mx8_fp4_rows_gate", format!("{tokens} tok of edge values and random bits: {} MXFP8 bytes and {} NVFP4 bytes differ from the separate quantizers', {past} written past the last row", n[0] + n[1], n[2]), err, None, 0.0);
+        self.push("quant_mx8_fp4_rows_gate", format!("{tokens} tok of edge values and random bits: {} MXFP8 bytes and {} NVFP4 bytes differ from the separate quantizers', {past} bytes of either or of the gates written past the last token", n[0] + n[1], n[2]), err, None, 0.0);
         Ok(err)
     }
 

@@ -566,19 +566,28 @@ impl Ctx<'_> {
         for (tokens, mut cuts) in lengths {
             cuts.retain(|&c| c < tokens);
             let first = later(run, tokens);
-            let mut call = |parts: &[Range<usize>]| -> Result<Outputs> {
+            // The outputs of the parts, and the bytes that the attention writing MXFP8 has wrong after any of them.
+            let mut call = |parts: &[Range<usize>]| -> Result<(Outputs, usize)> {
                 dev.reset(&s, x, z, first)?;
+                let mut wrong = 0;
                 for part in parts {
-                    // SAFETY: the ranges are `dev`'s live allocations.
-                    unsafe { run.attention(&dev.weights(&s), &dev.caches(&s), &dev.chunk(&s, z, part.start), (first + part.start) as u32, part.len() as u32)? };
+                    let (w, c, start, n) = (dev.weights(&s), dev.caches(&s), (first + part.start) as u32, part.len() as u32);
+                    // SAFETY: the ranges are `dev`'s live allocations; the first call leaves the second one's inputs.
+                    unsafe {
+                        run.attention(&w, &c, &dev.chunk(&s, z, part.start), start, n)?;
+                        run.attend(&w, &c, &dev.chunk_mx8(&s, z, part.start), start, n)?;
+                    }
+                    // Every row so far: a part must also leave the ones before it alone, and those after it unwritten.
+                    wrong += dev.out_mx8.differ(&s, &s.memcpy_dtov(&dev.out.slice(..part.end * wide))?)?;
                 }
-                dev.read(&s)
+                Ok((dev.read(&s)?, wrong))
             };
-            let whole = call(&[0..tokens])?;
+            let (whole, mut mx8_wrong) = call(&[0..tokens])?;
             let mut err = 0f64;
             let mut differ = vec![];
             for (name, cut) in [("a second run".to_string(), 0)].into_iter().chain(cuts.iter().map(|&c| (format!("the split at {c}"), c))) {
-                let again = if cut == 0 { call(&[0..tokens])? } else { call(&[0..cut, cut..tokens])? };
+                let (again, wrong) = if cut == 0 { call(&[0..tokens])? } else { call(&[0..cut, cut..tokens])? };
+                mx8_wrong += wrong;
                 if cut % QSA_PREFILL_TOKENS as usize == 0 {
                     if again != whole {
                         differ.push(name);
@@ -595,7 +604,9 @@ impl Ctx<'_> {
             }
             self.push_covering(ROW, &QSA_PREFILL_KERNELS, format!("{tokens} tok run twice and split at {cuts:?}: {}",
                 if differ.is_empty() { "caches bitwise, output bitwise or, at a cut inside a block, in tolerance".into() } else { format!("{} DIFFERS", differ.join(", ")) }), err, None, 0.0);
-            all = all.max(err);
+            self.push(QSA_PREFILL_ATTENTION_MX8_KERNEL, format!("{tokens} tok run twice and split at {cuts:?}: {mx8_wrong} bytes differ from the host quantizer of {}'s output, after every part", QSA_PREFILL_KERNELS[2]),
+                exact(mx8_wrong), None, 0.0);
+            all = all.max(err).max(exact(mx8_wrong));
             if tokens == short {
                 all = all.max(self.qsa_against_decode(run, x, dev, z, &whole, tokens)?);
             }

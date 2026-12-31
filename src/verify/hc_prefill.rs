@@ -250,11 +250,13 @@ impl Ctx<'_> {
         let mut all = 0f64;
         let (combine, down) = if plan.one_pass { (HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_KERNEL) } else { ("hc_prefill_combine", "hc_prefill_down") };
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
-            let mut errs = [0f64; 5];
+            let (mut errs, mut differ) = ([0f64; 5], 0);
             for kind in [Kind::First, Kind::Combining, Kind::Final] {
-                for (a, b) in errs.iter_mut().zip(self.mixer_against_f64(&run, &host, &mut dev, &shape, tokens, kind)?) {
+                let (e, wrong) = self.mixer_against_f64(&run, &host, &mut dev, &shape, tokens, kind)?;
+                for (a, b) in errs.iter_mut().zip(e) {
                     *a = a.max(b);
                 }
+                differ += wrong;
             }
             let case = |what: &str| format!("{tokens} tok, first, combining and final mixer: {what}");
             if plan.unpack {
@@ -264,7 +266,7 @@ impl Ctx<'_> {
             self.push(down, case("sampled rows and columns"), errs[2], None, 0.0);
             self.push("hc_prefill_up", case("sampled rows and columns"), errs[3], None, 0.0);
             if plan.quantize {
-                self.push(HC_PREFILL_UP_MX8_KERNEL, case("every byte against the host quantizer of hc_prefill_up's output"), errs[4], None, 0.0);
+                self.push(HC_PREFILL_UP_MX8_KERNEL, case(&format!("{differ} bytes differ from the host quantizer of hc_prefill_up's output")), errs[4], None, 0.0);
             }
             all = errs.iter().fold(all, |a, &b| a.max(b));
         }
@@ -307,8 +309,8 @@ impl Ctx<'_> {
     }
 
     /// The errors of the unpack, combine, down and up kernels, and of the up that writes MXFP8, over one
-    /// chunk. A value written outside the chunk's rows makes its kernel's error infinite.
-    fn mixer_against_f64(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape, tokens: usize, kind: Kind) -> Result<[f64; 5]> {
+    /// chunk, and that last one's wrong bytes. A value written outside the chunk's rows makes its kernel's error infinite.
+    fn mixer_against_f64(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape, tokens: usize, kind: Kind) -> Result<([f64; 5], usize)> {
         let s = self.e.stream().clone();
         let (h, sn, l, wide, eps) = (shape.h, shape.s, shape.l, shape.wide(), self.p.model.rms_eps);
         dev.reset(&s)?;
@@ -320,9 +322,9 @@ impl Ctx<'_> {
             Some(rows) => {
                 // SAFETY: as above; the call left every input of the up kernel.
                 unsafe { run.up(&dev.weights(&s, kind), &MixerChunk { out: rows.from(&s, 0), ..dev.chunk(&s, shape, 0, kind) }, tokens as u32)? };
-                exact(rows.differ(&s, &o.out[..tokens * h])?)
+                rows.differ(&s, &o.out[..tokens * h])?
             }
-            None => 0.0,
+            None => 0,
         };
 
         let unpack = match &dev.packed {
@@ -413,7 +415,7 @@ impl Ctx<'_> {
             max_err_scaled(&to_f32(&got), &want)
         });
         up = up.max(worst(every));
-        Ok([past(unpack, clean[0]), past(combine, clean[1]), past(down, clean[2]), past(up, clean[3]), mx8])
+        Ok(([past(unpack, clean[0]), past(combine, clean[1]), past(down, clean[2]), past(up, clean[3]), exact(mx8)], mx8))
     }
 
     /// One token and two token tiles, the second of one row, in buffers of exactly those rows, on states
@@ -430,11 +432,12 @@ impl Ctx<'_> {
                 w_down: x.w_down.clone(), w_inject: x.w_inject.clone(), w_up: x.w_up.clone(),
             };
             let mut dev = Device::new(&s, &host, shape, run.plan, tokens, tokens as u32, 0)?;
-            let mut err = 0f64;
+            let (mut err, mut differ) = (0f64, 0);
             for kind in [Kind::First, Kind::Combining, Kind::Final] {
-                err = worst(self.mixer_against_f64(run, &host, &mut dev, shape, tokens, kind)?.to_vec()).max(err);
+                let (e, wrong) = self.mixer_against_f64(run, &host, &mut dev, shape, tokens, kind)?;
+                (err, differ) = (worst(e.to_vec()).max(err), differ + wrong);
             }
-            self.push_covering(ROW, &covers, format!("{tokens} tok in buffers of exactly that size, large and tiny squares: every stage"), err, None, 0.0);
+            self.push_covering(ROW, &covers, format!("{tokens} tok in buffers of exactly that size, large and tiny squares: every stage, {differ} MXFP8 bytes wrong"), err, None, 0.0);
             all = all.max(err);
         }
         Ok(all)

@@ -19,7 +19,7 @@ projections' values, the recurrent layer's output in MXFP8 and one convolution t
 
 ### Requirement: The mixer's MXFP8 form is planned where a GEMM reads it
 
-The mixer prefill plan SHALL say that its MXFP8 form is needed when `gdn_in_proj` or `qsa_in_proj` has a planned MXFP8 GEMM, and the chunk plan SHALL then size the attention mixer's output in MXFP8: a byte a value and a byte a block of 32. The MoE mixer's output SHALL stay BF16.
+The mixer prefill plan SHALL say that its MXFP8 form is needed when `gdn_in_proj` or `qsa_in_proj` has a planned MXFP8 GEMM, under its plain name or with a format suffix, and the chunk plan SHALL then size the attention mixer's output in MXFP8: a byte a value and a byte a block of 32. The MoE mixer's output SHALL stay BF16.
 
 #### Scenario: Flash Next at 16K
 - **WHEN** the chunk plan is made for Flash Next at 16,384 tokens
