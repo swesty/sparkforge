@@ -1136,6 +1136,10 @@ pub struct HcPrefillPlan {
     /// [`Plan::with_hc_exact`] plans the other one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub one_pass: bool,
+    /// Beside the one pass, the plan has the combine and the down kernel too: the MTP layer's blocks run
+    /// them, because its caches are held to those of one position at a time.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exact_too: bool,
     /// An MXFP8 GEMM reads the attention mixers' output (`gdn_in_proj` or `qsa_in_proj`), so `hc_prefill_up_mx8`,
     /// which writes it quantized, is generated too.
     pub quantize: bool,
@@ -1153,6 +1157,11 @@ pub struct HcPrefillTile {
 }
 
 impl HcPrefillPlan {
+    /// Shared memory of `hc_prefill_down`, which `down` holds only without the one pass.
+    pub fn exact_down_smem(&self) -> u32 {
+        self.down.smem_bytes - if self.one_pass { hc_one_pass_smem(self.down.tokens, self.down.k) as u32 } else { 0 }
+    }
+
     /// Down output rows with the injection rows, rounded up to the 8 of an `mma.sync` tile: the
     /// width of a row of partial sums.
     pub fn partial_width(&self) -> u32 {
@@ -1223,7 +1232,7 @@ fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, quantize: bool, t: 
     let tile = |threads: u32, smem: u64, blocks_per_sm: u32| HcPrefillTile { tokens: tile, k, stages, threads, smem_bytes: smem as u32, blocks_per_sm };
     Some(HcPrefillPlan {
         tokens, hidden, streams, lowrank, combine_blocks: HC_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
-        down: tile(down_threads, if one_pass { one_pass_smem } else { down_smem }, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass, quantize,
+        down: tile(down_threads, if one_pass { one_pass_smem } else { down_smem }, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass, exact_too: false, quantize,
     })
 }
 
@@ -2730,8 +2739,8 @@ impl Plan {
             anyhow::bail!("the exact mixer needs a mixer prefill plan: {}", why.map_or("this model has no HyperConnection mixers", |n| n));
         };
         if x.one_pass {
-            x.down.smem_bytes -= hc_one_pass_smem(x.down.tokens, x.down.k) as u32;
-            x.one_pass = false;
+            x.down.smem_bytes = x.exact_down_smem();
+            (x.one_pass, x.exact_too) = (false, false);
         }
         Ok(self)
     }
@@ -2970,7 +2979,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let mx8_gemm: Vec<Mx8GemmPlan> = ls.iter().filter_map(|l| plan_gemm_mx8(l, o.prefill_tokens, t)).collect();
     let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), &mx8_gemm, t, &mut notes);
     let input_prefill = plan_input_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
-    let hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)),
+    let mut hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)),
         mx8_gemm.iter().any(|g| reads_mixer(&g.linear)), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     let gdn_widths: Vec<GdnWidth> = gdn.iter().flat_map(|d| verify_rows.iter().map(|&rows| plan_gdn_width(d, rows))).collect();
@@ -3049,7 +3058,14 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         }
     }
     let mtp = match (mtp_drafts, &m.hybrid) {
-        (Some(k), Some(h)) => Some(plan_mtp(m, h, &formats, k, t, &mut notes)?),
+        (Some(k), Some(h)) => {
+            let mut mtp = plan_mtp(m, h, &formats, k, t, &mut notes)?;
+            mtp.prefill = plan_mtp_prefill(&mtp.linears, h.hc.streams, hc_prefill.as_ref(), qsa_prefill.as_ref(), t, &mut notes);
+            if let Some(x) = hc_prefill.as_mut().filter(|_| mtp.prefill.is_some()) {
+                x.exact_too = x.one_pass;
+            }
+            Some(mtp)
+        }
         _ => None,
     };
     // Sparse attention reads at most the selected positions, so its splits are sized for those.
@@ -3099,9 +3115,26 @@ pub fn decode_ceiling_over(m: &ModelSpec, t: &Target, prefill_tokens: u32, from:
     (to - from) as f64 / secs
 }
 
-/// Rows of one MTP prefill launch (design D7): the prompt's MTP positions run in groups of 8 on
-/// the width-8 variants.
+/// Rows of one MTP prefill launch beside a token-by-token prompt (design D7): its MTP positions run
+/// in groups of 8 on the width-8 variants. After prompt chunks they run in blocks ([`MtpPrefillPlan`]).
 pub const MTP_PREFILL_ROWS: u32 = 8;
+
+/// Most prompt positions one block of the MTP prefill takes (SHA-1433): it bounds the block's
+/// scratch, about 91 KB a position on Flash Next.
+pub const MTP_PREFILL_BLOCK: u32 = 2048;
+
+/// The MTP prefill over blocks of prompt positions (SHA-1433): the layer's BF16 products as GEMMs,
+/// around the target's mixer and sparse-attention prefill kernels, whose shapes the MTP layer shares.
+#[derive(Debug, Clone, Serialize)]
+pub struct MtpPrefillPlan {
+    /// Most positions one block takes.
+    pub tokens: u32,
+    /// `gemm_mtp_fc`: `fc_embedding` on a block's embeddings and `fc_hidden` on all of its streams,
+    /// both hidden x hidden.
+    pub fc: GemmTile,
+    /// `gemm_mtp_qsa_in_proj`: the stacked attention input projection.
+    pub qsa_in_proj: GemmTile,
+}
 
 /// The MTP layer of a speculative plan (design D9, D10): its linears and GEMVs, the widths the
 /// catch-up (drafts + 1 rows) and the MTP prefill ([`MTP_PREFILL_ROWS`]) launch at, and its MoE
@@ -3123,9 +3156,18 @@ pub struct MtpPlan {
     pub moe_mixed_widths: Vec<MoeMixedWidth>,
     /// The MTP layer's decode ops for one draft, with their bytes per draft.
     pub ops: Vec<OpClass>,
+    /// Without it, the prefill after prompt chunks runs in groups of [`MTP_PREFILL_ROWS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<MtpPrefillPlan>,
 }
 
 impl Plan {
+    /// The BF16 prefill GEMMs launched by [`crate::prefill::Gemm`]: the main model's, then the MTP
+    /// prefill's.
+    pub fn bf16_gemms(&self) -> impl Iterator<Item = &GemmTile> {
+        self.gemm.iter().chain(self.mtp.iter().filter_map(|m| m.prefill.as_ref()).flat_map(|x| [&x.fc, &x.qsa_in_proj]))
+    }
+
     /// The decode GEMVs at M = 1: the main model's, then the MTP layer's when it is planned.
     pub fn decode_gemvs(&self) -> impl Iterator<Item = &GemvPlan> {
         self.gemv.iter().chain(self.mtp.iter().flat_map(|m| &m.gemv))
@@ -3233,14 +3275,46 @@ fn plan_mtp(m: &ModelSpec, h: &Hybrid, f: &Formats, drafts: u32, t: &Target, not
     let linears: Vec<Linear> = bare.iter().map(|l| Linear { name: prefixed(&l.name), ..l.clone() }).collect();
     let rename = |g: &GemvPlan| GemvPlan { linear: prefixed(&g.linear), ..g.clone() };
     let ops = linears.iter().map(|l| linear_op(l, "mtp")).collect();
-    notes.push(format!("MTP layer: {drafts} drafts per round; catch-up and verify at {} rows, MTP prefill at {MTP_PREFILL_ROWS}; F9 with a {} shared expert",
+    notes.push(format!("MTP layer: {drafts} drafts per round; catch-up and verify at {} rows, MTP prefill token by token at {MTP_PREFILL_ROWS}; F9 with a {} shared expert",
         drafts + 1, if layer.shared_bf16 { "BF16" } else { "MXFP8" }));
     Ok(MtpPlan {
         drafts, linears,
         gemv: bare_gemv.iter().map(rename).collect(),
         gemv_widths: bare_widths.iter().map(rename).collect(),
-        moe_router, moe_layer, moe_router_widths, moe_mixed_widths, ops,
+        moe_router, moe_layer, moe_router_widths, moe_mixed_widths, ops, prefill: None,
     })
+}
+
+/// The MTP layer's block prefill, or None with a note that names what is missing: its two tiles, and
+/// the target's mixer and sparse-attention prefill, whose kernels it runs.
+fn plan_mtp_prefill(linears: &[Linear], streams: u32, hc: Option<&HcPrefillPlan>, qsa: Option<&QsaPrefillPlan>, t: &Target, notes: &mut Vec<String>) -> Option<MtpPrefillPlan> {
+    let mut missing: Vec<String> = vec![];
+    if hc.is_none() || qsa.is_none() {
+        missing.push("the target's mixers or sparse attention have no prefill plan".into());
+    }
+    let tokens = MTP_PREFILL_BLOCK.min(hc.map_or(0, |x| x.tokens)).min(qsa.map_or(0, |x| x.tokens));
+    let find = |name: &str| linears.iter().find(|l| l.name == name).filter(|l| l.format == WeightFormat::Bf16);
+    let mut tile = |name: &str, l: Option<&Linear>, rows: u32| {
+        // Only a tile whose BN divides N is generated.
+        let tile = l.and_then(|l| plan_gemm_where(&Linear { name: name.into(), ..l.clone() }, rows, t, true));
+        if tile.is_none() {
+            missing.push(format!("gemm_{name} has no BF16 weights or no legal tile on {}", t.name));
+        }
+        tile
+    };
+    let same = find("mtp_fc_embedding").zip(find("mtp_fc_hidden")).filter(|(e, h)| (e.n, e.k) == (h.n, h.k)).map(|(_, h)| h);
+    let fc = tile("mtp_fc", same, (tokens * streams).max(1));
+    let qsa_in_proj = tile("mtp_qsa_in_proj", find("mtp_qsa_in_proj"), tokens.max(1));
+    if let (Some(x), Some(g)) = (qsa, &qsa_in_proj) {
+        if g.n != x.projection_width {
+            missing.push(format!("its attention input projection has {} rows, the target's kernels read {}", g.n, x.projection_width));
+        }
+    }
+    if !missing.is_empty() {
+        notes.push(format!("MTP layer: no block prefill, so after prompt chunks it runs in groups of {MTP_PREFILL_ROWS}: {}", missing.join("; ")));
+        return None;
+    }
+    Some(MtpPrefillPlan { tokens, fc: fc?, qsa_in_proj: qsa_in_proj? })
 }
 
 /// The QSA indexer plan of a hybrid model, or None when its shapes are outside what the generated

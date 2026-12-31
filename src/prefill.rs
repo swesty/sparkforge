@@ -44,7 +44,7 @@ impl<'a> Gemm<'a> {
     /// `new` without the origin check, for a caller that made it once for several GEMMs.
     pub(crate) fn find(p: &'a Plan, g: &'a Generated, e: &'a Engine, linear: &str) -> Result<Self> {
         let name = format!("gemm_{linear}");
-        let tile = p.gemm.iter().find(|t| t.linear == linear).with_context(|| format!("the plan has no {name} tile"))?;
+        let tile = p.bf16_gemms().find(|t| t.linear == linear).with_context(|| format!("the plan has no {name} tile"))?;
         let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
         let func = e.func(&name).with_context(|| format!("{name} is not loaded"))?;
         Ok(Self { tile, entry, func, ctx: e.ctx() })

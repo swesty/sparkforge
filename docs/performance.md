@@ -127,6 +127,32 @@ A node-level trace of the prose prompt at `f0842da` (`ckpt-16k-prose-nsys`; one 
   for the whole read before its first kernel, though only layer 1 needs the rows; overlapping them could hide only the
   embedding and layer 0 (`knowledge/playbooks/ple.md`).
 
+**With speculation on, the first token comes 2.5–2.7% later** (SHA-1433). After the prompt's chunk, the MTP (draft) layer needs
+its own four caches for every prompt position. It used to run in full, 8 positions at a time. It now stops at its last cache
+write and takes 2,048 positions at a time. Measured on spark-5 at `2f4c448`, two runs a cell with
+nothing else on the GPU or CPU, the page cache not dropped (probes `runs/2026-12-30-SHA-1433-final-*`, `SHA-1433-mtp-prefill/summary-final.txt`):
+
+| prompt | plain | `--mtp 4` | added | of it the MTP prefill | `--mtp 4` before (`410a89b`, SHA-775): total, MTP prefill |
+|---|---|---|---|---|---|
+| 4K | 904.5 and 902.6 ms | 927.1 and 928.4 ms | 2.7% | 14.3 and 13.5 ms | 2,125.6, 1,120.0 ms |
+| 16K | 2,731.1 and 2,729.0 ms | 2,794.1 and 2,802.2 ms | 2.5% | 54.1 and 53.7 ms | 7,527.7, 4,522.7 ms |
+
+- **The two columns differ in one more way:** plain runs read their PLE rows from the SSD (24 ms at 4K, 42 and 49 ms at 16K), and `--mtp`
+  keeps that table in GPU memory. Taking those reads off the plain times puts the added time at no more than about 5.5% at 4K
+  and 4.2% at 16K (arithmetic).
+- The totals before are from an older `main`, whose prompt chunk was slower too; only the MTP part is this change's.
+- `2f4c448` is older than SHA-1457, which took about 0.1 s off a 16K prompt. The totals here have not been timed since, so compare them only with each other.
+- **The drafts are as good.** On the checkpoint (`4782af0`), after a 4,096-token prompt, blocks and one position at a time gave the
+  same 1,023 greedy tokens, with acceptance 0.961 / 0.905 / 0.861 / 0.701 against 0.965 / 0.905 / 0.866 / 0.693, both over
+  231 rounds. Plain decode gives the same tokens. Cached values differ in their last bits: 1.8% of the keys and 1.3% of the
+  values, each by at most one FP8 code beside a tolerance of 0.01 of the rms.
+- **These rates compare the two prefills and say little about real answers.** The run ignores stop tokens, so most of the text comes
+  after the answer has ended. In that run the first 24 tokens accepted 0.636 / 0.182 / 0.182 / 0.091 and the first 512
+  0.928 / 0.816 / 0.752 / 0.592. The text also changes between runs, because prompt chunks are not bit-repeatable by default: a run at
+  `9afa76f` read 0.531 / 0.071 / 0.009 / 0.005 in blocks and 0.532 / 0.074 / 0.010 / 0.005 by position. Its text was not kept, so the cause of
+  that low reading is not confirmed. For acceptance on answers use the A/B prompts.
+- **Caveat:** one earlier run of that check, at `a3f66e7`, had 2 of 2,110,976 values past the tolerance; the five runs since had none.
+
 ### Other engines (self-reported, not reproduced here)
 
 - **DGPP** (open source, GB10 only): 43.5–51.9 tok/s with MTP depth 1; cold prefill 1.36 / 4.52 / 18.05 s
@@ -491,6 +517,7 @@ over the layers that use them; section 1 has the measured prompt.
 | Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979, SHA-1336 | merged; the MTP verify pass runs them | PRs #160, #205 |
 | MTP speculative decoding (`generate --mtp K`): 42.7 tok/s on the 8 A/B prompts | SHA-775 | merged | sparkforge-probes `SHA-775-mtp` |
 | MTP drafts scored with the 4-bit `lm_head` copy: 42.6 → 49.5 tok/s on the same prompts | SHA-1484 | merged; with SHA-1432's kernels 52.6 at 4 drafts and 53.3 at 3, with SHA-1493 55.3 and 55.8 | PR #241, sparkforge-probes `SHA-884-draft-count` |
+| Prompt with `--mtp`: the draft layer's caches only, in blocks (4,523 → 54 ms at 16K) | SHA-1433 | merged with this change | sparkforge-probes `SHA-1433-mtp-prefill` |
 | The 2-to-8-row kernels made faster, and one launch for the recurrence: a chained pass without attention 48.5 → 42.5 ms at 5 tokens, 65.9 → 54.0 at 8 | SHA-1432 | merged; the verify pass runs all of them | PR #235, [`gemv-m2-5.md`](../knowledge/playbooks/gemv-m2-5.md) |
 | The one-launch recurrence in `generate --mtp`: 52.4 → 55.3 tok/s at 4 drafts and 53.3 → 55.8 at 3 on the 8 fleet prompts, a 4-draft round 61.0 → 57.9 ms, same ids | SHA-1493 | merged | sparkforge-probes `SHA-1493-mtp-recurrence-once` |
 | DFlash2 speculative decoding (`generate --drafter`): 63.8 tok/s at 5 drafts on the 8 fleet prompts, against 55.8 with MTP, same ids | SHA-884 | merged with this change; the drafter's kernels in PR #230 | sparkforge-probes `SHA-884-generate`, [`dflash2-drafter.md`](../knowledge/playbooks/dflash2-drafter.md) |

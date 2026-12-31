@@ -5,7 +5,7 @@ use sparkforge::codegen::{self, QSA_PREFILL_ATTENTION_MX8_KERNEL, QSA_PREFILL_KE
 use sparkforge::config::ModelSpec;
 use sparkforge::input_prefill::{Rows, Span};
 use sparkforge::plan::{self, Plan, PlanOpts, QsaPrefillPlan};
-use sparkforge::qsa_prefill::{check_list, check_qsa, QsaCaches, QsaChunk, QsaWeights};
+use sparkforge::qsa_prefill::{check_append, QsaAppend, check_list, check_qsa, QsaCaches, QsaChunk, QsaWeights};
 use sparkforge::target::{Target, GB10};
 
 const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
@@ -124,6 +124,11 @@ fn a_call_with_a_short_misaligned_or_shared_buffer_is_refused() {
         check_qsa(&x, 4, &w, &caches, &c, start as u32, t as u32).unwrap();
     }
     let (w, caches, c) = operands(&x, 8, 100);
+    // The cache writes alone (the MTP prefill's blocks) need no group list and no output.
+    let append = |rope: Span, tokens: u32| check_append(&x, 4, &w, &caches, &QsaAppend { projection: c.projection, index_queries: c.index_queries, rope }, 8, tokens);
+    append(c.rope, 100).unwrap();
+    assert_eq!(append(c.projection, 100).unwrap_err().to_string(), "the rotary table is written and overlaps the projection");
+    assert!(append(c.rope, 101).unwrap_err().to_string().contains("101 tokens need"));
     let refused = |caches: &QsaCaches, c: &QsaChunk, start: u32, tokens: u32| check_qsa(&x, 4, &w, caches, c, start, tokens).unwrap_err().to_string();
     assert_eq!(refused(&caches, &c, 8, 0), "a chunk of 0 tokens is not in 1..=16384");
     assert_eq!(refused(&caches, &c, 8, 16_385), "a chunk of 16385 tokens is not in 1..=16384");

@@ -28,8 +28,8 @@ fn bind<'g>(program: &DecodeProgram<'_>, g: &'g Generated, rows: u32) -> BoundDe
 }
 
 /// With the 4-bit copy of `lm_head` planned, a draft and draft 1's own head score with it, reading
-/// its three buffers and no scratch. The step, the catch-up, the verify pass and all but the head of
-/// the MTP prefill bind what they bind without it, under both BF16 storages.
+/// its three buffers and no scratch. The step, the catch-up, the verify pass and the MTP prefill,
+/// which scores no token, bind what they bind without it, under both BF16 storages.
 #[test]
 fn drafts_score_with_the_4_bit_copy_when_the_plan_has_one() {
     for storage in [Bf16Storage::Auto, Bf16Storage::Checkpoint] {
@@ -60,15 +60,9 @@ fn drafts_score_with_the_4_bit_copy_when_the_plan_has_one() {
         assert_eq!(list(&pc.bind_verify(&gc, 5).unwrap()), list(&pf.bind_verify(&gf, 5).unwrap()), "the verify pass");
         let (prefill, full_prefill) = (pc.bind_mtp_prefill(&gc).unwrap(), pf.bind_mtp_prefill(&gf).unwrap());
         for (c, f) in prefill.iter().zip(&full_prefill) {
-            // Its one-row tail is a draft pass: the copy's launch takes the full head's place, and nothing else moves.
-            let names = |b: &BoundDecode<'_>| b.launches.iter().map(|l| l.kernel.entry.clone()).collect::<Vec<_>>();
-            let want: Vec<_> = names(f).into_iter().map(|n| if n == "gemv_lm_head" { "gemv_lm_head_draft".into() } else { n }).collect();
-            assert_eq!(names(c), want, "the MTP prefill's kernels");
-            let rest = |b| list(b).into_iter().filter(|l| !l.contains(" gemv_lm_head")).collect::<Vec<_>>();
-            assert_eq!(rest(c), rest(f), "the MTP prefill");
+            assert_eq!(list(c), list(f), "the MTP prefill");
+            assert!(!c.launches.iter().any(|l| l.kernel.entry.starts_with("gemv_lm_head")), "the MTP prefill scores no token");
         }
-        let heads = prefill.iter().flat_map(|b| &b.launches).filter(|l| l.kernel.entry == "gemv_lm_head_draft").count();
-        assert_eq!(heads, 1, "only the MTP prefill's last pass scores a token");
     }
 }
 
@@ -156,7 +150,7 @@ fn the_mtp_program_needs_the_mtp_plan_and_a_round_width() {
     assert!(program.bind_mtp(&codegen::generate(&plain), 1).unwrap_err().to_string().contains("no MTP layer"));
 }
 
-/// The MTP prefill (design D7) is the catch-up's program at 8 rows: every width class at its `_m8`
+/// The MTP layer at the prefill's 8 rows (design D7) is the catch-up's program: every width class at its `_m8`
 /// variant (fc_hidden over 32 stream vectors as four launches of 8), the sparse-attention kernels
 /// once per row, no head; and its buffers share the arena with the step, a draft and the catch-up.
 #[test]
@@ -184,6 +178,40 @@ fn flash_next_binds_the_mtp_prefill_at_8_rows() {
     assert_eq!(bytes(Buffer::Output(st(MtpPart::Input), "hidden")), 8 * 4 * 2560 * 2);
     assert_eq!(bytes(Buffer::Output(st(MtpPart::Input), "tokens")), 8 * 4);
     assert_eq!(bytes(Buffer::Output(st(MtpPart::Input), "positions")), 8 * 16);
+}
+
+/// The MTP prefill's own lists (SHA-1433) are the whole layer's launches, in order and with the same
+/// arguments, without the group selection and everything after the K/V append. No launch they leave
+/// out may write a cache, and the round names no buffer of the 8-row stages, so nothing reads what is
+/// no longer computed.
+#[test]
+fn the_mtp_prefill_stops_after_the_last_cache_write() {
+    let plan = flash_next(4, Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let launches = |b: &BoundDecode<'_>| b.launches.iter().map(|l| (l.stage, l.kernel.entry.clone(), l.args.clone())).collect::<Vec<_>>();
+    let prefill = program.bind_mtp_prefill(&g).unwrap();
+    for (cut, rows) in prefill.iter().zip([8, 1]) {
+        let (cut, full) = (launches(cut), launches(&bind(&program, &g, rows)));
+        let last = full.iter().rposition(|(_, e, _)| e == "qsa_qk_norm_rope_kv_append").unwrap();
+        let kept: Vec<_> = full[..=last].iter().filter(|(_, e, _)| e != "qsa_index_select").cloned().collect();
+        assert_eq!(cut, kept, "{rows} rows");
+        for (_, entry, args) in full.iter().filter(|l| !cut.contains(l)) {
+            let caches: Vec<_> = args.iter().filter(|a| matches!(a, Buffer::Layer(48, name) if name.starts_with("qsa_"))).collect();
+            let reads: &[Buffer] = match entry.as_str() {
+                "qsa_index_select" => &[Buffer::Layer(48, "qsa_compressed_keys")],
+                "qsa_sparse_attention" => &[Buffer::Layer(48, "qsa_k"), Buffer::Layer(48, "qsa_v")],
+                _ => &[],
+            };
+            assert_eq!(caches, reads.iter().collect::<Vec<_>>(), "{entry} is left out but names a cache it may write");
+        }
+    }
+    for share in [false, true] {
+        for l in program.bind_round(&g, false, share).unwrap().launches {
+            let eight = |a: &Buffer| matches!(a, Buffer::Output(Stage::Mtp { rows: 8, .. }, _) | Buffer::View(Stage::Mtp { rows: 8, .. }, ..));
+            assert!(!l.args.iter().any(eight), "{} reads the prefill's rows", l.kernel.entry);
+        }
+    }
 }
 
 /// The step, the MTP load, a draft and the catch-up share one arena: every buffer they name
