@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: token embedding and PLE n-gram stage
 
-Last checked: 2026-12-27 (sparkforge `7c7d261`, Linear SHA-1364; published work searched from 2025-01-01 to 2026-12-27).
+Last checked: 2026-12-31 (sparkforge `bdba660`, Linear SHA-1458; published work searched from 2025-01-01 to 2026-12-31).
 Labels and source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** the first two stages of a Flash Next pass, at one token (decode) and over a prompt chunk (prefill). The
@@ -94,6 +94,7 @@ does this stage in one pass.
 |---|---|---|---|
 | Gate, convolution and ring write-back as separate Triton kernels, with a merged key and value GEMM | vLLM `qwen4_exp` (`ple.py`, `ple_layer.py`), Apache-2.0, main `15ed2a49b`, read 2026-12-27 | none stated; timed in the lab's trace, above | Merging key and value into one N = 12,800 GEMM: one launch and one read of the decoded rows |
 | Batched convolution over lanes that recomputes each tap's norm from gated rows | TensorFold `flashnext_ple_lanes.cuh`, Apache-2.0, main `4f7ed413b`, read 2026-12-27 | none stated | Tried: the first split above |
+| Host row reads for an offloaded table: distinct ids only (`unique`), `posix_fadvise(WILLNEED)` on every page run, then one `preadv` per row; the pinned lookup starts while the previous decoder layer runs | vLLM `qwen4_exp` (`nvidia/ngram_embedding.py`, `common/ngram_embedding.py`), Apache-2.0, last changed `b11d81e1eb` 2026-12-01, read 2026-12-31 | none stated | Whether deduplicating repeated n-grams and advising the whole read first shortens the 216–222 ms cold read in disk mode |
 | Depthwise causal Conv1d, BF16, kernel width 2 to 256 | cuDNN [`CausalConv1d`](https://docs.nvidia.com/cudnn/operations/CausalConv1d.md), undated, read 2026-12-27; the page states no license | none stated. Its one-token update op lists 12.1 as compile-validated only | Little: no dilation is documented, and a separate convolution needs the normalized rows in DRAM |
 
 ## Open questions
@@ -104,6 +105,13 @@ does this stage in one pass.
 - **Does the stage keep its isolated time in a real prefill?** The keys and values are written just before
   `ple_prefill_apply` reads them, but at 420 MB they cannot stay in L2 (inference). Decision experiment: a node-level
   trace of the first batched Flash Next prefill (SHA-1361), which stops the spark-5 lane; ask first.
+
+- **How fast is a device-side row gather for a prompt chunk?** With the table resident, the rows can be copied on the
+  GPU (`ple_ngram_rows` does it for MTP verify rows) instead of read on the host, where `ingest` reads them today
+  even with the table resident (code: `src/engine/speculate.rs`, `src/main.rs`, SHA-1458). Floor at 16,384 tokens:
+  about 64 MB of sectors read and written, 0.24 ms at 262.6 GB/s (unverified arithmetic; scattered reads run slower).
+  Decision experiment: the kernel's row in `verify --prefill-tokens 16384 --bench`, then a cold 16K prompt in both
+  table modes, which stops the spark-5 lane; ask first.
 
 ## Measuring on GB10
 

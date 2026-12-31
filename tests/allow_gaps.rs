@@ -683,6 +683,9 @@ const NO_WEIGHT_ARGS: [&str; 99] = [
     "group", "tokens", "slot_row", "acc", "down_rows", "counts", "shared_out", "k",
     "K", "s", "SA", "mapA", "token_ids", "tail", "injection_stride", "factors", "activated", "pending_injection", "compressed", "index_queries", "rope", "list", "gates",
     "q4", "out_q", "out_s", "y_q", "y_s",
+    // `ple_prefill_rows`'s tables, which the chunk runner writes: the n-gram hash's multipliers, each
+    // head's rows and first row, and the resident PLE shards' device addresses (SHA-1458).
+    "multipliers", "sizes", "offsets", "shard_weights", "shard_scales",
 ];
 
 #[test]

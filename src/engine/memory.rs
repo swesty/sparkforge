@@ -38,8 +38,10 @@ pub struct DecodeMemory {
 }
 
 impl DecodeMemory {
-    /// With `chunk`, the total also covers batched prompt ingestion: the chunk's own buffers and
-    /// its PLE gather.
+    /// With `chunk`, the total also covers batched prompt ingestion: the chunk's own buffers and,
+    /// with the PLE table on disk, its PLE gather. A resident table's chunks copy their rows on the
+    /// device (`ChunkRunner::read_rows_on_device`), and the total covers one token's gather on the
+    /// host, for decode steps that still read their rows there (SHA-1458).
     pub fn prepare(
         program: &DecodeProgram<'_>,
         bound: &BoundDecode<'_>,
@@ -85,6 +87,8 @@ impl DecodeMemory {
             )
         } else {
             overhead
+                .checked_add(gather_bytes(&weights.ple_table, None)?)
+                .context("decode arena plus a decode step's PLE workspace overflows")?
         };
         weights
             .bytes
@@ -121,8 +125,9 @@ impl DecodeMemory {
     }
 
     /// [`Self::prepare_round`] with the prompt in chunks (task 5.5; design D7): the total also covers
-    /// the chunk's own buffers, its PLE gather on the host, and the buffers the MTP prefill reads a
-    /// prompt of `prompt` tokens' final streams from ([`super::chunk::StreamsOut::bytes`]).
+    /// the chunk's own buffers and the buffers the MTP prefill reads a prompt of `prompt` tokens'
+    /// final streams from ([`super::chunk::StreamsOut::bytes`]). The chunks copy their PLE rows on
+    /// the device from the resident table (SHA-1458), so no chunk gather runs on the host.
     pub fn prepare_round_chunked(
         program: &DecodeProgram<'_>,
         bound: &BoundDecode<'_>,
@@ -134,11 +139,9 @@ impl DecodeMemory {
         let streams = super::chunk::StreamsOut::bytes(program, &chunk, prompt)?;
         let (room, drafts) = round_room(program, capacity)?;
         let mut memory = Self::prepare(program, bound, checkpoint, PleMode::Resident, room, drafts + 2, Some(chunk))?;
-        let gather = gather_bytes(&memory.weights.ple_table, memory.chunk.as_ref())?;
         memory.overhead = memory
             .overhead
-            .checked_add(gather)
-            .and_then(|o| o.checked_add(streams))
+            .checked_add(streams)
             .context("speculative memory plus prompt chunks overflows")?;
         Ok(memory)
     }

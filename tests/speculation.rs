@@ -118,10 +118,11 @@ fn mtp_refuses_checks_and_benchmarks_even_when_speculation_would_turn_off() {
 
 #[test]
 fn the_ple_mode_defaults_to_resident_with_mtp_and_disk_without() {
-    assert_eq!(ple_mode(Some(4), None).unwrap(), Resident);
-    assert_eq!(ple_mode(None, None).unwrap(), Disk);
-    assert_eq!(ple_mode(Some(4), Some(Disk)).unwrap(), Disk);
-    assert_eq!(ple_mode(None, Some(Resident)).unwrap_err().to_string(), "--ple resident applies with --mtp: plain decode reads the PLE table from disk");
+    assert_eq!(ple_mode(Some(4), None), Resident);
+    assert_eq!(ple_mode(None, None), Disk);
+    assert_eq!(ple_mode(Some(4), Some(Disk)), Disk);
+    // Plain decode may keep the table resident (SHA-1458): its prompt chunks copy rows on the device.
+    assert_eq!(ple_mode(None, Some(Resident)), Resident);
 }
 
 // Task 5.3: the host loop over rounds (design D8; spec speculative-decoding, "A round runs from
