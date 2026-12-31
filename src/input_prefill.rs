@@ -12,6 +12,25 @@ pub struct Span {
     pub bytes: u64,
 }
 
+/// Where a stage writes `[tokens][K]` output rows. Each form has a kernel of its own.
+#[derive(Debug, Clone, Copy)]
+pub enum Rows {
+    Bf16(Span),
+    /// For an MXFP8 GEMM: E4M3 values `[tokens][K]` and UE8M0 scales `[tokens][K / 32]`, the bytes that
+    /// `quant_mx8_rows` makes of the BF16 form.
+    Mx8([Span; 2]),
+}
+
+impl Rows {
+    /// The written buffers of a call whose output has `n` values.
+    pub(crate) fn uses(self, n: u64) -> Vec<Use> {
+        match self {
+            Rows::Bf16(out) => vec![Use("the output", out, n * 2, 16, true)],
+            Rows::Mx8([values, scales]) => vec![Use("the quantized output", values, n, 16, true), Use("the output's scales", scales, n / crate::mx8::BLOCK as u64, 1, true)],
+        }
+    }
+}
+
 /// The embedding's buffers.
 #[derive(Debug, Clone, Copy)]
 pub struct EmbedChunk {

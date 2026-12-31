@@ -264,7 +264,7 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         // Logit bounds for the tie check, from the router's bytes: K 2^-23 sum |w x| per logit.
         let wr: Vec<f64> = s.memcpy_dtov(w_router)?.as_chunks::<2>().0.iter().map(|&b| f64::from(bf2f(u16::from_le_bytes(b)))).collect();
         // The prefill's activation scales: `[E, 3]` (gate, up, down) f32. Gate/up quantize x at
-        // entry 0 (`quant_fp4_rows`); each expert's down quantizes its intermediate at its own.
+        // entry 0 (`quant_mx8_fp4_rows_gate`); each expert's down quantizes its intermediate at its own.
         let in_scale: Vec<f32> = s.memcpy_dtov(ex.input_scale)?.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
         ensure!(in_scale.len() == ne * 3, "{name}: input_scale holds {} values, not {ne} x 3", in_scale.len());
         let xq: Vec<u16> = x.chunks_exact(h).flat_map(|r| mp::nvfp4_round_bf16(&r.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), in_scale[0])).collect();

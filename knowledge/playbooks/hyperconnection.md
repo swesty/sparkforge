@@ -214,6 +214,9 @@ the 28 µs unpack is a known cost of the 12-bit weights.
 | `hc_prefill_up` | 2.18 ms | 2.22 ms |
 | one mixer | 8.38 ms | 8.69 ms |
 
+- **MXFP8 output (SHA-1457).** The attention mixer's `up` now writes its rows in the MXFP8 that the next GEMM reads (`hc_prefill_up_mx8`):
+  2.06 ms against 2.25 for the BF16 form, which also needed a 0.52 ms quantizer after it (measured: medians of 3,
+  probes:runs/2026-12-31-SHA-1457-r1-* to `-r3-*`). It writes 1.03 bytes a value instead of 2. Table and registers: [prefill-gemm.md](prefill-gemm.md), "sparkforge MXFP8".
 - **Floor.** This three-pass design moves about 93 KB a token, 5.80 ms a mixer and 0.56 s over 96 at 262.6 GB/s
   (arithmetic). SHA-1360's 0.31 s floor assumed `up` finds the streams in L2; it does not.
 - **The kernels wait for DRAM.** In the prototype, skipping the matrix products saves nothing, and serving the streams from
@@ -252,7 +255,9 @@ spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
 
 - **That rules out a drop as large as the limits, not every drop.** Answers also change from run to run in either version: asked
   again, 12 of 30 (exact) and 9 of 30 (one pass) were the same text, and copies of a question asked back to back differ too
-  (measured: the same directory). The cause is unverified; the prefill MoE `down` adds BF16 values with atomics, in no fixed order (SHA-1477).
+  (measured: the same directory). The cause is the prefill MoE
+  `down`, which adds BF16 values with atomics in no fixed order: with a fixed order 0 of 81 repeats differ, with atomics 81 of 81
+  on the small random model, and 0 and 27 of 27 on the checkpoint (measured: probes:SHA-1477-fixed-order-down).
 - **An earlier test, on 256 positions, failed one of four rules fixed before the run.** The rule asked that the two prefills differ from each other by no more
   than the shipped one differs from decode, as median rms logit difference: 0.2470 against 0.2136. The other three rules passed:
   distance from decode, top-1 agreement and time.

@@ -29,6 +29,7 @@ mod hc_prefill;
 mod input_prefill;
 mod moe_layer_prefill;
 mod moe_prefill;
+mod mx8_rows;
 mod qsa_prefill;
 mod accept;
 mod mtp_input;

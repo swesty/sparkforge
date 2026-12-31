@@ -803,7 +803,7 @@ In a `gate_up` block whose scale saturated at 448, the check SHALL compare a ref
 
 ### Requirement: The grouped prefill bench reports per-layer time against its floor
 
-With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up` and the atomic `down` path on each chunk, reading the experts from DRAM. It SHALL report:
+With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up`, the atomic `down` path, and the ordered `down` with its combine on each chunk, reading the experts from DRAM. It SHALL report:
 - per-layer ms;
 - the layer's weight floor: the touched experts' weight and scale bytes over the target's measured DRAM bandwidth;
 - TFLOP/s for `gate_up` and for `down` separately, from routed rows (padding not counted), against the 498 TFLOP/s peak.
@@ -823,6 +823,10 @@ With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up` 
 #### Scenario: Ten experts
 - **WHEN** every token routes to the same ten Flash Next experts (`down` reads 9,216,000 bytes a launch)
 - **THEN** the bench rotates over 9 copies: between two reads of one expert in one copy, a stage reads the rest of that launch, 8 whole launches and the start of the next, 9 launches' bytes less that expert's (`down`: 82,944,000 - 921,600 bytes), so `gate_up`, `down` and the whole layer each read at least 3 x 24 MiB there
+
+#### Scenario: Cost of a fixed order
+- **WHEN** the bench runs on a chunk
+- **THEN** a row gives the time of the ordered `down` with its combine and its ratio to the atomic `down`, and the per-layer ms stays the atomic path's
 
 ### Requirement: Width variants are checked against f64
 
@@ -997,7 +1001,7 @@ The layer check SHALL compare the call's quantized x bitwise with the host quant
 
 ### Requirement: The MoE prefill bench covers every replayed layer
 
-With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: router GEMM, top-k, route table, shared expert, quantizer, `gate_up` and `down`. Weights are read from DRAM. It SHALL print:
+With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: router GEMM, top-k, route table, shared expert, `gate_up` and `down`. The quantizer of x serves both kinds of expert, and its time SHALL count in the shared expert's. Weights are read from DRAM. It SHALL print:
 - the routed stages per present layer;
 - the sums over the present layers for routed experts, router and top-k, route table, shared expert, and the total;
 - vLLM's routed-only bars beside the routed sum.
@@ -1601,7 +1605,8 @@ For a plan with the one pass, `verify` SHALL run the mixer's length, padding, sp
 
 `verify --drafter <config>` SHALL check every generated drafter kernel at every planned block size against an f64
 reference, within 1/64. Each kernel SHALL be fed the device output of the kernel before it. Output past the rows asked
-for SHALL be checked to be unwritten, and `verify` SHALL confirm that a selector writing one draft too many fails.
+for SHALL be checked to be unwritten, and `verify` SHALL confirm that a selector writing one draft too many fails. The
+cases SHALL use only positions and context lengths that the plan has.
 
 #### Scenario: All block sizes
 - **WHEN** `verify configs/qwen3.8-flash-next-nvfp4.json --drafter configs/qwen3.8-flash-next-dflash2.json` runs on a GB10
@@ -1610,6 +1615,14 @@ for SHALL be checked to be unwritten, and `verify` SHALL confirm that a selector
 #### Scenario: A kernel with no check
 - **WHEN** a drafter kernel is generated and no check covers it
 - **THEN** `verify` fails and names the kernel
+
+#### Scenario: The shortest window
+- **WHEN** the supplied drafter config is checked with `sliding_window` 8
+- **THEN** no context is longer than 8 positions, and every kernel passes
+
+#### Scenario: The mask is the last token
+- **WHEN** the supplied drafter config is checked with `mask_token_id` 248319
+- **THEN** the anchor is another token, and every kernel passes
 
 ### Requirement: The overlapped draft pass matches its kernels run one at a time
 
@@ -1624,35 +1637,65 @@ the same launches one at a time. Every buffer the pass writes SHALL hold NaN bef
 ### Requirement: Drafter attention is checked at its edges
 
 The drafter's attention check SHALL cover an empty context, a context shorter than the window, one that wraps the cache,
-and the first position each row may read. Positions outside a row's window SHALL hold NaN in the check.
+and the first position each row may read. Keys and values outside a row's window SHALL hold NaN in the check.
 
 #### Scenario: A key read from outside the window
 - **WHEN** the kernel reads a key at the position just below a row's window
 - **THEN** that row's output is NaN and the check fails
 
+#### Scenario: A value only the first row sees
+- **WHEN** the keys and values at the first row's lowest position are NaN
+- **THEN** the other rows still match the reference, at every block size
+
+### Requirement: Drafter passes are checked with bad device values
+
+`verify --drafter` SHALL run whole passes with the device's anchor at -1 and at the vocabulary's size, and with its
+position near both ends of a 32-bit integer and one past the last that fits. A bad anchor's pass SHALL match the reference
+with a row of zeros, and SHALL leave the same bits whatever lies beside the tables. A bad position's pass SHALL
+leave the cache and attention's split outputs unwritten.
+
+#### Scenario: An unchecked anchor
+- **WHEN** a kernel reads the table row before the first or after the last
+- **THEN** the check fails
+
+#### Scenario: A position that would overflow
+- **WHEN** a 5-row pass finds position 2147483642 on the device
+- **THEN** the pass finishes, and the cache and attention's split outputs are unchanged
+
 ### Requirement: Candidate selection is checked on ties
 
 The top-16 and selector checks SHALL compare token ids exactly with a host reference, including rows with tied logits at
 the cutoff, tied selector scores, and candidates at the first and last token id.
+Each draft SHALL be a candidate of its row whose score, after the draft the kernel chose before it, is the best or within
+f32 rounding of it. Exactly equal scores SHALL give the lowest token id.
 
 #### Scenario: All logits equal
 - **WHEN** every logit in a row is equal
 - **THEN** the candidates are token ids 0 to 15
+
+#### Scenario: Two close scores and a distant one
+- **WHEN** a row's two best scores are 0.00005 apart and the selector returns the third candidate, or no candidate
+- **THEN** the check fails
 
 ### Requirement: The drafter matches its reference implementation
 
 `verify-weights` with a drafter SHALL run the real checkpoint on recorded inputs and compare with outputs recorded from
 the reference implementation. Fed the recorded input of each stage, each layer's output SHALL be within 1/16 of the
 recorded one, and a row's 16 candidates SHALL be distinct tokens that differ from the recorded ones only by tokens tied
-at the cutoff.
+at the cutoff. The logits of the candidates both hold SHALL differ by at most 1/128 of the row's largest.
 
 #### Scenario: Wrong rotary layout
 - **WHEN** the rotary embedding pairs elements in the interleaved layout instead of the reference's
 - **THEN** the first layer's comparison fails
 
 #### Scenario: A recording the drafter cannot run
-- **WHEN** a recorded block has too many rows, positions outside the model's range, or a token outside the vocabulary
+- **WHEN** a recorded block has too many rows, positions outside the model's range, a token outside the vocabulary, or a context
+  that does not fill the window before it
 - **THEN** the command fails and names that block before the drafter reads the value
+
+#### Scenario: A head wrong by a constant factor
+- **WHEN** every candidate's logit is twice the recorded one and the candidates are the same
+- **THEN** the comparison fails
 
 ### Requirement: Recorded drafts are reproduced
 
@@ -1806,6 +1849,42 @@ the two alternating, before either is the default.
 #### Scenario: Two draft heads
 - **WHEN** the 4-bit draft head is compared with the full one at k = 4
 - **THEN** the record holds tok/s, tokens per round and per-position acceptance for both
+
+### Requirement: A prompt chunk repeats exactly when the experts' rows are added in a fixed order
+
+A GPU test SHALL run the same prompt chunk repeatedly on a random model with its routed experts on, in the atomic and in the ordered combine mode. In the ordered mode every run SHALL leave the same bits in the logits, the decode state, the position and the token history. For runs that differ, the test SHALL print the first MoE stage whose rows differ and whether its input already did. The engine SHALL use the atomic mode unless a caller picks the other.
+
+#### Scenario: Fixed order
+- **WHEN** prompts of 100, 1,024 and 4,096 tokens run ten times each in the ordered mode, captured as a graph and launched stage by stage
+- **THEN** every run leaves the bits that the first one did
+
+#### Scenario: Order of finishing
+- **WHEN** a run in the atomic mode leaves other bits than the first
+- **THEN** the test prints the first MoE stage whose input or output rows differ, and does not fail
+
+### Requirement: MXFP8 output forms are checked byte for byte
+
+`verify` SHALL run `gdn_prefill_mx8`, `hc_prefill_up_mx8` and `qsa_prefill_attention_mx8` on the chunks it checks their BF16 forms on, splits included, and compare every value and scale with the host quantizer's of the BF16 form's own output. Any byte that differs, any byte written past the chunk, and any different state SHALL fail the form's row. With `--bench` each form SHALL have a row of its own.
+
+#### Scenario: A neighbour's scale
+- **WHEN** a form writes the scale of the block beside its own
+- **THEN** its row fails with the number of differing bytes
+
+#### Scenario: A row past the chunk
+- **WHEN** a form stores the token after the chunk's last
+- **THEN** its row fails
+
+#### Scenario: Flash Next at 16,384 tokens on GB10
+- **WHEN** `verify --bench --prefill-tokens 16384` runs for Flash Next on spark-5
+- **THEN** the three forms pass with no byte different, and each has a time
+
+### Requirement: The merged quantizer is checked against the separate ones
+
+The layer check SHALL compare both outputs of `quant_mx8_fp4_rows_gate` with those of `quant_mx8_rows` and `quant_fp4_rows` on edge values and random finite bit patterns, for a token count that is not a multiple of 8. Any difference, and any byte written past the last token, SHALL fail its row.
+
+#### Scenario: Another scale for the routed experts
+- **WHEN** the merged quantizer uses twice the routed experts' `input_scale`
+- **THEN** its row fails and gives the number of NVFP4 bytes that differ
 
 ### Requirement: A second verify pass is checked after every accepted count
 

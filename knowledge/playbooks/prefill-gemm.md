@@ -6,7 +6,7 @@ Author: swesty
 
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
-Last checked: 2026-12-28 (the MoE layer's shared expert on the MXFP8 GEMMs, SHA-1349, and folded into three kernels, SHA-1429 at `2be2a63`; the MXFP8 GEMM built in SHA-776, changed and timed in SHA-1352, at `d6e46a2`, and that change re-timed in SHA-1353 on 2026-12-27; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
+Last checked: 2026-12-30 (the activation quantizers folded into the kernels before them, SHA-1457 at `c3390aa`, and nothing newer published; before that, the MoE layer's shared expert on the MXFP8 GEMMs, SHA-1349, and folded into three kernels, SHA-1429 at `2be2a63`; the MXFP8 GEMM built in SHA-776, changed and timed in SHA-1352, at `d6e46a2`, and that change re-timed in SHA-1353 on 2026-12-27; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
 `0aec3f1`, before that change, in SHA-1314; the BF16 GEMM at M = 16,384 measured in SHA-777 at `ee43c07`, run
 probes:runs/2026-12-25-SHA-777-moe-prefill-layer-cycle5; published work searched for 2025-01-01 to 2026-12-20 in the
 SHA-759 planning check, to 2026-12-24 in SHA-1314's, to 2026-12-25 in SHA-1323's and, for MXFP8, to 2026-12-26 in SHA-776's and SHA-1352's and to 2026-12-28 in SHA-1349's (nothing newer than FlashInfer PR 11292) and SHA-1429's (two ideas, below); FlashInfer 0.7.7 measured on
@@ -99,8 +99,22 @@ The quantizer is not in the GEMM's time, as it is not in FlashInfer's below.
 - **Folded into three kernels (SHA-1429):** the same stage takes 1.74–1.81 ms a layer against 3.20–3.27, three alternating runs
   each: 84.0 ms over 48 layers against 154.5, 46% less (measured: probes:runs/2026-12-29-SHA-1429-r5-*, -r6-* and -r8-*; r7 is
   left out because its `main` run shared the CPU). Timed alone, medians: `quant_mx8_rows_gate` 583 µs, `gemm_shared_act` 662 µs
-  (162 TFLOPS) and `gemm_shared_down_gated` 532 µs (101 TFLOPS). Every rounding is kept, and the output is bit for bit that of
+  (162 TFLOPS) and `gemm_shared_down_gated` 532 µs (101 TFLOPS). SHA-1457 replaced the first with `quant_mx8_fp4_rows_gate`. Every rounding is kept, and the output is bit for bit that of
   the six kernels.
+- **The quantizers folded into the kernels before them (SHA-1457):** a cold 16,384-token prompt takes 2,629 ms to its first token, against 2,730 and
+  2,729 on `main` (`7fc8566`) in the same session (measured: probes:runs/2026-12-31-SHA-1457-ttft-change-2, `-ttft-main-1` and `-3`; three more runs had other
+  CPU work, and agree within 9 ms). Every output byte is the separate quantizers'. Stages alone, medians of 3 alternating runs (measured:
+  probes:runs/2026-12-31-SHA-1457-r1-*, `-r2-*` and `-r3-*`); the first three pair two kernels timed apart:
+
+  | stage at 16,384 tokens | before | after | layers | saved a prompt | registers, blocks per SM (after) |
+  |---|---|---|---|---|---|
+  | `gdn_prefill` and its quantizer | 3,480 + 1,295 µs | 3,492 µs | 36 | 46 ms | 128, 1 |
+  | the attention mixer's `hc_prefill_up` and its quantizer | 2,251 + 519 µs | 2,056 µs | 48 | 34 ms | 128, 2 |
+  | `qsa_prefill_attention` and its quantizer | 13,345 + 1,295 µs | 13,521 µs | 12 | 13 ms | 168, 2 |
+  | the MoE layer: `quant_fp4_rows` merged into the shared expert's quantizer | 960.0 ms for 48 | 945.1 ms | 48 | 15 ms | 40, 6 |
+
+  The rows add up to about 108 ms (arithmetic), and the whole prompt gained about 100. A stage's arithmetic for the rounding is almost free: what goes
+  away is the BF16 write and the read after it. `hc_prefill_up_mx8` uses all the registers that two blocks per SM allow.
 - **Error:** 3.8e-3 at most for every K (640, 2,560, 6,144), which is BF16 output rounding (2⁻⁸ = 3.9e-3).
 
 ### sparkforge grouped NVFP4 W4A4 routed experts (SHA-759, SHA-1323, SHA-1455)
@@ -502,7 +516,13 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
 
 - **Closed (SHA-759): combine with atomics, or in a fixed order?** Production uses BF16 atomics in N-group order;
   `verify` uses an ordered path (f32 rows summed in slot order, one BF16 rounding) that repeats bitwise. Timings under
-  "Tried".
+  "Tried". The finishing order is why repeated prompts differ (measured in SHA-1477: with atomics 81 of 81 repeats differ on the small
+  random model and 27 of 27 on the checkpoint, with the ordered path none; probes:SHA-1477-fixed-order-down). The ordered path takes 21.13 ms a layer at 16K
+  against 7.83 (measured: probes:runs/2026-12-31-SHA-1477-down-1 to -3, medians).
+- **Can `down` repeat exactly at close to the atomic path's time?** Integer adds give the same sum in any order, so atomics on a
+  fixed-point accumulator would repeat (unverified, not tried on GB10). Open: a scale that neither overflows nor loses precision,
+  and the L2 traffic of 4-byte elements. Decision experiment: `down` with `red.add.s32` into a `[T][H]` accumulator and one pass to
+  round it to BF16, timed with `verify --bench` on the 16K routes; it is only worth building if a fixed order is wanted.
 - **Closed (SHA-759, again in SHA-1323): BM = 64 or 128?** The 256-rows-per-expert threshold holds on replayed routes,
   with one block per SM and with two; timings under "Tried".
 - **Closed (SHA-1314): why is the grouped layer 4.5× its weight floor at 16K?** `down` re-reads a token index before every
@@ -538,8 +558,18 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
   92% of the 77 ms the issue allowed for at most. In the prototype `silu_mul`, the second quantizer and the gated write took
   1.39 ms a layer alone (measured: probes:SHA-1429-shared-expert-folds). What went away is their traffic: SiLU and the second quantizer now run in the gate·up
   GEMM's epilogue, the gate is applied in down's, and x is read once for its quantizer and its gate. The stage is still 2.7 times its GEMMs'
-  compute floor of 0.65 ms (arithmetic). Left: `quant_fp4_rows` reads the same x, and one kernel that writes both formats and
-  the gate would save one read of it a layer, at most 15 ms over 48 layers (arithmetic, not tried).
+  compute floor of 0.65 ms (arithmetic).
+- **Closed (SHA-1457): do the activation quantizers fold into the kernels before them?** Yes, all four, and with the same bytes; the times are under "sparkforge
+  MXFP8". For the MoE layer's x there were two ways: one quantizer that writes both formats saved 352 µs a layer [287–450], and writing the NVFP4
+  rows in the mixer's `hc_prefill_up` 310 µs [296–333], with 8 bytes of spill a thread (measured: probes:SHA-1457-quantizer-folds/summary.txt).
+  The ranges overlap. The first was built, because it leaves the mixer alone.
+- **Why is cuDNN faster on `out` (2,560 × 6,144)?** At M = 16,384 cuDNN 9.20 takes 2,821 µs (183 TFLOPS, 73%) and `gemm_gdn_out_proj` and `gemm_qsa_o_proj`
+  3,016 and 3,010 (171, 69%) in the same session, so cuDNN takes 6% less; FlashInfer's cutlass backend takes 5,236 (measured:
+  probes:SHA-1457-quantizer-folds/cudnn/results.json, FlashInfer 0.7.7, 30 iterations, and probes:runs/2026-12-31-SHA-1457-out-sparkforge). Each
+  harness empties L2 in its own way. The name of cuDNN's kernel contains `128x128x128` (measured, same file); if that is its tile (unverified), it takes 128
+  values of K a step and ours 64. A 16K prompt launches the two 48 times (36 and 12), so 6% is about 9 ms of it (arithmetic).
+  Decision experiment: an Nsight Compute capture of cuDNN's kernel beside `gemm_gdn_out_proj` for blocks per SM, registers, shared memory and
+  DRAM bytes, then our template with a 128-value K step at this shape. The harness needs the vLLM lane stopped.
 - **Should `qsa_in_proj` run q/k norm, RoPE and the FP8 K/V cast in its epilogue at prefill?** As a separate kernel,
   that step reads q, k and v in BF16 (7,168 of the 13,952 output columns) and writes q in BF16 and K/V in FP8. At
   M = 4,096 that is 59 MB read and 55 MB written, about 0.43 ms at 262.6 GB/s if none of it stays in L2, against a
