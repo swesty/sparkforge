@@ -254,13 +254,13 @@ impl Ctx<'_> {
 
     /// Times one chunk's atomic path stage by stage and whole, and the ordered `down` with its
     /// combine, from DRAM: when a timed stage's touched weights are under 3 x L2 bytes, the launches rotate over copies of the expert table,
-    /// as many as the `down` stage, which reads least, needs ([`mp::bench_stage_copies`]).
+    /// as many as the stage that needs most, whatever order a launch's blocks run in ([`mp::bench_stage_copies`]).
     #[allow(clippy::too_many_arguments)]
     fn moe_prefill_bench(&mut self, e: &Engine, gp: &MoePrefillPlan, inp: &Inputs, table: &RouteTable, w: &mp::LayerExperts, routes: &mp::DeviceRoutes,
                          x: &CudaSlice<u16>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>, acc: &mut CudaSlice<u16>) -> Result<Bench> {
         let s = e.stream().clone();
         let touched = table.touched();
-        let copies = mp::bench_stage_copies(touched, gp.hidden, gp.inter, self.p.target.l2_bytes);
+        let copies = mp::bench_stage_copies(gp, touched, self.p.target.l2_bytes);
         let [guw, gus, dnw, dns] = inp.packed;
         // The copies are whole expert tables: refuse before copying more than the GPU has free
         // (codex-review fp:c2c1da6e832b on #155).
