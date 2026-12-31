@@ -123,9 +123,9 @@ Reproducing DGPP and SGLang on spark-5 with the same harness is the last item in
 at its best count, 2.1 times plain decode, and 5% faster than vLLM with the same drafter. The output equals plain decode's.
 
 `generate --drafter` runs one block of the drafter, checks the first K tokens it drafts in one pass of K + 1 rows, and gives the drafter
-the hidden states of the rows it kept. Everything here is greedy, 384 output tokens a prompt, on spark-5 (driver 580.178.04, CUDA 13.0.88) at `ba47f7f`,
-2026-12-31, with 4-bit draft heads. The draft counts were compared in one process a shape, where rounds and plain decode start from a copy of the same prompt state (test
-`the_checkpoints_rounds_match_plain_decode_on_gb10`; probes `SHA-884-generate/logs`).
+the hidden states of the rows it kept. Everything here is greedy, 384 output tokens a prompt, on spark-5 (driver 580.178.04, CUDA 13.0.88) on
+2026-12-31 at `ba47f7f`, the 6-draft row and the full-head run at `21ee622` (same kernels), with 4-bit draft heads. The draft counts were compared in one process a shape, where rounds and plain decode start from a copy of the same prompt state (test
+`the_checkpoints_rounds_match_plain_decode_on_gb10`; probes `SHA-884-generate/logs` and `logs-2`).
 
 | drafts, block rows | tok/s, mean of 8 prompts (range) | ms a round, pooled | tokens a round, pooled | acceptance by draft position |
 |---|---|---|---|---|
@@ -133,26 +133,41 @@ the hidden states of the rows it kept. Everything here is greedy, 384 output tok
 | 4, 5 | 62.17 (42.5 to 79.6) | 53.3 | 3.07 | 0.769 / 0.568 / 0.409 / 0.325 |
 | 4, 8 | 62.38 (42.9 to 80.3) | 53.6 | 3.11 | 0.783 / 0.579 / 0.417 / 0.329 |
 | **5, 8 (the default)** | **63.78** (40.7 to 87.9) | 57.3 | 3.31 | 0.775 / 0.564 / 0.400 / 0.311 / 0.256 |
-| 6, 8 (`cpu_shared: yes`) | 63.39 (37.9 to 89.4) | 61.4 | 3.44 | 0.771 / 0.552 / 0.382 / 0.297 / 0.240 / 0.193 |
+| 6, 8 | 63.36 (37.9 to 89.4) | 61.4 | 3.44 | 0.771 / 0.552 / 0.382 / 0.297 / 0.240 / 0.193 |
 | 7, 8 | 61.74 (35.8 to 85.8) | 65.1 | 3.49 | 0.765 / 0.539 / 0.367 / 0.274 / 0.226 / 0.180 / 0.139 |
 | vLLM + b12x, 7 drafts, two sessions | 60.55 and 60.91 | – | 3.62 and 3.60 | – |
 | plain decode, same runs | 31.0 | – | – | – |
 
-- **Direct observation:** every output equals plain decode's: 8 prompts at all six shapes, and at 7 drafts also code, arithmetic and prose
+- **Direct observation:** every output equals plain decode's: 8 prompts at all six shapes, and at 5 and 7 drafts also code, arithmetic and prose
   prompts of 4,000 and 16,000 tokens.
 - **Direct observation:** the best count depends on the text. Code and arithmetic do best with 5 to 7 drafts, the four prose and chat prompts with
   3. The best count for each prompt after the fact gives 66.6 tok/s, 4% more than 5 everywhere; choosing it during a run is SHA-1545.
 - **Direct observation:** 8 block rows against 5, at 4 drafts, keep 1% more tokens a round and take 0.35 ms longer, so the speeds are level.
-- **Direct observation:** at 7 drafts sparkforge keeps 3.49 tokens a round and vLLM 3.61, 3% more. On three of the 8 prompts sparkforge is below the
-  range of vLLM's four runs. The cause is not known. One difference is the draft head: 4-bit here, the full one in vLLM.
-- **Against MTP in `generate`**, both from `generate` in the same session, at a 16,000-token prompt: code 60.7 against 51.6 tok/s, arithmetic 86.6 against 61.0.
-  The first token takes 2.8 s with DFlash2 and 7.0 s with MTP, because the MTP layer has to run over the whole prompt and DFlash2 only takes its last 2,048 positions
-  (probes `runs/2026-12-31-SHA-884-gen-*`). On the 8 short prompts DFlash2 is faster on 6 and MTP on one prose and one chat prompt.
+- **The drafter accepts what it does in vLLM.** At 7 drafts with the full `lm_head` for drafts, as vLLM has it, the 8 prompts take 869 rounds; vLLM's four passes
+  over them took 826, 845, 867 and 876 (its text differs from pass to pass). By prompt, three are 1 to 4 rounds above vLLM's four and none is below, which four passes a prompt are too few to
+  tell from chance. The check is `best.py acceptance` in probes `SHA-884-generate`.
+- **The 4-bit draft head costs 1% of that and is still faster:** 878 rounds instead of 869, at 65.3 ms instead of 67.8, so 61.6 against 60.2 tok/s.
+- **On the 8 short prompts** DFlash2 is faster than MTP on 6, and MTP on one prose and one chat prompt.
+- **At long contexts** (table below) DFlash2 is far ahead on code and arithmetic and level on prose. Two `generate` runs of a long prompt do not give the same text (see the
+  caveat at the end of this section), so a difference of a few tok/s there is not a finding.
+- **Time to first token:** 2.8 s with DFlash2 and 7.0 to 7.2 s with MTP at 16,000 tokens, because the MTP layer has to run over the whole prompt and DFlash2 only takes its last 2,048
+  positions.
 - **Memory:** a run took at most 105.6 GiB of the machine's memory at 16,000 tokens and 102.6 on the short prompts, about 1 GiB more than MTP at short prompts.
 - **Limits of the comparison with vLLM:** its rate is taken at an HTTP client and sparkforge's inside the process, which favors sparkforge by an amount not
   measured, and the two ran on different days.
-- **What the runs' records say:** all read `gpu_shared: no`. The table's runs read `cpu_shared: no` except the one marked, where a kernel thread used 1.1 cores in one of 58
-  readings.
+- **What the runs' records say:** all read `gpu_shared: no`, and `cpu_shared: no` except the two marked in the next table.
+
+`generate` with the prompt in chunks, 384 tokens, decode tok/s and first token (probes `runs/2026-12-31-SHA-884-gen-*`, the newest of each label). † `cpu_shared: yes`: system processes
+used 1.0 to 1.1 cores in one 5 s reading of the run, in two attempts each.
+
+| prompt | `--drafter`, 5 drafts | `--mtp 3` | plain decode |
+|---|---|---|---|
+| code, 4,000 tokens | 62.6, 0.96 s | 58.1 †, 2.01 s | 30.5 |
+| arithmetic, 4,000 | 87.5 †, 0.95 s | 62.5, 1.98 s | 30.1 |
+| prose, 4,000 | 42.0, 0.95 s | 43.0, 2.03 s | 30.5 |
+| code, 16,000 | 60.7, 2.78 s | 51.6, 7.05 s | 30.3 |
+| arithmetic, 16,000 | 86.6, 2.76 s | 61.0, 7.03 s | 31.3 |
+| prose, 16,000 | 44.8, 2.81 s | 43.8, 7.20 s | 30.4 |
 
 ### Speculative decoding with the MTP layer, on the 8 fleet A/B prompts (SHA-775, SHA-1484, SHA-1432, SHA-1493)
 

@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: DFlash2 block drafter (Flash Next)
 
-Last checked: 2026-12-31 (sparkforge `ba47f7f`, for "In `generate`"; the kernels at `7fc8566` plus SHA-1483's guards; published work looked
+Last checked: 2026-12-31 (sparkforge `ba47f7f` and `21ee622`, for "In `generate`"; the kernels at `7fc8566` plus SHA-1483's guards; published work looked
 up 2026-12-28, from 2025-01-01). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
 
@@ -63,21 +63,23 @@ rotary and append kernels (0.46 ms), 4.3 ms summed over kernels timed alone (mea
 ## In `generate`
 
 A round is the draft pass, a verify pass of k + 1 rows, accept, the state select and the taps for the next block. Greedy, 384 tokens on each of the fleet's 8
-A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-884-generate/logs, spark-5, sparkforge `ba47f7f`; the 6-draft run reads
-`cpu_shared: yes`):
+A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-884-generate/logs, spark-5, sparkforge `ba47f7f`; 6 drafts from
+`logs-2`, `21ee622`):
 
 | drafts, block rows | 3, 8 | 4, 5 | 4, 8 | 5, 8 | 6, 8 | 7, 8 |
 |---|---|---|---|---|---|---|
-| tok/s | 59.07 | 62.17 | 62.38 | **63.78** | 63.39 | 61.74 |
-| ms a round | 49.98 | 53.26 | 53.61 | 57.29 | 61.42 | 65.11 |
+| tok/s | 59.07 | 62.17 | 62.38 | **63.78** | 63.36 | 61.74 |
+| ms a round | 49.98 | 53.26 | 53.61 | 57.29 | 61.43 | 65.11 |
 | tokens a round | 2.834 | 3.070 | 3.108 | 3.305 | 3.435 | 3.490 |
 
 - **5 drafts of the trained 8-row block are the default.** One more draft costs 3.6 to 4.1 ms a round.
 - **The count to use depends on the text.** Code and arithmetic do best with 5 to 7 drafts, prose and chat with 3. The best count for each
   prompt after the fact gives 66.6 tok/s (measured, same logs).
-- **The output is plain decode's.** All 14 prompts at 7 drafts, up to 16,000 tokens, and the 8 short ones at the other shapes (measured, same logs).
-- **vLLM keeps 3% more tokens a round at 7 drafts:** 3.60 and 3.62 in two sessions against 3.49 (measured: probes:SHA-884-dflash2-acceptance,
-  runs 4 and 6). The cause is not known; see the open questions.
+- **The output is plain decode's.** All 14 prompts at 5 and 7 drafts, up to 16,000 tokens, and the 8 short ones at the other shapes (measured, same logs).
+- **The drafter accepts what it does in vLLM.** With 7 drafts and the full `lm_head` for them, as in vLLM, the 8 prompts take 869 rounds, inside the 826 to 876 of vLLM's
+  four passes (measured: probes:SHA-884-generate/logs-2, probes:SHA-884-dflash2-acceptance runs 4 and 6). Compare whole passes: vLLM's text changes from pass to
+  pass, and one prompt's rounds with it by up to 24.
+- **The 4-bit draft head keeps 1% fewer tokens a round and is faster:** 878 rounds at 65.3 ms against 869 at 67.8 (measured: probes:SHA-884-generate/logs-2).
 - **Judge a change to the rounds from one prompt state.** Two runs with the prompt in chunks do not start from the same bits, and 5 of 6 long prompts gave
   other text in `generate` than in the comparison (measured: probes:runs/2026-12-31-SHA-884-gen-*).
 
@@ -134,10 +136,8 @@ probes:SHA-884-dflash2-reference/README.md).
 
 ## Open questions
 
-- **Why does vLLM keep 3% more tokens a round at 7 drafts?** vLLM scores drafts with the full `lm_head`, sparkforge with a 4-bit copy. Decision experiment: the 8
-  prompts with `SPARKFORGE_BLOCK_FULL_HEAD=1` in the checkpoint test (stops the lane).
 - **Can the count be chosen during a run?** At most 4% over 5 drafts if one count is kept per prompt. Decision experiment: replay the
-  accepted count of each round (`accepted_by_round` in `--json`) through a rule before writing engine code (SHA-1545).
+  accepted count of each round (`accepted_by_round`, saved in probes:SHA-884-generate/logs-2) through a rule before writing engine code (SHA-1545).
 - **Why do direct reads slow an overlapped pass?** Every drafter GEMV tried is slower with them in the graph, though most are
   faster alone. Decision experiment: Nsight Systems node traces of the two passes at 7 rows, to see which nodes lengthen.
 - **Does the target's verify pass gain from the same shape?** Its 2,560-row projections (`gemv_gdn_out_proj`,

@@ -262,7 +262,7 @@ numbers recorded in the PR. CI has no GPU: it runs only
     `the_checkpoints_rounds_match_plain_decode_on_gb10` (run with `--ignored`) in `tests/block_round.rs`. As with `--mtp`, two runs with the prompt in chunks can
     differ at a near tie.
   - Filling the drafter's cache from the prompt takes milliseconds, where the MTP prefill takes seconds on a long prompt: a
-    16,000-token prompt reached its first token in 2.8 s with `--drafter` and 7.0 s with `--mtp 3`.
+    16,000-token prompt reached its first token in 2.8 s with `--drafter` and 7.0 to 7.2 s with `--mtp 3`.
   - `--mtp-draft-head`, `--ple`, `--token-by-token` and `--json` work as with `--mtp`. The report adds `drafter` and `block_rows`, and leaves out
     `index_share` and `mtp_prefill_ms`. The drafter takes 1.33 GiB more memory.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`, SHA-747),
