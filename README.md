@@ -55,11 +55,10 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
   seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
 - **Speculative decoding** (SHA-775, SHA-1484, SHA-1432, SHA-1493): on the fleet's 8 A/B prompts, with the prompt fed token by token,
-  `generate --mtp 4` decodes at 55.2 tok/s (39.6 to 73.6 by prompt), with the same output ids as plain decode (31.3). vLLM's native
-  MTP k=4 does 51.6 on the same prompts at best in three sessions. Its rate includes HTTP streaming and sparkforge's does not. With
-  its DFlash2 drafter vLLM is still faster (60.6). Timed at `e8149f9`. The build before it did 52.4 in the same session, and `--mtp 3` was
-  its best draft count (53.3); 3 drafts have been timed on only 3 of the 8 prompts since. The default, prompt chunks, has not been timed
-  on either build ([docs/performance.md](docs/performance.md), section 1).
+  `generate --mtp 3` decodes at 55.8 tok/s (43.0 to 68.4 by prompt) and `--mtp 4` at 55.3, with the same output ids as plain decode
+  (31.3). vLLM's native MTP k=4 does 51.6 on the same prompts at best in three sessions. Its rate includes HTTP streaming and
+  sparkforge's does not. With its DFlash2 drafter vLLM is still faster (60.6). Timed at `e8149f9`; the build before it did 53.3 and 52.4.
+  The default, prompt chunks, has not been timed on either build ([docs/performance.md](docs/performance.md), section 1).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and MTP
   speculative decoding (SHA-775).

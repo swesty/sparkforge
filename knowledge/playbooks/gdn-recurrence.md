@@ -116,7 +116,7 @@ hides under the weight stream (code: `GDN_CONV_PRE` in `src/codegen.rs`).
 | Separate `state_in` / `state_out` (and `conv_in` / `conv_out`) pointers, so a step can write a second slot and keep the previous state for MTP rollback | built and verified both ways; not yet used by any runtime path | code: `src/codegen.rs` `GDN_REC_ARGS`, `GDN_IN_PROJ_ARGS` |
 | PDL phase 2 on the decode graph (`gemv_gdn_out_proj` prefetches before its wait) | recurrence +0.60 ms critical path, step −0.56 ms overall | measured: probes:SHA-948-pdl/README.md |
 | One launch for a verify pass's M tokens, log and fold (`gdn_recurrence_m<M>`, SHA-1432) | **Built.** One launch, µs: 37.0, 39.9, 43.1, 46.7, 49.8, 53.2 and 56.9 at M = 2 to 8, against 31.0 for each of the M one-token launches it replaces (medians of three runs, spark-5, CUDA 13.0). Rows, and the state after every accepted count from 0 to M, have the bits of one-token launches, on random tokens and 9 crafted ones; a kernel that drops a log entry or folds one too many fails. Timed alone; the next row has it in a round | measured: probes:runs/2026-12-29-SHA-1432-r{1,2,5}-{main,wide}; code: `src/codegen.rs`, `plan_gdn_width` in `src/plan.rs` |
-| The same launch in `generate --mtp`'s verify pass (SHA-1493) | **Shipped.** 52.42 to 55.23 tok/s at 4 drafts on the 8 fleet prompts, 60.98 to 57.88 ms a round (pooled), 2.98 to 3.23 ms shorter on every prompt, same ids. The arena went from 0.71 to 0.20 GiB | measured: probes:runs/2026-12-30-SHA-1493-tbt-before-p0 to -p7 and -tbt-after-p0 to -p7, `f9eb3e1` against `e8149f9`, `gpu_shared: no` in all 16; `cpu_shared: yes` in 5, from readings at least 86 s before the run ended, before its 5 to 10 s of decode; the four pairs that read `no` give 2.98 to 3.13 ms |
+| The same launch in `generate --mtp`'s verify pass (SHA-1493) | **Shipped.** 52.39 to 55.26 tok/s at 4 drafts on the 8 fleet prompts, 61.00 to 57.86 ms a round (pooled), 2.98 to 3.46 ms shorter on every prompt, same ids. The arena went from 0.71 to 0.20 GiB | measured: the newest probes:runs/ directory of each of SHA-1493-tbt-before-p0 to -p7 and -tbt-after-p0 to -p7 (five were run again on 2026-12-31 because the first run read `cpu_shared: yes`), `f9eb3e1` against `e8149f9`, `gpu_shared: no` and `cpu_shared: no` in all 16 |
 | One launch, a full state written per token | slower than log and fold at every width: 3.38 against 1.63 ms a pass at M = 5 over 36 layers, and 4.01 for five launches. Screened on spark-1 with other models loaded, so for the choice only | measured: probes:SHA-1432-verify-width/README.md, `gdn/` |
 
 The overflow cases are unreachable in real decode, where q and k are SiLU outputs and `A_log` is a learned decay of a
@@ -199,7 +199,7 @@ probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-
 - **What the checks see.** With the count left at 0, one short, or one layer's log bound to another, the first pass's logits are still right, so a
   test that stops there passes. The state after select and fold, the plain steps and a second pass each fail (measured:
   probes:SHA-1493-mtp-recurrence-once/logs/tiny-breaks.log, tiny random checkpoint). On Flash Next's weights all of them equal plain decode bit for bit at every accept count (measured:
-  probes:runs/2026-12-30-SHA-1493-real-checks).
+  probes:runs/2026-12-30-SHA-1493-real-checks, and with the tensor-core QSA attention merged, probes:runs/2026-12-31-SHA-1493-real-checks-merged).
 
 Two round traces a side on one prompt, 64 greedy steps, `f9eb3e1` against `e8149f9`, mean exclusive ms a round (measured shares, planning only:
 probes:SHA-1493-mtp-recurrence-once/results/round-table-2026-12-30.md from runs/2026-12-30-SHA-1493-round-before-1, -before-2, -after-1 and -after-2; one trace a side reads `cpu_shared: yes`):
@@ -212,7 +212,7 @@ probes:SHA-1493-mtp-recurrence-once/results/round-table-2026-12-30.md from runs/
 | every other kernel together | 52.15 | 52.10 |
 | whole round | 59.59 | 56.42 |
 
-The 3.17 ms agree with the 3.10 ms of the timed runs. Of them 1.89 come from the recurrence and 0.95 from the copy. Alone, `gdn_recurrence_m5` takes 47.0 µs, against 31.5 for each one-token launch, and
+The 3.17 ms agree with the 3.14 ms of the timed runs. Of them 1.89 come from the recurrence and 0.95 from the copy. Alone, `gdn_recurrence_m5` takes 47.0 µs, against 31.5 for each one-token launch, and
 `state_select` 16.4 µs for 2.4 MB (measured: probes:runs/2026-12-30-SHA-1493-kernels-bench-2, sparkforge `e8149f9`, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows).
 
 ## Prefill: one layer over a 16,384-token chunk
