@@ -1,11 +1,11 @@
 //! The HyperConnection mixers at prefill (OpenSpec change `add-hc-prefill`), host side: the plan, the
 //! generated kernels and the checks before a launch.
 use serde_json::{json, Value};
-use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL};
+use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
 use sparkforge::config::ModelSpec;
 use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
 use sparkforge::hc_prefill::{check_mixer, DownWeights, MixerChunk, MixerWeights, PackedRows, Pending};
-use sparkforge::input_prefill::Span;
+use sparkforge::input_prefill::{Rows, Span};
 use sparkforge::plan::{self, Bf16Storage, HcPrefillPlan, Plan, PlanOpts};
 use sparkforge::target::{Target, GB10};
 
@@ -44,9 +44,10 @@ fn flash_nexts_mixers_are_planned_from_its_shapes() {
 
 #[test]
 fn the_kernels_are_generated_with_the_plans_launches() {
-    let one_pass = [HC_PREFILL_ONE_PASS_KERNEL, "hc_prefill_up"];
+    let one_pass = [HC_PREFILL_ONE_PASS_KERNEL, "hc_prefill_up", HC_PREFILL_UP_MX8_KERNEL];
+    let exact = [HC_PREFILL_KERNELS.as_slice(), &[HC_PREFILL_UP_MX8_KERNEL]].concat();
     for (storage, one, names) in [
-        (Bf16Storage::Checkpoint, false, HC_PREFILL_KERNELS.to_vec()), (Bf16Storage::Bf12, false, [HC_PREFILL_KERNELS.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
+        (Bf16Storage::Checkpoint, false, exact.clone()), (Bf16Storage::Bf12, false, [exact.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
         (Bf16Storage::Checkpoint, true, one_pass.to_vec()), (Bf16Storage::Bf12, true, [one_pass.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
     ] {
         let p = plan_on(&raw(), &GB10, storage);
@@ -70,6 +71,7 @@ fn the_kernels_are_generated_with_the_plans_launches() {
         }
         let grid = |name: &str| g.kernels.iter().find(|k| k.entry == name).unwrap().grid;
         assert_eq!((grid(if one { HC_PREFILL_ONE_PASS_KERNEL } else { "hc_prefill_down" }), grid("hc_prefill_up")), ([512, 1, 1], [80, 128, 1]));
+        assert_eq!(grid(HC_PREFILL_UP_MX8_KERNEL), grid("hc_prefill_up"));
         assert!(src.contains("__device__ unsigned arrived[128];"), "one arrival counter per token tile");
     }
 }
@@ -114,7 +116,7 @@ fn a_block_too_small_for_the_one_pass_gets_the_exact_kernels_and_a_note() {
     assert_eq!((x.one_pass, x.down.smem_bytes), (false, exact));
     assert!(p.notes.iter().any(|n| n.ends_with("hc_prefill_combine_down needs 90128 B of shared memory, a block has 87568 B")), "{:?}", p.notes);
     let made: Vec<String> = codegen::generate(&p).kernels.iter().map(|k| k.entry.clone()).filter(|k| k.starts_with("hc_prefill")).collect();
-    assert_eq!(made, HC_PREFILL_KERNELS);
+    assert_eq!(made, [HC_PREFILL_KERNELS.as_slice(), &[HC_PREFILL_UP_MX8_KERNEL]].concat());
     // With exactly the bytes it needs, the one pass is planned.
     small.smem_per_block_optin = 90_128;
     assert!(plan_on(&raw(), &small, Bf16Storage::Checkpoint).hc_prefill.unwrap().one_pass);
@@ -153,7 +155,7 @@ fn operands(x: &HcPrefillPlan, t: u64) -> (MixerWeights, MixerChunk) {
     let mut span = spans();
     let w = MixerWeights { norm: span(R * 4), down: DownWeights::Bf16 { down: span(320 * R * 2), inject: Some(span(4 * R * 2)) }, up: span(R * 320 * 2) };
     let c = MixerChunk { state: span(t * R * 2), pending: Some(Pending { block: span(t * 5120), injection: span(t * 8) }), state_out: span(t * R * 2),
-        factors: span(t * 16), partials: span(x.partial_bytes(t as u32)), activated: span(t * 640), injection_out: Some(span(t * 8)), out: span(t * 5120) };
+        factors: span(t * 16), partials: span(x.partial_bytes(t as u32)), activated: span(t * 640), injection_out: Some(span(t * 8)), out: Rows::Bf16(span(t * 5120)) };
     (w, c)
 }
 
@@ -181,8 +183,32 @@ fn a_mixer_call_with_a_short_misaligned_or_shared_buffer_is_refused() {
     y.state_out = y.state;
     assert_eq!(refused(&w, &y, 128), "the combined state is written and overlaps the state");
     y = c;
-    y.out = y.pending.unwrap().block;
+    y.out = Rows::Bf16(y.pending.unwrap().block);
     assert_eq!(refused(&w, &y, 128), "the output is written and overlaps the pending block output");
+}
+
+/// The attention's and the recurrent layer's input projections read MXFP8. A model where neither has an MXFP8 GEMM
+/// has nothing to read such rows, so it gets no kernel that writes them, and a call that asks for one is refused.
+#[test]
+fn a_mixer_writes_mxfp8_only_where_a_gemm_reads_it() {
+    let far = |i: u64, bytes: u64| Span { ptr: (1 << 50) + (i << 32), bytes };
+    let out = |values: u64, scales: u64| Rows::Mx8([far(0, values), far(1, scales)]);
+    let x = mixer(Bf16Storage::Checkpoint);
+    assert!(x.quantize);
+    let (w, c) = operands(&x, 128);
+    check_mixer(&x, &w, &MixerChunk { out: out(128 * 2560, 128 * 80), ..c }, 128).unwrap();
+    let short = check_mixer(&x, &w, &MixerChunk { out: out(128 * 2560, 128 * 80 - 1), ..c }, 128).unwrap_err().to_string();
+    assert_eq!(short, "the output's scales holds 10239 bytes; 128 tokens need 10240");
+
+    let mut v = raw();
+    v["quantization_config"]["quantized_layers"].as_object_mut().unwrap().retain(|k, _| !k.contains("linear_attn") && !k.contains("self_attn"));
+    let p = plan_on(&v, &GB10, Bf16Storage::Checkpoint);
+    let x = p.hc_prefill.as_ref().unwrap();
+    assert!(!x.quantize);
+    assert!(!codegen::generate(&p).kernels.iter().any(|k| k.entry == HC_PREFILL_UP_MX8_KERNEL));
+    check_mixer(x, &w, &c, 128).unwrap();
+    let refused = check_mixer(x, &w, &MixerChunk { out: out(128 * 2560, 128 * 80), ..c }, 128).unwrap_err().to_string();
+    assert_eq!(refused, "the plan has no kernel that writes a mixer's output in MXFP8");
 }
 
 #[test]

@@ -18,23 +18,27 @@ use super::{
 };
 use crate::gdn_prefill::{GdnChunk, GdnWeights};
 use crate::hc_prefill::{self, DownWeights, MixerChunk, MixerWeights, PackedRows};
-use crate::input_prefill::{EmbedChunk, Pending, PleChunk, PleWeights, Span};
+use crate::input_prefill::{EmbedChunk, Pending, PleChunk, PleWeights, Rows, Span};
 use crate::qsa_prefill::{QsaCaches, QsaChunk, QsaWeights};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
-/// One of the two MXFP8 projections around a GDN or QSA stage's own kernel: `out` = `input` · Wᵀ, with
-/// the input quantized first.
+/// One of the two MXFP8 projections around a GDN or QSA stage's own kernel: `out` = `input` · Wᵀ.
 #[derive(Debug, Clone, Copy)]
 pub struct Projection {
-    /// BF16 `[tokens][K]`.
-    pub input: Span,
-    /// The input's E4M3 values `[tokens][K]` and scales `[tokens][K / 32]`, written.
-    pub quantized: [Span; 2],
+    /// E4M3 values `[tokens][K]` and scales `[tokens][K / 32]`, as the kernel before it wrote them.
+    pub input: [Span; 2],
     /// The weight's values `[N][K]` and scales `[N][K / 32]`.
     pub weight: [Span; 2],
     /// BF16 `[tokens][N]`, written.
     pub out: Span,
+}
+
+/// The values and the scales of a chunk value in MXFP8 ([`crate::mx8::rows_bytes`]).
+fn quantized(both: Span) -> [Span; 2] {
+    let block = crate::mx8::BLOCK as u64;
+    let values = both.bytes / (block + 1) * block;
+    [Span { ptr: both.ptr, bytes: values }, Span { ptr: both.ptr + values, bytes: both.bytes - values }]
 }
 
 /// Device addresses of everything a chunk's launches name.
@@ -171,23 +175,19 @@ impl<'a> ChunkBuffers<'a> {
             block => Some(hc_prefill::Pending { block: self.span(block)?, injection: arg("injection")? }),
         };
         let (rows, injection) = (own("down")?, self.span(Buffer::View(stage, "down", 0))?);
+        let out = self.span(self.bound_as(stage, "gemv_hc_up", "out")?)?;
         Ok((weights, MixerChunk {
             state: arg("state")?, pending, state_out: arg("state_out")?, factors: own("factors")?, partials: own("partials")?,
             activated: Span { ptr: rows.ptr, bytes: injection.ptr - rows.ptr }, injection_out: Some(injection),
-            out: self.span(self.bound_as(stage, "gemv_hc_up", "out")?)?,
+            out: if matches!(stage, Stage::MixAttention { .. }) { Rows::Mx8(quantized(out)) } else { Rows::Bf16(out) },
         }))
     }
 
-    /// The projection that decode's `gemv` computes, with its quantized input in the chunk value `quantized`.
-    fn projection(&self, stage: Stage, gemv: &str, quantized: &'static str) -> Result<Projection> {
+    /// The projection that decode's `gemv` computes, whose input is a chunk value in MXFP8.
+    fn projection(&self, stage: Stage, gemv: &str) -> Result<Projection> {
         let arg = |name| self.span(self.bound_as(stage, gemv, name)?);
-        let both = self.span(Buffer::Output(stage, quantized))?;
-        // One scale byte per block of values, after all the values.
-        let block = crate::mx8::BLOCK as u64;
-        let values = both.bytes / (block + 1) * block;
         Ok(Projection {
-            input: arg("x")?,
-            quantized: [Span { ptr: both.ptr, bytes: values }, Span { ptr: both.ptr + values, bytes: both.bytes - values }],
+            input: quantized(arg("x")?),
             weight: [arg("W")?, arg("S")?],
             out: arg("y")?,
         })
@@ -197,10 +197,10 @@ impl<'a> ChunkBuffers<'a> {
     pub fn gdn(&self, stage: Stage) -> Result<([Projection; 2], GdnWeights, GdnChunk)> {
         let conv = |name| self.span(self.bound_as(stage, "gemv_gdn_in_proj", name)?);
         let arg = |name| self.span(self.bound_as(stage, "gdn_recurrence", name)?);
-        let around = [self.projection(stage, "gemv_gdn_in_proj", "quantized_input")?, self.projection(stage, "gemv_gdn_out_proj", "quantized_attention")?];
+        let around = [self.projection(stage, "gemv_gdn_in_proj")?, self.projection(stage, "gemv_gdn_out_proj")?];
         Ok((around, GdnWeights { conv: conv("conv_w")?, a_log: arg("A_log")?, dt_bias: arg("dt_bias")?, norm: arg("norm_w")? }, GdnChunk {
             projection: arg("in")?, conv_state: conv("conv_in")?, conv_tail: self.span(Buffer::Output(stage, "conv_tail"))?,
-            state: arg("state_in")?, y: arg("y")?,
+            state: arg("state_in")?, y: Rows::Mx8(quantized(arg("y")?)),
         }))
     }
 
@@ -209,14 +209,14 @@ impl<'a> ChunkBuffers<'a> {
         let index = |name| self.span(self.bound_as(stage, "qsa_index_prep", name)?);
         let append = |name| self.span(self.bound_as(stage, "qsa_qk_norm_rope_kv_append", name)?);
         let own = |name| self.span(Buffer::Output(stage, name));
-        let around = [self.projection(stage, "gemv_qsa_in_proj", "quantized_input")?, self.projection(stage, "gemv_qsa_o_proj", "quantized_attention")?];
+        let around = [self.projection(stage, "gemv_qsa_in_proj")?, self.projection(stage, "gemv_qsa_o_proj")?];
         Ok((
             around,
             QsaWeights { q_norm: append("qw")?, k_norm: append("kw")?, index_q_norm: index("q_w")?, index_k_norm: index("k_w")? },
             QsaCaches { raw_ring: index("raw_ring")?, compressed: index("comp")?, keys: append("keys")?, values: append("values")? },
             QsaChunk {
                 projection: append("projection")?, index_queries: own("index_queries")?, rope: own("rope")?, list: own("list")?, counts: own("counts")?,
-                out: self.span(self.bound_as(stage, "qsa_sparse_attention", "out")?)?,
+                out: Rows::Mx8(quantized(self.span(self.bound_as(stage, "qsa_sparse_attention", "out")?)?)),
             },
         ))
     }
@@ -276,7 +276,7 @@ mod device {
     use crate::hc_prefill::HcPrefill;
     use crate::input_prefill::InputPrefill;
     use crate::moe_prefill::{self, Combine, DeviceRoutes, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, SharedKernels, SharedWeights};
-    use crate::prefill::{mx8_gemm, mx8_quantize, Mx8Gemm, Mx8View};
+    use crate::prefill::{mx8_gemm, Mx8Gemm, Mx8View};
     use crate::qsa_prefill::QsaPrefill;
     use crate::runtime::Engine;
     use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
@@ -759,22 +759,21 @@ mod device {
             Ok(())
         }
 
-        /// Quantizes `p`'s input rows and multiplies them by its weight.
+        /// Multiplies `p`'s input rows by its weight.
         ///
         /// # Safety
         ///
         /// `p`'s ranges must be live device memory with nothing else using the written ones.
         unsafe fn project(&self, gemm: &Mx8Gemm<'_>, p: &Projection, tokens: u32) -> Result<()> {
             let (s, tokens) = (self.engine.stream(), tokens as usize);
-            // SAFETY: the caller's; the chunk plan gives the input, the quantized input and the output,
-            // which this stage needs together, different bytes.
-            let (x, mut out) = unsafe { (Borrowed::<u16>::new(s, p.input), Borrowed::<u16>::new(s, p.out)) };
-            let [mut values, mut scales] = p.quantized.map(|span| unsafe { Borrowed::<u8>::new(s, span) });
-            let weight = p.weight.map(|span| unsafe { Borrowed::<u8>::new(s, span) });
-            mx8_quantize(s, gemm, &x.get().as_view(), &mut values.get_mut().as_view_mut(), &mut scales.get_mut().as_view_mut(), tokens)?;
-            let input = Mx8View { values: values.get().as_view(), scales: scales.get().as_view() };
-            let weight = Mx8View { values: weight[0].get().as_view(), scales: weight[1].get().as_view() };
-            mx8_gemm(s, gemm, &input, &weight, &mut out.get_mut().as_view_mut(), tokens)
+            // SAFETY: the caller's; the chunk plan gives the input and the output, which this stage needs
+            // together, different bytes.
+            let mut out = unsafe { Borrowed::<u16>::new(s, p.out) };
+            let [input, weight] = [p.input, p.weight].map(|m| m.map(|span| unsafe { Borrowed::<u8>::new(s, span) }));
+            fn view(m: &[Borrowed<u8>; 2]) -> Mx8View<'_> {
+                Mx8View { values: m[0].get().as_view(), scales: m[1].get().as_view() }
+            }
+            mx8_gemm(s, gemm, &view(&input), &view(&weight), &mut out.get_mut().as_view_mut(), tokens)
         }
 
         unsafe fn moe(&mut self, stage: Stage, layer: usize, tokens: u32) -> Result<()> {

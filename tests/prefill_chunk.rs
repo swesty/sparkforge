@@ -8,7 +8,7 @@ use sparkforge::config::ModelSpec;
 use sparkforge::engine::{binding::{BoundDecode, Buffer, Launch}, chunk::{ChunkBuffers, Projection}, memory::DecodeMemory, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
 use sparkforge::gdn_prefill::check_gdn;
 use sparkforge::hc_prefill::{check_mixer, DownWeights};
-use sparkforge::input_prefill::{check_embed, check_ple, Span};
+use sparkforge::input_prefill::{check_embed, check_ple, Rows, Span};
 use sparkforge::load_plan::PleMode;
 use sparkforge::qsa_prefill::check_qsa;
 use sparkforge::plan::{self, Bf16Storage, Plan, PlanOpts};
@@ -139,17 +139,21 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
             let range = memory.arena().range(buffer).unwrap();
             Span { ptr: ARENA + range.start, bytes: range.end - range.start }
         };
-        // A projection has its GEMM's shape, reads `input` and the weight `module`, and writes `out`; its
-        // buffers and the stage's `others` share no byte.
-        let projected = |p: &Projection, linear: &str, module: &str, input: u64, out: u64, others: &[Span]| {
+        // The MXFP8 rows a stage left for the projection after it.
+        let mx8 = |rows: Rows| match rows {
+            Rows::Mx8(both) => both,
+            Rows::Bf16(out) => panic!("{out:?} still needs a quantizer"),
+        };
+        // A projection has its GEMM's shape, reads exactly the rows `input` that the kernel before it wrote and
+        // the weight `module`, and writes `out`; its buffers and the stage's `others` share no byte.
+        let projected = |p: &Projection, linear: &str, module: &str, input: [Span; 2], out: u64, others: &[Span]| {
             let gemm = plan.mx8_gemm.iter().find(|g| g.linear == linear).unwrap();
             let (n, k) = (u64::from(gemm.n), u64::from(gemm.k));
-            assert_eq!((p.input.ptr, p.out.ptr), (input, out), "{module}");
-            assert_eq!([p.input, p.out].map(|s| s.bytes), [t * k * 2, t * n * 2], "{module}");
-            assert_eq!(p.quantized.map(|s| s.bytes), [t * k, t * k / 32], "{module}");
+            assert_eq!((p.input, p.out.ptr), (input, out), "{module}");
+            assert_eq!([p.input[0], p.input[1], p.out].map(|s| s.bytes), [t * k, t * k / 32, t * n * 2], "{module}");
             assert_eq!(p.weight, [named(&format!("{module}.weight")), named(&format!("{module}.weight_scale"))]);
             assert_eq!(p.weight.map(|s| s.bytes), [n * k, n * k / 32], "{module}");
-            let mut all: Vec<Span> = [p.input, p.quantized[0], p.quantized[1], p.out].into_iter().chain(others.iter().copied()).collect();
+            let mut all: Vec<Span> = [p.input[0], p.input[1], p.out].into_iter().chain(others.iter().copied()).collect();
             all.sort_by_key(|s| s.ptr);
             assert!(all.windows(2).all(|w| w[0].ptr + w[0].bytes <= w[1].ptr), "{module}: {all:?}");
         };
@@ -158,7 +162,7 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
         let mut state = 0;
         let mut pending: Option<(u64, u64)> = None;
         let mut injection = 0;
-        let mut mixed = 0;
+        let mut mixed = None;
         for stage in program.stages.iter().map(|item| item.stage) {
             match stage {
                 Stage::Embed => {
@@ -192,7 +196,7 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                         },
                     }
                     assert_eq!((m.state.ptr, m.pending.map(|p| (p.block.ptr, p.injection.ptr))), (state, pending.take()), "{stage:?}");
-                    (state, injection, mixed) = (m.state_out.ptr, m.injection_out.unwrap().ptr, m.out.ptr);
+                    (state, injection, mixed) = (m.state_out.ptr, m.injection_out.unwrap().ptr, Some(m.out));
                 }
                 Stage::Gdn { layer } => {
                     let ([before, after], w, g) = x.gdn(stage).unwrap();
@@ -200,9 +204,9 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                     let module = format!("layers.{layer}.linear_attn");
                     assert_eq!([w.conv, w.a_log, w.dt_bias, w.norm], ["conv1d.weight", "A_log", "dt_bias", "norm.weight"].map(|n| named(&format!("{module}.{n}"))));
                     assert_eq!([g.conv_state, g.state], ["gdn_conv", "gdn_state"].map(|n| arena(Buffer::Layer(layer, n))));
-                    projected(&before, "gdn_in_proj", &format!("{module}.in_proj"), mixed, g.projection.ptr, &[g.y, g.conv_tail]);
+                    projected(&before, "gdn_in_proj", &format!("{module}.in_proj"), mx8(mixed.take().unwrap()), g.projection.ptr, &[mx8(g.y)[0], mx8(g.y)[1], g.conv_tail]);
                     let block = after.out.ptr;
-                    projected(&after, "gdn_out_proj", &format!("{module}.out_proj"), g.y.ptr, block, &[]);
+                    projected(&after, "gdn_out_proj", &format!("{module}.out_proj"), mx8(g.y), block, &[]);
                     pending = Some((block, injection));
                 }
                 Stage::Qsa { layer } => {
@@ -215,14 +219,16 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                         ["q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"].map(|n| named(&format!("{module}.{n}.weight"))));
                     assert_eq!([caches.raw_ring, caches.compressed, caches.keys, caches.values],
                         ["qsa_raw_ring", "qsa_compressed_keys", "qsa_k", "qsa_v"].map(|n| arena(Buffer::Layer(layer, n))));
-                    projected(&before, "qsa_in_proj", &format!("{module}.in_proj"), mixed, q.projection.ptr, &[q.out, q.index_queries, q.rope, q.list, q.counts]);
+                    projected(&before, "qsa_in_proj", &format!("{module}.in_proj"), mx8(mixed.take().unwrap()), q.projection.ptr, &[mx8(q.out)[0], mx8(q.out)[1], q.index_queries, q.rope, q.list, q.counts]);
                     let block = after.out.ptr;
-                    projected(&after, "qsa_o_proj", &format!("{module}.o_proj"), q.out.ptr, block, &[]);
+                    projected(&after, "qsa_o_proj", &format!("{module}.o_proj"), mx8(q.out), block, &[]);
                     pending = Some((block, injection));
                 }
                 Stage::Moe { .. } => {
                     let (from, to) = x.moe(stage).unwrap();
-                    assert_eq!((from.ptr, from.bytes, to.bytes), (mixed, t * h * 2, t * h * 2));
+                    // The MoE stage's router reads BF16.
+                    let Some(Rows::Bf16(rows)) = mixed.take() else { panic!("{stage:?} reads BF16 rows") };
+                    assert_eq!((from.ptr, from.bytes, to.bytes), (rows.ptr, t * h * 2, t * h * 2));
                     pending = Some((to.ptr, injection));
                 }
                 Stage::MixFinal => {
@@ -285,6 +291,7 @@ mod device {
     use super::*;
     use cudarc::driver::{result, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
     use sparkforge::engine::{chunk::ChunkRunner, graph::DecodeGraph, memory::DeviceMemory, ple::PleHash};
+    use sparkforge::hc_prefill::{HcPrefill, MixerChunk};
     use sparkforge::moe_prefill::{nvfp4_round_bf16, Combine};
     use sparkforge::mx8::{decode_rows, quantize_block, BLOCK};
     use sparkforge::reference::{bf2f, f64_to_bf16};
@@ -853,8 +860,9 @@ mod device {
     }
 
     /// Runs `prompt` in chunks of `lengths` on cleared memory, and then, for each chunk after the first `skip`, decode's
-    /// kernels of each GDN and QSA layer from the state that the chunk before it left, on every row that the layer read, in
-    /// order, with their projections' inputs rounded to FP8 and as they are.
+    /// kernels of each GDN and QSA layer from the state that the chunk before it left, on every row that the layer's mixer
+    /// made, in order, with their projections' inputs rounded to FP8 and as they are. The mixer itself writes FP8, so the
+    /// rows come from a second run of it with a BF16 output, in buffers of its own.
     fn attention_layers(setup: &Setup<'_>, device: &DeviceMemory, runner: &mut ChunkRunner<'_>, prompt: &[u32], lengths: &[usize], skip: usize) -> Vec<Replayed> {
         let stream = setup.engine.stream().clone();
         let hidden = setup.spec.hidden as usize;
@@ -864,22 +872,40 @@ mod device {
             let range = setup.memory.arena().range(b).unwrap();
             unsafe { read::<u8>(&stream, at(b), (range.end - range.start) as usize) }
         };
+        let mixers = HcPrefill::new(setup.plan, setup.generated, setup.engine).unwrap();
+        // SAFETY: the mixer's inputs are live, and it writes only these new buffers, which `read` waits for.
+        let unrounded = |buffers: &ChunkBuffers<'_>, stage: Stage, tokens: usize| -> Vec<u16> {
+            let (w, m) = buffers.mixer(stage).unwrap();
+            let own = [m.state_out, m.factors, m.partials, m.activated, m.injection_out.unwrap()].map(|s| stream.alloc_zeros::<u8>(s.bytes as usize).unwrap());
+            let out = stream.alloc_zeros::<u16>(tokens * hidden).unwrap();
+            let [state_out, factors, partials, activated, injection] = [0, 1, 2, 3, 4].map(|i| Span { ptr: own[i].device_ptr(&stream).0, bytes: own[i].len() as u64 });
+            let rows = Span { ptr: out.device_ptr(&stream).0, bytes: 2 * out.len() as u64 };
+            let again = MixerChunk { state_out, factors, partials, activated, injection_out: Some(injection), out: Rows::Bf16(rows), ..m };
+            unsafe {
+                mixers.mixer(&w, &again, tokens as u32).unwrap();
+                read::<u16>(&stream, rows.ptr, tokens * hidden)
+            }
+        };
         let state = || state_buffers(setup.bound).into_iter().map(|b| (b, bytes(b))).collect::<BTreeMap<_, _>>();
         let mut chunks = vec![];
         // SAFETY: nothing else uses the memory, and each read waits for the stage.
         unsafe { runner.clear() }.unwrap();
         let mut before = state();
         for (i, range) in ranges(lengths).into_iter().enumerate() {
-            let mut stages = vec![];
+            let (mut stages, mut mixed) = (vec![], vec![]);
             // SAFETY: as above, and the memory holds the state of the positions before the chunk.
             unsafe {
                 runner.run_watched(&prompt[range.clone()], range.start as u32, &setup.gather(prompt, range.clone()), range.end == prompt.len(), |stage, buffers| {
                     let around = match stage {
+                        Stage::MixAttention { .. } if i >= skip => {
+                            mixed = unrounded(buffers, stage, range.len());
+                            return Ok(());
+                        }
                         Stage::Gdn { .. } if i >= skip => buffers.gdn(stage)?.0,
                         Stage::Qsa { .. } if i >= skip => buffers.qsa(stage)?.0,
                         _ => return Ok(()),
                     };
-                    stages.push((stage, [around[0].input, around[1].out].map(|span| read::<u16>(&stream, span.ptr, range.len() * hidden))));
+                    stages.push((stage, [std::mem::take(&mut mixed), read::<u16>(&stream, around[1].out.ptr, range.len() * hidden)]));
                     Ok(())
                 }).unwrap();
             }

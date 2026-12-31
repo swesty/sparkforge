@@ -40,7 +40,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | BF16 GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`) | 65.6–75.1 TFLOP/s at M = 2048 | cuBLAS 81.3–100.8 | PR #27 (SHA-751) | SHA-830: any K % 8 == 0 |
 | `attn_prefill` (FlashAttention-2 style) | 68.4–68.9 TFLOP/s at 2,048 tokens, 79.6–80.3 at 8,192 | a 192 × 64 tile reaches 85.3 at 8,192 | PR #28 (SHA-828) | none open |
 | Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 16.81 ms a layer for 16,384 tokens (`gate_up` 133 TFLOP/s, 27% of peak; `down` 66, 13%), from 17.46 in the same session | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759, SHA-1323 (two blocks per SM), SHA-1455 (`down` keeps its activations) | the gap to the floor, 3.7× here (every layer takes 16.8–17.8 ms at 16K): `gate_up`'s loads (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
-| MoE layer at prefill (router GEMM, top-k, device route table, MXFP8 shared expert, grouped routed experts), Flash Next | 970 ms per 16K prefill over 48 layers' real routes: routed 833, shared 84, router and top-k 48, route table 5 (SHA-1455, median of 3; its base read 1,000 in the same session, routed 863) | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323, SHA-1455; shared expert SHA-1349, folded into three kernels in SHA-1429 | the 16K prompt timed again; the routed experts, 86% of the layer (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
+| MoE layer at prefill (router GEMM, top-k, device route table, MXFP8 shared expert, grouped routed experts), Flash Next | 945 ms per 16K prefill over 48 layers' real routes: routed 800, shared 91 with the quantizer that now serves both, router and top-k 48, route table 5 (SHA-1457, median of 3; its base read 960 in the same session) | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323, SHA-1455; shared expert SHA-1349, folded into three kernels in SHA-1429, one quantizer for both kinds of expert in SHA-1457 | the routed experts, 85% of the layer (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
 | MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | `generate` on the chunk runner (SHA-1361), which calls it for GDN, QSA and the shared expert; cuDNN is 4–13% faster on three shapes at 4,096 |
 | HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 7.0–7.3 ms a mixer, 0.67–0.70 s over 96 | memory floor 4.52 ms a mixer, 0.43 s; vLLM 0.73–1.0 s | SHA-1360, SHA-1380, SHA-1430 | One pass over the streams, the default since it passed a full accuracy benchmark (SHA-1430). The exact kernels (`--hc-exact`) take 8.4–8.9 ms |
 | QSA at prefill (K/V and index prep, top-512 selection, gated attention), Flash Next | 16,384 tokens: 15.6 ms a layer, 0.187 s over 12 (prep 0.496, selection 2.15, attention 13.1) | attention's matrix work 5.5 ms a layer; vLLM's attention alone about 62 ms, 29.4 with the lab's fixes | SHA-757 | dependent instructions in the attention (`knowledge/playbooks/qsa-attention.md`, "Open questions") |
@@ -347,7 +347,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   The MoE-layer call below runs them on a route table built on the device.
 
 - `gemm_moe_router`, `moe_prefill_topk`, `moe_route_count`, `moe_route_scan`, `moe_route_scatter`,
-  `quant_mx8_rows_gate`, `gemm_shared_act`, `gemm_shared_down_gated` — the rest of Flash Next's MoE layer at prefill (SHA-777;
+  `quant_mx8_fp4_rows_gate`, `gemm_shared_act`, `gemm_shared_down_gated` — the rest of Flash Next's MoE layer at prefill (SHA-777;
   the shared expert on its own MXFP8 weights since SHA-1349, in three kernels since SHA-1429), around the grouped routed experts above. `moe_prefill::layer` is one checked call per layer:
   every buffer, the plan and the compiled source are checked before its first launch, then it runs
   1. `gemm_moe_router`, the BF16 prefill GEMM with f32 output, for the router logits `[T][512]`;
@@ -355,9 +355,9 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
      every number) and weighting as the decode router does;
   3. `moe_route_count`, `moe_route_scan` and `moe_route_scatter`, a counting sort in blocks of 32 tokens that writes
      the route table `RouteTable::build` would, bitwise;
-  4. the shared expert on the MXFP8 buffers decode reads: `quant_mx8_rows_gate` quantizes x and computes each token's gate
-     (the sigmoid of a dot product with the BF16 x) in one read of x; `gemm_shared_act`, the gate·up GEMM, applies SiLU and
-     quantizes the activation before writing it; `gemm_shared_down_gated` multiplies its output by the gate and seeds the
+  4. the shared expert on the MXFP8 buffers decode reads: `quant_mx8_fp4_rows_gate` quantizes x to
+     MXFP8, and to the routed experts' NVFP4 (SHA-1457), and computes each token's gate (the sigmoid of a dot product with
+     the BF16 x) in one read of x; `gemm_shared_act`, the gate·up GEMM, applies SiLU and quantizes the activation before writing it; `gemm_shared_down_gated` multiplies its output by the gate and seeds the
      accumulator with it;
   5. the grouped routed experts, whose `down` adds into that accumulator.
   Rounding both inputs of the shared GEMMs to E4M3 matches vLLM's prefill; decode keeps BF16 activations. Until SHA-1349
@@ -366,15 +366,18 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   `engine::chunk::ChunkRunner` calls it.
   Until SHA-1429 step 4 was six launches: `quant_mx8_rows`, `gemm_shared_gate_up`, `silu_mul`, `quant_mx8_rows`,
   `gemm_shared_down` and `moe_prefill_shared_combine`. The three folded kernels keep every rounding of the six, so `verify` and
-  `load-weights --check-moe-prefill` still run the six and require the same bytes. The layer call launches none of them.
+  `load-weights --check-moe-prefill` still run the six and require the same bytes. The layer call launches none of them, and since
+  SHA-1457 not `quant_fp4_rows` either.
 
 - `quant_mx8_rows` and `gemm_<linear>` for MXFP8 linears (SHA-776) — dense prefill GEMMs for `gdn_in_proj`, `gdn_out_proj`,
   `qsa_in_proj`, `qsa_o_proj`, `shared_gate_up` and `shared_down`. The quantizer turns BF16 activation rows into E4M3
   with a power-of-two (UE8M0) scale per 32 values; the GEMM multiplies them by the checkpoint's own MXFP8 weights, the
   layout the decode GEMV reads, with the scales applied by `mma.sync`. One 128 × 128 × 64 tile for every shape, two blocks per SM.
   `prefill::mx8_quantize` and `prefill::mx8_gemm` check every operand before launching.
-  `engine::chunk::ChunkRunner` calls them for GDN and QSA. `moe_prefill::layer` runs the two shared shapes with the folded
-  epilogues above, which come from the same template.
+  `engine::chunk::ChunkRunner` calls the GEMMs for GDN and QSA, but not the quantizer: since SHA-1457 the kernel before each GEMM writes
+  its rows in MXFP8 (`gdn_prefill_mx8`, `hc_prefill_up_mx8`, `qsa_prefill_attention_mx8`), with the bytes the quantizer would give.
+  At 16,384 tokens those forms take 3.49, 2.06 and 13.5 ms, against 4.77, 2.77 and 14.6 for the BF16 forms and their quantizers.
+  `moe_prefill::layer` runs the two shared shapes with the folded epilogues above, which come from the same template.
 
 - `embed_prefill`, `ple_prefill_gather`, `gemm_ple_key_proj`, `gemm_ple_value_proj`, `ple_prefill_apply`,
   `ple_prefill_commit` — Flash Next's token embedding and PLE stage over a prompt chunk (SHA-1364), with decode's BF16
@@ -395,6 +398,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   By default (SHA-1380, SHA-1430) `hc_prefill_combine_down` replaces `combine` and `down`: one read of the
   streams, with each stream's norm factor applied to its sums at the end, after the BF16 rounding. 16,384 tokens: 4.70 ms
   against 3.41 + 2.82 ms.
+  The attention mixer's `up` runs as `hc_prefill_up_mx8` (SHA-1457), which writes the MXFP8 rows that GDN's or QSA's input
+  projection reads instead of BF16. The MoE mixer's stays `hc_prefill_up`: the router and the shared expert's gate need the BF16 rows.
   `engine::chunk::ChunkRunner` calls it.
 
 - `engine::chunk::ChunkRunner` — not a kernel: it runs a Flash Next prompt chunk through every stage in decode order
@@ -451,15 +456,15 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
 
   **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
   the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The cause is `gemm_moe_down_fp4`,
-  which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`), rounding at each add (SHA-1477, `1f3d365`).
-  At 100, 1,024 and 4,096 tokens, in 3 processes, all 81 repeats differed from their process's first run with atomic adds, and none of 81 with
-  `Combine::Ordered`, which sums a token's rows in f32 in slot order and rounds once, and changes nothing else in the chunk. That puts the
-  difference in `down`'s adds. That their order is what varies is an inference from the kernel: on equal inputs nothing else in an atomic add
-  can change between runs. A fixed order that rounds at each add, as the atomics do, was not run. In all 36 atomic repeats that were read layer by layer the first difference was
-  layer 0's MoE output, on equal inputs. The real checkpoint does the same at 100, 1,024 and 16,384 tokens (`60dba44`): 27 of 27 repeats differ with
-  atomics, 0 of 27 with a fixed order (`repeats-checkpoint.txt`, in the same directory). The small model's runs are in sparkforge-probes
-  `SHA-1477-fixed-order-down/repeats.txt` (the test is
-  `a_chunk_repeats_exactly_if_the_experts_rows_are_added_in_a_fixed_order`). `ChunkRunner::set_combine` picks the order; `generate` always uses atomics.
+  which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`), rounding at each add (SHA-1477).
+  At 100, 1,024 and 4,096 tokens, in 3 processes at `920863c`, all 81 repeats differed from their process's first run with atomic adds, and
+  none of 81 with `Combine::Ordered`, which sums a token's rows in f32 in slot order and rounds once, and changes nothing else in the
+  chunk. In each of the 81 the first difference was layer 0's MoE output, on equal inputs. That puts the difference in `down`'s adds. That
+  their order is what varies is an inference from the kernel: on equal inputs nothing else in an atomic add can change between runs. A
+  fixed order that rounds at each add, as the atomics do, was not run. The real checkpoint does the same at 100, 1,024 and 16,384 tokens
+  (`60dba44`): 27 of 27 repeats differ with atomics, 0 of 27 with a fixed order (sparkforge-probes `SHA-1477-fixed-order-down`:
+  `review1-repeats.txt`, `repeats-checkpoint.txt`; the test is `a_chunk_repeats_exactly_if_the_experts_rows_are_added_in_a_fixed_order`).
+  `ChunkRunner::set_combine` picks the order; `generate` always uses atomics.
 
 - `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
   (SHA-757), between the MXFP8 GEMMs of its projections. `prep` appends K and V in FP8 and writes the index queries and the
@@ -468,7 +473,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   caches are bitwise what decode leaves. The tile layout follows SGLang's `sparse_gqa_prefill_sm120.cuh` (Apache-2.0).
   `qsa_prefill::QsaPrefill` checks every buffer before launching. 16,384 tokens: 15.6 ms a layer, 0.187 s over 12
   (`knowledge/playbooks/qsa-attention.md`). The attention scales the FP32 scores, not the query, as decode does (SHA-1407); the
-  time did not change. `engine::chunk::ChunkRunner` calls them.
+  time did not change. `engine::chunk::ChunkRunner` calls them, with `qsa_prefill_attention_mx8` in place of the last: the same kernel,
+  writing its output in MXFP8 for `gemm_qsa_o_proj` (SHA-1457).
 - `gdn_prefill` — Flash Next's Gated DeltaNet layer over a prompt chunk (SHA-778), from the raw rows of `gemm_gdn_in_proj` to the
   input of `gemm_gdn_out_proj`: convolution, SiLU, norms, gates, recurrence and gated norm in one launch, one block per value
   head. It solves 16 tokens at a time with TF32 tensor-core products and keeps the FP32 state in registers. Decode's BF16
@@ -479,6 +485,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   value, updates that shrink a head's state more than 32 times within 16 tokens, and a query so nearly orthogonal to a head's
   state that every output cancels to less than about 2^-11 of its terms. `gdn_prefill::GdnPrefill` checks every
   buffer before launching. 16,384 tokens: 3.49 to 3.58 ms a layer, 126 to 129 ms over 36 (`knowledge/playbooks/gdn-recurrence.md`).
+  A chunk runs `gdn_prefill_mx8`, the same kernel writing its output in MXFP8 for `gemm_gdn_out_proj` (SHA-1457), in the same time.
   `engine::chunk::ChunkRunner` calls it.
 
 Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
