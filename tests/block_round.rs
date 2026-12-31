@@ -8,7 +8,7 @@ use sparkforge::drafter::plan::DrafterPlan;
 use sparkforge::drafter::weights::DrafterCheckpoint;
 use sparkforge::drafter::{DrafterSpec, MAX_DRAFTS};
 use sparkforge::engine::binding::Buffer;
-use sparkforge::engine::block_drafter::{chunked_check_tokens, window_part};
+use sparkforge::engine::block_drafter::{chunked_check_tokens, round_check_bytes, window_part};
 use sparkforge::engine::program::{DecodeProgram, Stage};
 use sparkforge::plan::{self, Bf16Storage, Plan, PlanOpts};
 use sparkforge::target::GB10;
@@ -155,7 +155,7 @@ fn only_the_prompts_last_window_goes_to_the_drafter() {
 /// One admission covers both models, before either is copied.
 #[test]
 fn both_models_are_admitted_together() {
-    use sparkforge::engine::{memory::{gather_bytes, DecodeMemory}, prefill::ChunkPlan};
+    use sparkforge::engine::{memory::DecodeMemory, prefill::ChunkPlan};
     use sparkforge::load_plan::PleMode;
     use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint, HEADROOM_BYTES};
     let dir = resolve_checkpoint_dir(&common::random_checkpoint_of("block_memory", common::tiny_chunk_config())).unwrap();
@@ -173,7 +173,7 @@ fn both_models_are_admitted_together() {
     let both = prepare(128, Some(chunk())).unwrap();
     assert_eq!((both.weights().bytes, both.arena().bytes()), (target.weights().bytes, target.arena().bytes()));
     let own = drafter.copy_bytes() + drafter.overhead_bytes(&drafter_plan);
-    assert_eq!(both.total_bytes(), target.total_bytes() + own + gather_bytes(&target.weights().ple_table, Some(&chunk())).unwrap());
+    assert_eq!(both.total_bytes(), target.total_bytes() + own);
     assert!(both.total_bytes() > prepare(128, None).unwrap().total_bytes());
     // No MTP cache, though the checkpoint has the layer.
     assert!(program.stages.iter().any(|s| matches!(s.stage, Stage::Qsa { .. })) && spec.hybrid.as_ref().unwrap().mtp_layers > 0);
@@ -186,6 +186,16 @@ fn both_models_are_admitted_together() {
     drop(both.admit_in(&lock, || Some(enough)).unwrap());
     // `verify::compare_runs` also keeps a copy of the arena: memory for a run alone is refused.
     let copy = both.arena().bytes();
+    // `verify::block_round` keeps more: a second set of drafter buffers, both caches, the tapped streams and that copy.
+    let (row, taps) = (drafter_plan.streams as usize * spec.hidden as usize * 2, drafter_plan.spec.taps.len());
+    let bytes = |name: &str| drafter_plan.buffers.iter().find(|b| b.name == name).unwrap().bytes;
+    let kept = round_check_bytes(&drafter_plan, 90, 133, row, copy).unwrap();
+    assert_eq!(kept, drafter_plan.buffers.iter().map(|b| b.bytes).sum::<u64>() + 2 * (bytes("k_cache") + bytes("v_cache")) + (223 * taps * row) as u64 + copy);
+    let checked = prepare(128, Some(chunk())).unwrap().with_overhead(kept).unwrap();
+    for (short, fits) in [(kept, false), (1, false), (0, true)] {
+        assert_eq!(checked.admit_in(&lock, || Some(enough + kept - short)).is_ok(), fits, "{short} bytes short");
+    }
+    assert!(round_check_bytes(&drafter_plan, usize::MAX, 133, row, copy).is_none());
     let compared = both.with_overhead(copy).unwrap();
     let e = compared.admit_in(&lock, || Some(enough + copy - 1)).map(drop).unwrap_err().to_string();
     assert!(e.starts_with("refusing to copy"), "{e}");
@@ -197,13 +207,11 @@ fn both_models_are_admitted_together() {
 }
 
 /// On a GB10, rounds of a tiny target and a tiny drafter with random weights against plain decode (`verify::block_round`),
-/// with 4 drafts from a block of 8 rows and from one of 5, with 7, and with 1 (`SPARKFORGE_TEST_BLOCK_ROUND`).
+/// with 4 drafts from a block of 8 rows and from one of 5, with 7, and with 1. Run it with `--ignored`.
 #[cfg(feature = "cuda")]
 #[test]
+#[ignore = "needs a GB10"]
 fn a_round_matches_plain_decode_on_gb10() {
-    if std::env::var_os("SPARKFORGE_TEST_BLOCK_ROUND").is_none() {
-        return;
-    }
     use sparkforge::drafter::{codegen as drafter_codegen, BlockShape};
     use sparkforge::runtime::Engine;
     use sparkforge::verify::{block_round, compare_runs, Models};

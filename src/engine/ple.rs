@@ -160,3 +160,20 @@ mod tests {
         }
     }
 }
+
+/// Head sizes for a synthetic PLE table of `heads` heads, as `verify` builds one: a few hundred rows
+/// each and all different, with the last head grown until the table padded to `mult` rows splits
+/// into `parts` shards, as a checkpoint's does. Fails when `mult` or `parts` is zero.
+pub fn synthetic_head_sizes(heads: usize, mult: u64, parts: u64) -> Result<Vec<u64>> {
+    ensure!(heads > 0 && mult > 0 && parts > 0, "a synthetic PLE table needs heads ({heads}), a padding multiple ({mult}) and shards ({parts})");
+    let mut sizes: Vec<u64> = (0..heads as u64).map(|i| 211 + 37 * i).collect();
+    let padded = |sizes: &[u64]| sizes.iter().sum::<u64>().div_ceil(mult) * mult;
+    // The padded total steps by `mult`, so a multiple of `parts` comes within `parts` steps.
+    for _ in 0..parts {
+        if padded(&sizes).is_multiple_of(parts) {
+            return Ok(sizes);
+        }
+        *sizes.last_mut().expect("heads > 0") += mult;
+    }
+    anyhow::bail!("no synthetic PLE table of {heads} heads padded to {mult} rows splits into {parts} shards")
+}

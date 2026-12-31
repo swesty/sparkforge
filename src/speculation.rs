@@ -31,14 +31,14 @@ pub fn drafting_option(mtp: bool, drafter: bool) -> Result<Option<&'static str>>
 }
 
 /// The PLE mode `generate` runs in: `--ple` when given, else resident when it speculates and on disk
-/// otherwise. Refuses `--ple resident` for plain decode, which gathers its PLE rows from disk.
-pub fn ple_mode(drafting: Option<&str>, ple: Option<PleMode>) -> Result<PleMode> {
-    Ok(match ple {
-        Some(PleMode::Resident) if drafting.is_none() => bail!("--ple resident applies with --mtp or --drafter: plain decode reads the PLE table from disk"),
+/// otherwise. Plain decode takes either: resident, its prompt chunks copy their PLE rows on the device
+/// (SHA-1458).
+pub fn ple_mode(drafting: Option<&str>, ple: Option<PleMode>) -> PleMode {
+    match ple {
         Some(mode) => mode,
         None if drafting.is_some() => PleMode::Resident,
         None => PleMode::Disk,
-    })
+    }
 }
 
 /// Refuses `--check`, `--bench-ctx` and `--bench-prefill` with a drafting option, whether or not speculation

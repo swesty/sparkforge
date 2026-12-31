@@ -69,7 +69,8 @@ the decode graph one at a time, which is now `--token-by-token`. By default it r
 with the kernels in section 5. The bar for the project is a 16K cold prefill under 1.5 s; the compute floor is about 0.74 s (SHA-914).
 
 **The 16K prompt in chunks** (SHA-1361; spark-5, checkpoint `6909a5be`, the page cache dropped before each process, nothing else on
-the GPU or CPU; sparkforge-probes `runs/`, names after the date and ticket):
+the GPU or CPU; sparkforge-probes `runs/`, names after the date and ticket). Every row has the PLE table on disk (`--ple disk`,
+the default without `--mtp` or `--drafter`) except the one marked resident (`--ple resident`, SHA-1458):
 
 | prompt | sparkforge | to the first token | of it reading PLE rows from the SSD | runs |
 |---|---|---|---|---|
@@ -80,10 +81,18 @@ the GPU or CPU; sparkforge-probes `runs/`, names after the date and ticket):
 | the same | `86e892a`, shared expert in three MXFP8 kernels (SHA-1429) | 2,899 and 2,901 ms | 54 and 50 ms | 2026-12-29, SHA-1429, `ttft-folds-2`, `-3` |
 | the same | `b68af51`, in six (SHA-1349) | 2,990, 2,995 and 3,010 ms | 42 to 53 ms | 2026-12-29, SHA-1429, `ttft-main-1`, `-2`, `-3` |
 | the same | `f0842da`, before both | 3,027 and 3,029 ms | 43 and 48 ms | 2026-12-28, SHA-1361, `ckpt-16k-harness-1`, `-2` |
-| prose, sparkforge's own docs (1,693 distinct tokens) | `f0842da` | 3,209 to 3,216 ms | 216 to 222 ms | 2026-12-28, SHA-1361, `ckpt-16k-prose-4`, `-5`, `-6` |
+| prose, sparkforge's own docs (1,693 distinct tokens) | `7d9d957`, the PLE table resident, rows copied on the GPU (SHA-1458) | **2,605 and 2,685 ms** | none | 2026-12-31, SHA-1458, `prose-resident-2`, `-3` |
+| the same | `7d9d957`, the table on disk | 2,811, 2,813 and 2,815 ms | 216 to 218 ms | 2026-12-31, SHA-1458, `prose-disk-1`, `-2`, `-3` |
+| the same | `f0842da` | 3,209 to 3,216 ms | 216 to 222 ms | 2026-12-28, SHA-1361, `ckpt-16k-prose-4`, `-5`, `-6` |
 
 vLLM's figure is one run, from another session. The harness prompt warm takes 2,584 ms at `c3390aa` against 2,687 and 2,694 at `7fc8566`. It took 2,720 and 2,716 ms at `777fcc3`, 2,856 with `--hc-exact` (means of 3); 2,048 tokens
-took 624 ms at `f0842da`. The prose has no undisturbed timing since `f0842da`: one run at `3a4e7de` took 3,070 ms, but another program
+took 624 ms at `f0842da`. The SHA-1458 rows come from three pairs of one binary in ABBA order, in one session. The resident table saved 128 to 208 ms
+of the 216 to 218 ms read. The third resident run (`prose-resident-1`, 2,711 ms) had a CPU reading of 1.1 cores from other
+processes, so it is not cited. Why the two cited resident runs differ by 80 ms is not known. Resident, the load copied
+26.8 GiB more, took 24 to 31 s longer to copy and 5 s longer to read back, and left 14.9 to 15.7 GiB of `MemAvailable`
+after the prompt chunk's memory, against 42.6 to 42.7 GiB on disk. Both modes' 64 output tokens matched across modes as
+often as within one mode (`prose-disk-3` and `prose-resident-1` are identical; the others part at a near tie at token 2 or
+8 to 9), and `verify` finds the device rows byte-identical to the host's (`verify-bench`). An earlier prose run at `3a4e7de` took 3,070 ms, but another program
 used up to 2.0 CPU cores during it (`ckpt-16k-main-prose-1`). PR #223 emits the same prompt kernels, byte for byte.
 The `777fcc3` rows come from three alternating pairs of one binary. The other run with the one pass (2,753 ms) and the other two with
 `--hc-exact` (2,891 ms each) had one CPU reading of 1.0 to 1.2 cores from other processes, so they are not cited. The one pass was 129 to 141 ms
@@ -105,8 +114,10 @@ A node-level trace of the prose prompt at `f0842da` (`ckpt-16k-prose-nsys`; one 
 
 - **Conclusion:** the 1.5 s target needs kernels about twice as fast. Better scheduling cannot help, because some kernel runs for
   all but 0.1 ms of the 2,909 ms in that trace.
-- **PLE rows stay on the SSD.** The read costs at most 0.22 s of 3.21 s. The resident table would save that, but takes 28.8 GB
-  more memory. A prompt of one chunk waits for the whole read before its first kernel, though only layer 1 needs the rows.
+- **PLE rows stay on the SSD by default.** The read costs at most 0.22 s. `--ple resident` saves it (SHA-1458: 2,605 and 2,685 ms
+  against 2,811 to 2,815 on disk) but takes 26.8 GiB more memory and about 25 s more load. On disk, a prompt of one chunk waits
+  for the whole read before its first kernel, though only layer 1 needs the rows; overlapping them could hide only the
+  embedding and layer 0 (`knowledge/playbooks/ple.md`).
 
 ### Other engines (self-reported, not reproduced here)
 
@@ -151,7 +162,7 @@ the hidden states of the rows it kept. Everything here is greedy, 384 output tok
 - **At long contexts** (table below) DFlash2 is far ahead on code and arithmetic and level on prose. Two `generate` runs of a long prompt do not give the same text (see the
   caveat at the end of this section), so a difference of a few tok/s there is not a finding.
 - **Time to first token:** 2.8 s with DFlash2 and 7.0 to 7.2 s with MTP at 16,000 tokens, because the MTP layer has to run over the whole prompt and DFlash2 only takes its last 2,048
-  positions.
+  positions. Both were timed when prompt chunks still read their PLE rows from the SSD. Since SHA-1458 they copy them on the GPU, not yet timed with either.
 - **Memory:** a run took at most 105.6 GiB of the machine's memory at 16,000 tokens and 102.6 on the short prompts, about 1 GiB more than MTP at short prompts.
 - **Limits of the comparison with vLLM:** its rate is taken at an HTTP client and sparkforge's inside the process, which favors sparkforge by an amount not
   measured, and the two ran on different days.

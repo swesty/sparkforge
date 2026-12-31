@@ -17,12 +17,11 @@ use super::Row;
 use crate::codegen::Generated;
 use crate::drafter::pass::{Launch, Memory, Pass};
 use crate::drafter::{plan::DrafterPlan, weights::DrafterCheckpoint, BlockShape};
-use crate::engine::block_drafter::{self as block, chunked_check_tokens, window_part, Drafter, Prompted};
+use crate::engine::block_drafter::{self as block, chunked_check_tokens, round_check_bytes, window_part, Drafter, Prompted};
 use crate::engine::graph::{DecodeGraph, Part};
 use crate::engine::{binding::Buffer, chunk::ChunkRunner, memory::DecodeMemory, ple::PleHash, prefill::ChunkPlan, speculate::{Chunked, Sampled}};
 use crate::engine::program::{DecodeProgram, Stage};
 use crate::input_prefill::Span;
-use crate::load_plan::PleReader;
 use crate::plan::Plan;
 use crate::runtime::Engine;
 use crate::weights::Checkpoint;
@@ -159,6 +158,9 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
         let chunk = ChunkPlan::new(&program, &step, u32::try_from(long.len())?)?;
         chunk.require_complete()?;
         let memory = DecodeMemory::prepare_block_round(&program, &program.bind_block_speculation(g, &places, sample)?, ck, capacity, Some(chunk), (m.drafter, dp), m.shape.rows)?;
+        // Beside what a run needs, what the greedy checks keep for the comparisons.
+        let kept = if sample { 0 } else { round_check_bytes(dp, n + steps - 1, long.len(), row_bytes, memory.arena().bytes()).context("the check's own memory overflows")? };
+        let memory = memory.with_overhead(kept)?;
         let admission = memory.admit()?;
         let s = e.stream().clone();
         let device = memory.allocate(&s, ck, &admission).context("loading the target")?;
@@ -260,22 +262,18 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
         }
         let copies = tapped.iter().map(|_| Ok(s.alloc_zeros::<u8>(long.len() * row_bytes)?)).collect::<Result<Vec<_>>>()?;
         let copies: Vec<(Stage, u64)> = tapped.iter().copied().zip(copies.iter().map(|c| span(&s, c).ptr)).collect();
-        let table = &memory.weights().ple_table;
-        let hash = PleHash::new(model, ck, table)?;
-        let mut reader = PleReader::with_threads(PleReader::MAX_DEPTH, PleReader::CHUNK_THREADS)?;
-        let (mut ids, mut ranges) = (vec![], vec![]);
+        let hash = PleHash::new(model, ck, &memory.weights().ple_table)?;
+        let mut ranges: Vec<std::ops::Range<usize>> = vec![];
         let started = std::time::Instant::now();
         let first = {
             let mut runner = ChunkRunner::new(e, g, &program, &step, &memory, graph.device(), memory.chunk().context("prepared with a chunk plan")?)?;
+            runner.read_rows_on_device(&memory, graph.device(), &hash)?;
             drop(admission);
             // SAFETY: the decode graph is lent to the runner, its memory holds no ingested position, and the copies hold every
             // position's streams.
             unsafe {
-                block::ingest(&mut runner, &s, &drafter, &long, |range, packed| {
-                    ranges.push(range.clone());
-                    hash.chunk_rows(&long, range, &mut ids)?;
-                    reader.gather(table, ck, &ids, packed)
-                }, |range, stage, buffers| {
+                block::ingest(&mut runner, &s, &drafter, &long, |range, stage, buffers| {
+                    if ranges.last() != Some(range) { ranges.push(range.clone()); }
                     for (_, copy) in copies.iter().filter(|(t, _)| *t == stage) {
                         let from = buffers.mixer(stage)?.1.state_out.ptr;
                         sys::cuMemcpyDtoDAsync_v2(copy + (range.start * row_bytes) as u64, from, range.len() * row_bytes, s.cu_stream()).result()?;
@@ -310,7 +308,7 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
     Ok(out)
 }
 
-/// A prompt's output from plain decode and from rounds, both from the state one ingest of the prompt left.
+/// A prompt's output from plain decode and from rounds.
 pub struct Compared {
     pub plain: Vec<u32>,
     /// Plain decode's time for `plain` after its first token.
@@ -319,8 +317,9 @@ pub struct Compared {
 }
 
 /// Decodes `steps` greedy tokens after each of `prompts` with plain decode and with rounds, over one load of both models.
-/// A prompt longer than `chunks_from` goes in as chunks. The state is copied between the two decodes, because two ingests in
-/// chunks need not agree bit for bit. The memory holds exactly the longest prompt and its output, so that prompt's last
+/// A prompt longer than `chunks_from` goes in as chunks, and both decodes start from a copy of the state they leave, because
+/// two ingests in chunks need not agree bit for bit. A shorter one goes in a token at a time, once for each decode, so plain
+/// decode's output, first token included, takes nothing from the rounds. The memory holds exactly the longest prompt and its output, so that prompt's last
 /// rounds verify rows past the last committed position. `each` gets the results as they come.
 pub fn compare_runs(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, mut each: impl FnMut(usize, Compared) -> Result<()>) -> Result<()> {
     let (p, g, e, ck, dp) = (m.plan, m.generated, m.engine, m.checkpoint, m.drafter_plan);
@@ -344,13 +343,32 @@ pub fn compare_runs(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_f
     for (i, prompt) in prompts.iter().enumerate() {
         let mut chunked = Chunked { engine: e, generated: g, step: &step, admission: None };
         let chunked = (prompt.len() > chunks_from).then_some(&mut chunked);
+        let mut alone = None;
+        if chunked.is_none() {
+            let mut started = None;
+            let plain = plain_watched(&mut graph, &memory, ck, &p.model, prompt, steps, |graph, pos| {
+                if pos + 1 == prompt.len() {
+                    // Waits for the step, so the clock starts with the first token out.
+                    graph.read(Buffer::Header("token"))?;
+                    started = Some(std::time::Instant::now());
+                }
+                Ok(())
+            })?;
+            alone = Some((plain, started.context("the prompt had no last step")?.elapsed().as_secs_f64()));
+        }
         // SAFETY: the memory has room for the prompt and every output token, all below the vocabulary.
         let prompted = unsafe { block::prompt(&mut graph, programs, &drafter, &program, &memory, ck, prompt, None, &[], chunked) }.with_context(|| format!("prompt {i}"))?;
-        let state = graph.read_arena()?;
-        let started = std::time::Instant::now();
-        let plain = plain_on(&mut graph, &memory, ck, &p.model, prompt.iter().copied().chain([prompted.first]).collect(), steps)?;
-        let plain_secs = started.elapsed().as_secs_f64();
-        graph.write_arena(&state)?;
+        let (plain, plain_secs) = match alone {
+            Some(alone) => alone,
+            None => {
+                let state = graph.read_arena()?;
+                let started = std::time::Instant::now();
+                let plain = plain_on(&mut graph, &memory, ck, &p.model, prompt.iter().copied().chain([prompted.first]).collect(), steps)?;
+                let secs = started.elapsed().as_secs_f64();
+                graph.write_arena(&state)?;
+                (plain, secs)
+            }
+        };
         let rounds = unsafe { block::finish(&mut graph, programs, &program, prompted, steps, &[]) }.with_context(|| format!("the rounds after prompt {i}"))?;
         each(i, Compared { plain, plain_secs, rounds })?;
     }
