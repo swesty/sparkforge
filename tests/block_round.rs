@@ -27,7 +27,7 @@ fn planned(m: &ModelSpec, prefill_tokens: u32, ctx: u32, drafts: u32, draft_head
 }
 
 /// The draft counts to choose from, and their plan.
-const COUNTS: [u32; 4] = [2, 4, 6, 7];
+const COUNTS: [u32; 4] = sparkforge::speculation::AUTO_DRAFTS;
 
 fn planned_counts(m: &ModelSpec, prefill_tokens: u32, ctx: u32, draft_head: bool) -> Plan {
     let verify_rows = COUNTS.iter().map(|k| k + 1).collect();
@@ -436,6 +436,7 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
             let (name, n) = (prompts[i]["name"].as_str().unwrap(), ids[i].len());
             let report = SpecReport::new(models.shape.drafts, false, draft_head, 0.0, None, n, c.rounds.ttft_secs * 1e3, None, c.rounds.first, &c.rounds.outcome, c.rounds.decode_secs)
                 .with_block(models.shape.rows, n > CHUNKS_FROM);
+            let report = if models.plan.draft_counts.is_empty() { report } else { report.with_chosen(&c.rounds.outcome) };
             let same = report.output.iter().zip(&c.plain).take_while(|(a, b)| a == b).count();
             let equal = report.output == c.plain;
             println!("{}", serde_json::json!({ "name": name, "equal": equal, "plain_tok_s": (c.plain.len() - 1) as f64 / c.plain_secs, "report": report }));
@@ -447,33 +448,34 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
 }
 
 /// What reading each round's result costs, and the mean round of each count, on the real models with `SPARKFORGE_BLOCK_SHAPE=counts`
-/// ([`on_the_checkpoints`]): 7 drafts in batches and with the read, twice in turn, then 2, 4 and 6 with the read, from the same state
-/// after each prompt. One JSON line a run. Run it with `--ignored --exact --nocapture`.
+/// ([`on_the_checkpoints`]): 7 drafts in batches and with the read, twice in turn, then 2, 4 and 6 with the read, then the counts the
+/// rule picks, from the same state after each prompt. One JSON line a run. Run it with `--ignored --exact --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GB10 with nothing else loaded, the target, the drafter and prompts (see the comment)"]
 fn the_checkpoints_cost_of_choosing_on_gb10() {
     on_the_checkpoints(|models, prompts, ids, _| {
-        let kinds = [(7, false), (7, true), (7, false), (7, true), (2, true), (4, true), (6, true)];
+        use sparkforge::verify::Replay::{self, Batches, Read, Rule};
+        let kinds = [Batches, Read(7), Batches, Read(7), Read(2), Read(4), Read(6), Rule];
         let (mut differ, mut total) = (vec![], vec![(0.0, 0); kinds.len()]);
         let started = std::time::Instant::now();
         sparkforge::verify::time_counts(models, ids, STEPS, &kinds, |i, runs| {
             for (t, sum) in runs.iter().zip(&mut total) {
                 let (secs, o) = (t.rounds.decode_secs, &t.rounds.outcome);
                 *sum = (sum.0 + secs, sum.1 + o.replays);
-                println!("{}", serde_json::json!({ "name": prompts[i]["name"], "drafts": t.drafts, "read": t.read, "equal": t.equal, "rounds": o.rounds,
+                println!("{}", serde_json::json!({ "name": prompts[i]["name"], "replay": t.replay, "equal": t.equal, "rounds": o.rounds,
                     "ms_a_round": secs * 1e3 / o.replays as f64, "tok_s": o.tokens.len() as f64 / secs }));
-                if !t.equal { differ.push(format!("{}: {} drafts, read {}", prompts[i]["name"], t.drafts, t.read)); }
+                if !t.equal { differ.push(format!("{}: {:?}", prompts[i]["name"], t.replay)); }
             }
             println!("prompt {i} done {:.0} s after the load began", started.elapsed().as_secs_f64());
             Ok(())
         }).unwrap();
-        let mean = |kind| {
+        let mean = |kind: Replay| {
             let (secs, rounds) = kinds.iter().zip(&total).filter(|(k, _)| **k == kind).fold((0.0, 0), |a, (_, t)| (a.0 + t.0, a.1 + t.1));
             secs * 1e3 / rounds as f64
         };
-        let counts: serde_json::Map<_, _> = COUNTS.iter().map(|&k| (k.to_string(), mean((k, true)).into())).collect();
-        println!("{}", serde_json::json!({ "added_ms_a_round": mean((7, true)) - mean((7, false)), "batched_ms": mean((7, false)), "ms_by_count": counts }));
+        let counts: serde_json::Map<_, _> = COUNTS.iter().map(|&k| (k.to_string(), mean(Read(k)).into())).collect();
+        println!("{}", serde_json::json!({ "added_ms_a_round": mean(Read(7)) - mean(Batches), "batched_ms": mean(Batches), "ms_by_count": counts }));
         assert!(differ.is_empty(), "{differ:#?}");
     });
 }

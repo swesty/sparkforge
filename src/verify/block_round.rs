@@ -28,7 +28,7 @@ use crate::engine::program::{DecodeProgram, Stage};
 use crate::input_prefill::Span;
 use crate::plan::Plan;
 use crate::runtime::Engine;
-use crate::speculation::Chooser;
+use crate::speculation::{Chooser, CountRule};
 use crate::weights::Checkpoint;
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::{result, sys, CudaSlice, CudaStream, DevicePtr};
@@ -427,11 +427,21 @@ pub fn changing_rounds(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
     Ok(out)
 }
 
+/// How a timed run's rounds are replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Replay {
+    /// The most drafts, in batches.
+    Batches,
+    /// This many drafts, the host reading each round's result before it replays the next.
+    Read(u32),
+    /// As many as [`CountRule`] picks from that result.
+    Rule,
+}
+
 /// A prompt's rounds after one state, all of one kind.
 pub struct Timed {
-    /// Drafts a round, and whether the host read each round's result before it replayed the next.
-    pub drafts: u32,
-    pub read: bool,
+    pub replay: Replay,
     pub equal: bool,
     pub rounds: crate::engine::speculate::Run,
 }
@@ -445,26 +455,30 @@ impl Chooser for Always {
     fn saw(&mut self, _: u32, _: usize) {}
 }
 
-/// Times `steps` greedy tokens after each of `prompts` with every one of `kinds` (drafts, a read after each round) in order, over one
-/// load of both models with a plan of several counts. Each starts from a copy of the state the prompt left, taken in one token at a
-/// time, and is compared with plain decode from it. Without the read a round verifies the most drafts, in batches.
-pub fn time_counts(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, kinds: &[(u32, bool)], mut each: impl FnMut(usize, Vec<Timed>) -> Result<()>) -> Result<()> {
+/// Times `steps` greedy tokens after each of `prompts` with every one of `kinds` in order, over one load of both models with a plan of
+/// several counts. Each starts from a copy of the state the prompt left, taken in one token at a time, and is compared with
+/// plain decode from it.
+pub fn time_counts(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, kinds: &[Replay], mut each: impl FnMut(usize, Vec<Timed>) -> Result<()>) -> Result<()> {
     let (ring, longest) = (m.drafter_plan.ring as usize, prompts.iter().map(Vec::len).max().context("no prompts")?);
     // The drafter's cache is not in the copy: what a run appends must not reach the prompt's positions.
     ensure!(longest + steps + m.shape.rows as usize <= ring, "{longest} prompt tokens and {steps} more go around the drafter's cache of {ring}");
-    ensure!(kinds.iter().all(|&(k, read)| read || k == m.shape.drafts), "only rounds of {} drafts run without the read", m.shape.drafts);
     each_prompt(m, prompts, steps, longest, |memory| memory.arena().bytes(), |i, graph, l, prompted| {
         let state = graph.read_arena()?;
         let plain = plain_on(graph, l.memory, m.checkpoint, &m.plan.model, prompts[i].iter().copied().chain([prompted.first]).collect(), steps)?;
-        let timed = kinds.iter().map(|&(drafts, read)| {
+        let timed = kinds.iter().map(|&replay| {
             graph.write_arena(&state)?;
             graph.stream().synchronize()?;
-            let mut always = Always(drafts);
+            let (mut always, mut rule) = (Always(0), CountRule::new());
+            let chooser: Option<&mut dyn Chooser> = match replay {
+                Replay::Batches => None,
+                Replay::Read(drafts) => { always.0 = drafts; Some(&mut always) }
+                Replay::Rule => Some(&mut rule),
+            };
             // SAFETY: the state is the prompt's, and the memory has room for every output token.
-            let rounds = unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[], read.then_some(&mut always as &mut dyn Chooser)) }
-                .with_context(|| format!("{drafts} drafts after prompt {i}"))?;
+            let rounds = unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[], chooser) }
+                .with_context(|| format!("{replay:?} after prompt {i}"))?;
             let equal = std::iter::once(rounds.first).chain(rounds.outcome.tokens.iter().copied()).eq(plain.iter().copied());
-            Ok(Timed { drafts, read, equal, rounds })
+            Ok(Timed { replay, equal, rounds })
         }).collect::<Result<_>>()?;
         each(i, timed)
     })
@@ -523,14 +537,16 @@ fn each_prompt(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: 
 /// Decodes `steps` greedy tokens after each of `prompts` with plain decode and with rounds, over one load of both models
 /// ([`each_prompt`]). After a prompt in chunks both decodes start from a copy of the state it left, because two ingests in chunks need
 /// not agree bit for bit. A shorter one goes in a token at a time, once for each decode, so plain decode's output, first
-/// token included, takes nothing from the rounds. The longest prompt's last rounds verify rows past the last committed
+/// token included, takes nothing from the rounds. With a plan of several counts [`CountRule`] picks each round's. The longest prompt's last rounds verify rows past the last committed
 /// position. `each` gets the results as they come.
 pub fn compare_runs(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, mut each: impl FnMut(usize, Compared) -> Result<()>) -> Result<()> {
     let (ck, model) = (m.checkpoint, &m.plan.model);
     // Beside what a run needs, the host's copy of the arena that both decodes start from.
     each_prompt(m, prompts, steps, chunks_from, |memory| memory.arena().bytes(), |i, graph, l, prompted| {
         let prompt = &prompts[i];
-        let rounds = |graph: &mut DecodeGraph<'_>| unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[], None) }.with_context(|| format!("the rounds after prompt {i}"));
+        let mut rule = CountRule::new();
+        let chooser = l.programs.chosen.map(|_| &mut rule as &mut dyn Chooser);
+        let rounds = |graph: &mut DecodeGraph<'_>| unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[], chooser) }.with_context(|| format!("the rounds after prompt {i}"));
         if prompt.len() > chunks_from {
             let state = graph.read_arena()?;
             let started = std::time::Instant::now();

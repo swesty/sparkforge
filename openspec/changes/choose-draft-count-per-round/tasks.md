@@ -2,7 +2,7 @@
 
 ## 1. Drafter and planning
 
-- [ ] 1.1 Write each draft's confidence from the selector kernel, with an f64 reference and a planted fault that counts the draft in the sum; verify with `cargo test` and `verify --drafter` on spark-5
+- [x] 1.1 Write each draft's confidence from the selector kernel, with an f64 reference and a planted fault that counts the draft in the sum; verify with `cargo test` and `verify --drafter` on spark-5
 - [x] 1.2 Plan the four verify widths over one set of per-row buffers sized for 8 rows, and generate an accept kernel per count with one ring stride; verify with unit tests that every shared buffer has one address for all four counts and that a fixed count's plan, sources and launches are unchanged
 
 ## 2. Rounds with a read after each
@@ -13,18 +13,18 @@
 
 ## 3. First measurement, in the one approved lane stop (about 30 minutes)
 
-- [ ] 3.1 Write the series into sparkforge-probes `SHA-1545-draft-scores/` with the checks before the stop, a time limit, and a comparison of the lane's command before and after; verify with `CHECK_ONLY=1`, and push it before the run
+- [x] 3.1 Write the series into sparkforge-probes `SHA-1545-draft-scores/` with the checks before the stop, a time limit, and a comparison of the lane's command before and after; verify with `CHECK_ONLY=1`, and push it before the run
 - [ ] 3.2 Time 7 drafts in batches against 7 with the read, alternating, then 2, 4, 6 and 7 with the read, on the 8 short prompts in one load, with startup time beside today's; record the 14 prompts again with the hidden-state check as time allows; verify that every output is plain decode's and the log says `gpu_shared: no` and `cpu_shared: no`
 - [ ] 3.3 Decide: go on if the read adds at most 2 ms a round. Otherwise stop, post the result on the issue and ask the user; verify that the issue has the number and the decision
 
 ## 4. The rule
 
-- [ ] 4.1 Add the rule with task 3.2's round times; verify with unit tests of the spec's scenarios, and that on the recorded scores it picks the same counts as `replay.py`'s rule with the same numbers
-- [ ] 4.2 Add `--drafts auto`, the new default, the refusals and the report; verify with `cargo test --test speculation` and the option tests
+- [x] 4.1 Add the rule with task 3.2's round times; verify with unit tests of the spec's scenarios, and that on the recorded scores it picks the same counts as `replay.py`'s rule with the same numbers
+- [x] 4.2 Add `--drafts auto`, the new default, the refusals and the report; verify with `cargo test --test speculation` and the option tests
 
 ## 5. Verification on a GB10
 
-- [ ] 5.1 Run `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --drafter configs/qwen3.8-flash-next-dflash2.json --verify-rows 3,5,7,8 --bench` on spark-5; verify that every row passes, and record host, CUDA version and numbers in the PR
+- [ ] 5.1 Run `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --verify-rows 3,5,7,8 --bench` and the same with `--drafter configs/qwen3.8-flash-next-dflash2.json --bench` on spark-5 (one run takes only one of the two options); verify that every row passes, and record host, CUDA version and numbers in the PR
 - [ ] 5.2 Ask the user for the final lane stop. Then run `auto` against a fixed 5, alternating, on the 8 short prompts, the 6 long ones, and the same seed twice at temperature 0.8; verify that greedy output equals plain decode's with `--token-by-token` on all 8 and that the seeded runs match
 - [ ] 5.3 Decide the default: `auto` if its 8-prompt mean beats a fixed 5 by more than 2% in unshared runs. Otherwise change the spec, the option's default and its help text back to 5; verify that spec, help text and behaviour agree
 
