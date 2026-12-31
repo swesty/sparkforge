@@ -3,6 +3,9 @@ use super::{
     binding::{BoundDecode, Buffer},
     memory::{DecodeMemory, DeviceMemory},
 };
+use crate::codegen::Generated;
+use crate::drafter::pass::{Arg, Launch as DrafterLaunch, Step};
+use crate::input_prefill::Span;
 use crate::runtime::Engine;
 use anyhow::{ensure, Context, Result};
 use cudarc::driver::{
@@ -11,7 +14,7 @@ use cudarc::driver::{
         CUgraphNode, CUgraphNodeType, CUstreamCaptureMode, CUstreamCaptureStatus,
         CUstreamUpdateCaptureDependencies_flags,
     },
-    CudaFunction, CudaGraph, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+    CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
 use std::{collections::BTreeMap, ptr, sync::Arc};
 
@@ -19,9 +22,34 @@ struct Command<'a> {
     name: &'a str,
     function: &'a CudaFunction,
     config: LaunchConfig,
-    pointers: Vec<CUdeviceptr>,
+    args: Vec<Arg>,
     /// Captured behind a programmatic edge from the previous launch.
     programmatic: bool,
+}
+
+impl Command<'_> {
+    /// Launches the kernel on `stream`, or records it if the stream is capturing. Raw pointer values avoid
+    /// recording cudarc synchronization events inside a graph.
+    unsafe fn launch(&self, stream: &Arc<CudaStream>) -> Result<()> {
+        let mut launch = stream.launch_builder(self.function);
+        for arg in &self.args {
+            match arg {
+                Arg::Ptr(pointer) => launch.arg(pointer),
+                Arg::Int(value) => launch.arg(value),
+            };
+        }
+        unsafe { launch.launch(self.config) }.with_context(|| format!("launching {}", self.name))?;
+        Ok(())
+    }
+}
+
+/// Launches in a row of one captured program ([`DecodeGraph::capture_parts`]).
+pub enum Part<'p, 'a> {
+    /// Kernels of the graph's own engine over its memory plan.
+    Bound(&'p BoundDecode<'p>),
+    /// A block drafter's, their arguments resolved: `engine` is `generated` compiled, and `target` the target's
+    /// source and engine, whose kernel scores the drafts.
+    Drafter { generated: &'a Generated, engine: &'a Engine, target: (&'a Generated, &'a Engine), launches: &'p [DrafterLaunch] },
 }
 
 /// The graph being captured on `stream` and the nodes its next launch will depend on.
@@ -96,6 +124,8 @@ pub struct DecodeGraph<'a> {
     graph: CudaGraph,
     /// Further programs captured over the same arena and weights ([`Self::capture_also`]).
     others: Vec<CudaGraph>,
+    /// Further memory the captured programs use ([`Self::hold`]).
+    held: Vec<CudaSlice<u8>>,
     stream: Arc<CudaStream>,
     device: DeviceMemory,
     memory: &'a DecodeMemory,
@@ -153,6 +183,7 @@ impl<'a> DecodeGraph<'a> {
         Ok(Self {
             graph,
             others: vec![],
+            held: vec![],
             stream,
             device,
             memory,
@@ -169,9 +200,64 @@ impl<'a> DecodeGraph<'a> {
     /// memory plan, whose arena must already hold every buffer `bound` names.
     pub unsafe fn capture_also(&mut self, engine: &'a Engine, bound: &BoundDecode<'_>, pdl: bool) -> Result<usize> {
         ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
-        let (graph, _) = record(engine, &self.stream, bound, self.memory, &self.device, pdl)?;
+        unsafe { self.capture_parts(engine, &[Part::Bound(bound)], pdl) }
+    }
+
+    /// [`Self::capture_also`] of one program made of several lists of launches, in order.
+    ///
+    /// # Safety
+    /// As [`Self::capture_also`] for every list of `engine`'s kernels; a drafter's launches must name memory that
+    /// this graph owns or holds ([`Self::hold`]).
+    pub unsafe fn capture_parts(&mut self, engine: &'a Engine, parts: &[Part<'_, 'a>], pdl: bool) -> Result<usize> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        // Resolve all potentially fallible metadata before starting stream capture.
+        let commands = self.part_commands(engine, parts, pdl)?;
+        let (graph, _) = unsafe { record_commands(&self.stream, &commands) }?;
         self.others.push(graph);
         Ok(self.others.len() - 1)
+    }
+
+    fn part_commands<'p>(&self, engine: &'p Engine, parts: &'p [Part<'_, 'a>], pdl: bool) -> Result<Vec<Command<'p>>> {
+        let mut all = vec![];
+        for part in parts {
+            match part {
+                Part::Bound(bound) => all.extend(commands(engine, &self.stream, bound, self.memory, &self.device, pdl)?),
+                Part::Drafter { generated, engine, target, launches } => {
+                    for l in *launches {
+                        let (source, engine) = if l.step == Step::Head { *target } else { (*generated, *engine) };
+                        all.push(Command {
+                            name: &l.entry,
+                            function: engine.func(&l.entry).with_context(|| format!("missing CUDA function {}", l.entry))?,
+                            config: LaunchConfig { grid_dim: l.grid.into(), block_dim: (l.block, 1, 1), shared_mem_bytes: l.smem },
+                            args: l.args.clone(),
+                            programmatic: pdl && source.pdl.contains(&l.entry),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    /// Keeps `buffers` allocated as long as the captured programs that use them.
+    pub fn hold(&mut self, buffers: Vec<CudaSlice<u8>>) {
+        self.held.extend(buffers);
+    }
+
+    /// The stream every replay and arena access goes through.
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+
+    /// The device memory of `buffer`: a loaded weight by its name in the load plan, or an arena buffer.
+    pub fn span(&self, buffer: Buffer) -> Result<Span> {
+        if let Some(name) = buffer.checkpoint_name() {
+            let at = self.memory.weights().buffers.iter().position(|b| b.name == name).with_context(|| format!("{name} is not a loaded weight"))?;
+            let weight = &self.device.weights.buffers[at];
+            return Ok(Span { ptr: weight.device_ptr(&self.stream).0, bytes: weight.len() as u64 });
+        }
+        let range = self.memory.arena().range(buffer)?;
+        Ok(Span { ptr: self.arena_address() + range.start, bytes: range.end - range.start })
     }
 
     /// Enqueue the program [`Self::capture_also`] captured as `index`.
@@ -194,14 +280,7 @@ impl<'a> DecodeGraph<'a> {
     pub unsafe fn launch(&mut self, engine: &'a Engine, bound: &BoundDecode<'_>) -> Result<()> {
         ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
         let commands = commands(engine, &self.stream, bound, self.memory, &self.device, false)?;
-        let launched = commands.iter().try_for_each(|command| -> Result<()> {
-            let mut launch = self.stream.launch_builder(command.function);
-            for pointer in &command.pointers {
-                launch.arg(pointer);
-            }
-            unsafe { launch.launch(command.config) }.with_context(|| format!("launching {}", command.name))?;
-            Ok(())
-        });
+        let launched = commands.iter().try_for_each(|command| unsafe { command.launch(&self.stream) });
         self.failed = launched.is_err();
         launched
     }
@@ -447,11 +526,11 @@ fn commands<'e>(
                     block_dim: (kernel.block, 1, 1),
                     shared_mem_bytes: kernel.dyn_smem,
                 },
-                pointers: launch
+                args: launch
                     .args
                     .iter()
                     .copied()
-                    .map(resolve)
+                    .map(|arg| resolve(arg).map(Arg::Ptr))
                     .collect::<Result<_>>()?,
                 programmatic: pdl && launch.pdl,
             })
@@ -470,15 +549,8 @@ unsafe fn record_commands(stream: &Arc<CudaStream>, commands: &[Command<'_>]) ->
             unsafe { programmatic_edge(stream) }
                 .with_context(|| format!("programmatic edge to {}", command.name))?;
         }
-        let mut launch = stream.launch_builder(command.function);
-        // Raw pointer values avoid recording cudarc synchronization events inside the graph.
         // The graph owns the allocations and its stream orders all accesses.
-        for pointer in &command.pointers {
-            launch.arg(pointer);
-        }
-        unsafe { launch.launch(command.config) }
-            .with_context(|| format!("capturing {}", command.name))?;
-        Ok(())
+        unsafe { command.launch(stream) }.with_context(|| format!("capturing {}", command.name))
     });
     let counted = launched.and_then(|()| unsafe { programmatic_edges(stream) });
     let finished = stream

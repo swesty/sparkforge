@@ -34,7 +34,7 @@ gather also need M > 1 work, owned by SHA-775, not here.
 
 **Width variants for M = 2..8 of every Flash Next decode GEMV class, behind `--verify-rows`** (code: SHA-979 branch,
 `plan_gemv_width`, `plan_moe_router_width` and `plan_moe_mixed_width` in `src/plan.rs`, `width_kernels` in
-`src/codegen.rs`). `generate --mtp`'s verify pass runs them (SHA-775), `gdn_recurrence_m<M>` included since SHA-1493; SHA-884 (DFlash2) is to use them too. With no
+`src/codegen.rs`). `generate --mtp`'s verify pass runs them (SHA-775), `gdn_recurrence_m<M>` included since SHA-1493; `generate --drafter` (SHA-884) uses them too. With no
 `--verify-rows` the plan, source and cache key are byte-identical to a build without the option (code: tests
 `no_widths_plans_and_generates_what_main_did`, `widths_leave_every_m1_kernel_unchanged`).
 
@@ -574,7 +574,7 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   the suite averages 62.0 ms (measured, AL over tok/s of 16 requests: probes:SHA-884-dflash2-acceptance/results/run1/mtp4-live.json).
   With SHA-1432's kernels as well, the round is 60.8 ms (next paragraph).
 
-  **k = 3 is best on average (SHA-884, 2026-12-30).** `generate --mtp 2`, `3` and `4` on the same 8 prompts, the order rotating by prompt, at
+  **k = 3 is best on average (SHA-884, 2026-12-30).** `generate --token-by-token --mtp 2`, `3` and `4` on the same 8 prompts, the order rotating by prompt, at
   `f9eb3e1` with the 4-bit draft head and SHA-1432's kernels (measured: probes:runs/2026-12-30-SHA-884-count-k2-p0 to -k4-p7, table in
   probes:SHA-884-draft-count/README.md): 51.58 / 53.27 / 52.59 tok/s, 46.7 / 53.9 / 60.8 ms a round, 2.368 / 2.765 / 3.010 tokens a round, ids equal
   to plain decode's in all 24. `gpu_shared: no` in all 24; `cpu_shared: yes` in 7, from readings that ended before decode began. A draft and

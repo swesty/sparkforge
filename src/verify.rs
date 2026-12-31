@@ -22,6 +22,7 @@ pub const GDN_BUDGET_US: f64 = 35.0;
 pub use crate::reference::{bf2f, f2bf};
 use crate::reference::Rng;
 
+mod block_round;
 pub mod drafter;
 mod gdn_prefill;
 pub mod gdn_widths;
@@ -53,6 +54,7 @@ fn gcd(a: usize, b: usize) -> usize {
 }
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
+pub use block_round::{block_round, compare_runs, Models};
 pub use mtp_layer::mtp_layer;
 pub use mtp_prefill::mtp_prefill;
 pub use round_graph::round_graph;

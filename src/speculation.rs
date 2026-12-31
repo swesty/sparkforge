@@ -1,10 +1,11 @@
 //! Whether `generate` speculates (design D5, D6; spec speculative-decoding): `--mtp <k>` drafts k
-//! tokens a round with the checkpoint's MTP layer, which needs the PLE table resident. Decided
-//! before any weight is read, so a refusal costs nothing.
+//! tokens a round with the checkpoint's MTP layer, `--drafter <dir>` with a separate DFlash2 checkpoint. Both
+//! need the PLE table resident. Decided before any weight is read, so a refusal costs nothing.
 use crate::config::ModelSpec;
+use crate::drafter::{BlockShape, DrafterSpec};
 use crate::load_plan::PleMode;
 use crate::plan::{Plan, MAX_MTP_DRAFTS};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 /// How `generate` decodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,27 +16,41 @@ pub enum Decode {
     /// indexer selection for the rest; `draft_head` asks for the 4-bit copy of `lm_head` to score
     /// drafts with ([`with_draft_head`]).
     Mtp { drafts: u32, index_share: bool, draft_head: bool },
+    /// Rounds of `shape` from a separate block drafter; `draft_head` as for `Mtp`.
+    Block { shape: BlockShape, draft_head: bool },
 }
 
-/// The PLE mode `generate` runs in: `--ple` when given, else resident with `--mtp` and on disk
-/// without. Plain decode takes either: resident, its prompt chunks copy their PLE rows on the
-/// device (SHA-1458).
-pub fn ple_mode(mtp: Option<u32>, ple: Option<PleMode>) -> PleMode {
+/// The option that asks for speculation, if one does. Refuses both at once.
+pub fn drafting_option(mtp: bool, drafter: bool) -> Result<Option<&'static str>> {
+    match (mtp, drafter) {
+        (true, true) => bail!("--mtp and --drafter each choose what drafts: give one of them"),
+        (true, false) => Ok(Some("--mtp")),
+        (false, true) => Ok(Some("--drafter")),
+        (false, false) => Ok(None),
+    }
+}
+
+/// The PLE mode `generate` runs in: `--ple` when given, else resident when it speculates and on disk
+/// otherwise. Plain decode takes either: resident, its prompt chunks copy their PLE rows on the device
+/// (SHA-1458).
+pub fn ple_mode(drafting: Option<&str>, ple: Option<PleMode>) -> PleMode {
     match ple {
         Some(mode) => mode,
-        None if mtp.is_some() => PleMode::Resident,
+        None if drafting.is_some() => PleMode::Resident,
         None => PleMode::Disk,
     }
 }
 
-/// Refuses `--check`, `--bench-ctx` and `--bench-prefill` with `--mtp`, whether or not speculation
+/// Refuses `--check`, `--bench-ctx` and `--bench-prefill` with a drafting option, whether or not speculation
 /// then runs: with `--ple disk` it turns off, and the benchmark must not quietly run plain decode.
-pub fn refuse_with_mtp(mtp: Option<u32>, check: usize, bench_ctx: &[usize], bench_prefill: &[usize]) -> Result<()> {
-    if mtp.is_some() && (check > 0 || !bench_ctx.is_empty() || !bench_prefill.is_empty()) {
-        bail!("--mtp decodes text without reference checks or benchmarks: drop --check, --bench-ctx and --bench-prefill");
+pub fn refuse_benchmarks(drafting: Option<&str>, check: usize, bench_ctx: &[usize], bench_prefill: &[usize]) -> Result<()> {
+    if let Some(option) = drafting.filter(|_| check > 0 || !bench_ctx.is_empty() || !bench_prefill.is_empty()) {
+        bail!("{option} decodes text without reference checks or benchmarks: drop --check, --bench-ctx and --bench-prefill");
     }
     Ok(())
 }
+
+const PLE_ON_DISK: &str = "speculation is off because the PLE table is on disk (--ple disk): the verify rows' PLE rows are found on the GPU only when it is resident; decoding one token per step";
 
 /// The decode `generate` runs for model `m` given `--mtp`, `--mtp-index-share on|off`,
 /// `--mtp-draft-head on|off` (on when not given) and the PLE mode. Index sharing is the flag when given, else the checkpoint's
@@ -49,7 +64,7 @@ pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: Option<bool>, draft_
             bail!("--mtp-index-share applies with --mtp");
         }
         if draft_head.is_some() {
-            bail!("--mtp-draft-head applies with --mtp");
+            bail!("--mtp-draft-head applies with --mtp or --drafter");
         }
         return Ok(Decode::Plain { reason: None });
     };
@@ -60,17 +75,36 @@ pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: Option<bool>, draft_
         bail!("{} has no MTP layer, so it cannot draft with --mtp", m.arch);
     };
     if ple == PleMode::Disk {
-        return Ok(Decode::Plain { reason: Some("speculation is off because the PLE table is on disk (--ple disk): the verify rows' PLE rows are found on the GPU only when it is resident; decoding one token per step".into()) });
+        return Ok(Decode::Plain { reason: Some(PLE_ON_DISK.into()) });
     }
     Ok(Decode::Mtp { drafts: k, index_share: index_share.or(h.mtp_index_share).unwrap_or(true), draft_head: draft_head.unwrap_or(true) })
 }
 
-/// `plan` with the 4-bit copy of `lm_head` its MTP drafts score with, or `plan` as it was and why
-/// the model cannot have the copy: its drafts then score with the full head.
-pub fn with_draft_head(plan: Plan) -> (Plan, Option<String>) {
-    match plan.clone().with_draft_head(&[]) {
+/// Drafts a round with `--drafter` when `--drafts` is not given: the fastest of 3 to 7 on average over the fleet's 8 A/B
+/// prompts on spark-5, from 8-row blocks (sparkforge-probes `SHA-884-generate`).
+pub const BLOCK_DRAFTS: u32 = 5;
+
+/// The decode `generate --drafter` runs for model `m` and a drafter with config `drafter`: `drafts` a round
+/// (`--drafts`) from blocks of `rows` (`--drafter-block`). The block is by default the one the drafter was trained
+/// with, and the drafts [`BLOCK_DRAFTS`] or as many as a shorter block gives. Refuses a drafter that does not fit the
+/// model and a shape no kernel has.
+pub fn choose_block(m: &ModelSpec, drafter: &DrafterSpec, drafts: Option<u32>, rows: Option<u32>, draft_head: Option<bool>, ple: PleMode) -> Result<Decode> {
+    drafter.check_target(m)?;
+    let rows = rows.unwrap_or(drafter.trained_block);
+    let drafts = drafts.unwrap_or(BLOCK_DRAFTS.min(rows.saturating_sub(1)));
+    let shape = BlockShape::new(drafts, Some(rows)).context("--drafts and --drafter-block")?;
+    if ple == PleMode::Disk {
+        return Ok(Decode::Plain { reason: Some(PLE_ON_DISK.into()) });
+    }
+    Ok(Decode::Block { shape, draft_head: draft_head.unwrap_or(true) })
+}
+
+/// `plan` with the 4-bit copy of `lm_head` its drafts score with, one row at a time or also `widths` at once, or
+/// `plan` as it was and why the model cannot have the copy: its drafts then score with the full head.
+pub fn with_draft_head(plan: Plan, widths: &[u32]) -> (Plan, Option<String>) {
+    match plan.clone().with_draft_head(widths) {
         Ok(copied) => (copied, None),
-        Err(e) => (plan, Some(format!("MTP drafts score with the full lm_head: {e:#}"))),
+        Err(e) => (plan, Some(format!("drafts score with the full lm_head: {e:#}"))),
     }
 }
 
@@ -110,14 +144,16 @@ pub fn batch_rounds(remaining: usize, drafts: u32) -> u32 {
 }
 
 /// The rounds of a speculative run: tokens emitted after the first, rounds that emitted them,
-/// rounds replayed (past the end when a stop token finished a batch early), and rounds that
-/// accepted each draft position.
+/// rounds replayed (past the end when a stop token finished a batch early), rounds that
+/// accepted each draft position, and drafts each round accepted, the last round's whole count even
+/// when the budget or a stop token cut its tokens short.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub tokens: Vec<u32>,
     pub rounds: u64,
     pub replays: u64,
     pub accepted: Vec<u64>,
+    pub accepted_by_round: Vec<u32>,
 }
 
 /// Runs rounds in batches ([`batch_rounds`]) until the device says the run finished, reading the
@@ -134,7 +170,7 @@ pub struct Outcome {
 /// position, zeros when no round ran.
 pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32, stops: &[u32]) -> Result<Outcome> {
     let stride = drafts as usize + 2;
-    let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![0; drafts as usize] };
+    let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![0; drafts as usize], accepted_by_round: vec![] };
     let mut counts = vec![];
     // The run's end as the device's bookkeeping reaches it: the budget spent or a stop token emitted.
     let mut ended = budget == 0;
@@ -172,14 +208,16 @@ pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32,
         // Rounds that accepted draft i + 1: the earlier rounds whose count shows it, and possibly
         // the last round, which accepted at least count - 1 drafts (a prefix of the positions).
         let (&last, earlier) = counts.split_last().expect("a run with a budget emitted a round");
-        let mut last_accepted = true;
+        let (mut last_accepted, mut last_drafts) = (true, 0);
         for (i, &a) in accepted.iter().enumerate() {
             let shown = earlier.iter().filter(|&&c| c >= i + 2).count() as u64;
             let extra = a.checked_sub(shown).filter(|&e| e <= u64::from(last_accepted))
                 .ok_or_else(|| anyhow::anyhow!("the device counted {a} rounds accepting draft {}; the ring shows {shown} before the last", i + 1))?;
             anyhow::ensure!(extra == 1 || last < i + 2, "the device counted {a} rounds accepting draft {}; the last round emitted {last} tokens, so it accepted it", i + 1);
             last_accepted = extra == 1;
+            last_drafts += u32::from(last_accepted);
         }
+        out.accepted_by_round = earlier.iter().map(|&c| c as u32 - 1).chain([last_drafts]).collect();
         out.accepted = accepted;
     }
     Ok(out)
@@ -188,15 +226,24 @@ pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32,
 /// What a speculative run reports (spec speculative-decoding): printed, and written by `--json`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SpecReport {
+    /// What drafted: `mtp` or `dflash2`.
+    pub drafter: &'static str,
     pub drafts: u32,
-    pub index_share: bool,
+    /// Rows of the block drafter's block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_rows: Option<u32>,
+    /// With the MTP layer, whether drafts after the first reuse its indexer selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_share: Option<bool>,
     /// Whether drafts were scored with the 4-bit copy of `lm_head` (else the full head).
     pub draft_head: bool,
     pub temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     pub prompt_tokens: usize,
-    /// From the prompt to the first round: the target's prompt and the MTP prefill.
+    /// Whether the prompt went in as chunks.
+    pub prompt_chunks: bool,
+    /// From the prompt to the first round: the target's prompt and the drafter's part of it.
     pub ttft_ms: f64,
     /// With the prompt in chunks, the part of `ttft_ms` the MTP prefill took after them; without
     /// (`--token-by-token`) it runs beside the target's steps and has no time of its own.
@@ -212,6 +259,8 @@ pub struct SpecReport {
     pub mean_emitted_per_round: f64,
     /// For each draft position, the fraction of rounds that accepted it.
     pub acceptance: Vec<f64>,
+    /// Drafts each round accepted, in order (the JSON report only; not printed).
+    pub accepted_by_round: Vec<u32>,
     pub output: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<crate::results::Env>,
@@ -225,7 +274,8 @@ impl SpecReport {
                mtp_prefill_ms: Option<f64>, first: u32, outcome: &Outcome, decode_secs: f64) -> Self {
         let rounds = outcome.rounds.max(1) as f64;
         Self {
-            drafts, index_share, draft_head, temperature, seed, prompt_tokens, ttft_ms, mtp_prefill_ms,
+            drafter: "mtp", drafts, block_rows: None, index_share: Some(index_share), draft_head, temperature, seed, prompt_tokens,
+            prompt_chunks: mtp_prefill_ms.is_some(), ttft_ms, mtp_prefill_ms,
             decode_tokens: outcome.tokens.len(),
             decode_secs,
             decode_tok_s: if decode_secs > 0.0 { outcome.tokens.len() as f64 / decode_secs } else { 0.0 },
@@ -233,20 +283,31 @@ impl SpecReport {
             replays: outcome.replays,
             mean_emitted_per_round: if outcome.rounds == 0 { 0.0 } else { outcome.tokens.len() as f64 / rounds },
             acceptance: outcome.accepted.iter().map(|&a| if outcome.rounds == 0 { 0.0 } else { a as f64 / rounds }).collect(),
+            accepted_by_round: outcome.accepted_by_round.clone(),
             output: std::iter::once(first).chain(outcome.tokens.iter().copied()).collect(),
             env: None,
         }
     }
 
-    /// The report's lines as `generate --mtp` prints them.
+    /// This report for a run whose drafts came from a block drafter's blocks of `rows` rows.
+    pub fn with_block(self, rows: u32, prompt_chunks: bool) -> Self {
+        Self { drafter: "dflash2", block_rows: Some(rows), index_share: None, prompt_chunks, ..self }
+    }
+
+    /// The report's lines as `generate` prints them.
     pub fn lines(&self) -> Vec<String> {
         let acceptance: Vec<String> = self.acceptance.iter().map(|a| format!("{a:.3}")).collect();
+        let run = match self.block_rows {
+            Some(rows) => format!("--drafter: {} drafts a round from a block of {rows} rows, {} head", self.drafts, if self.draft_head { "4-bit" } else { "full" }),
+            None => format!("--mtp {}", self.drafts),
+        };
+        let prompt = match (self.mtp_prefill_ms, self.prompt_chunks) {
+            (Some(mtp), _) => format!(" in chunks; {mtp:.1} ms of it the MTP prefill"),
+            (None, true) => " in chunks".into(),
+            (None, false) => ", token by token".into(),
+        };
         vec![
-            match self.mtp_prefill_ms {
-                Some(mtp) => format!("Flash Next --mtp {}: {:.1} ms to first token ({} prompt tokens in chunks; {mtp:.1} ms of it the MTP prefill)",
-                    self.drafts, self.ttft_ms, self.prompt_tokens),
-                None => format!("Flash Next --mtp {}: {:.1} ms to first token ({} prompt tokens, token by token)", self.drafts, self.ttft_ms, self.prompt_tokens),
-            },
+            format!("Flash Next {run}: {:.1} ms to first token ({} prompt tokens{prompt})", self.ttft_ms, self.prompt_tokens),
             format!("decode: {:.2} tok/s ({} tokens in {:.3} s), {} rounds ({} replayed), {:.3} emitted per round",
                 self.decode_tok_s, self.decode_tokens, self.decode_secs, self.rounds, self.replays, self.mean_emitted_per_round),
             format!("acceptance by draft position: {}", acceptance.join(" / ")),
