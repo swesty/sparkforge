@@ -283,6 +283,12 @@ enum Cmd {
         /// norm factor applied after a BF16 rounding
         #[arg(long, conflicts_with = "token_by_token")]
         hc_exact: bool,
+        /// Flash Next: give the same output in every run of the same build, prompt and options on one machine
+        /// (above temperature 0, with the same --seed). The default can differ from run to run even at
+        /// temperature 0, because the prompt's routed experts are added in the order they finish in. This adds
+        /// them in a fixed order, which makes the prompt slower and takes 1.68 GB more memory
+        #[arg(long, conflicts_with = "token_by_token")]
+        repeatable: bool,
         #[arg(long, default_value = "/usr/local/cuda/include")]
         cuda_include: String,
         /// Also write the --bench-ctx timings (every step, median, tok/s, ceiling) and the
@@ -306,7 +312,7 @@ enum Cmd {
         /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
         /// on request, the residual stream at every layer boundary. Protocol: `sparkforge::serve`.
         /// Diagnostics go to stderr.
-        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_exact", "json", "no_pdl", "mtp", "mtp_index_share", "mtp_draft_head", "drafter", "drafts", "drafter_block", "ple"])]
+        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_exact", "repeatable", "json", "no_pdl", "mtp", "mtp_index_share", "mtp_draft_head", "drafter", "drafts", "drafter_block", "ple"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
         /// steps [default: 8192, or max_position_embeddings if smaller]
@@ -325,7 +331,7 @@ enum Cmd {
         /// With --mtp or --drafter: whether drafts are scored with a 4-bit copy of lm_head, made while the model
         /// loads (about 0.36 GB more memory), instead of the full head. The full head still checks
         /// every draft, so from the same prompt state greedy output is the same. Prompt chunks can differ
-        /// between runs at a near tie: compare with --token-by-token [default: on where the model can
+        /// between runs at a near tie: compare with --repeatable [default: on where the model can
         /// have the copy]
         #[arg(long, value_enum, value_name = "on|off")]
         mtp_draft_head: Option<Switch>,
@@ -376,6 +382,13 @@ struct Sampling {
     seed: Option<u64>,
 }
 
+/// How prompt chunks add the routed experts' rows with and without `--repeatable`.
+#[cfg(feature = "cuda")]
+fn combine(repeatable: bool) -> sparkforge::moe_prefill::Combine {
+    use sparkforge::moe_prefill::Combine;
+    if repeatable { Combine::Ordered } else { Combine::Atomic }
+}
+
 #[cfg(feature = "cuda")]
 impl Sampling {
     /// The run's seed, a random one unless it was given; none for greedy decode.
@@ -400,7 +413,7 @@ impl Sampling {
 #[allow(clippy::too_many_arguments)]
 fn speculate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    tokenizer: Option<&std::path::Path>, token_by_token: bool, hc_exact: bool, repeatable: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
     drafts: u32, index_share: bool, draft_head: bool, json: Option<(&std::path::Path, &[&std::path::Path])>,
 ) -> Result<()> {
     use anyhow::Context;
@@ -431,7 +444,8 @@ fn speculate_flash_next(
         DecodeMemory::prepare_round(&program, &bound, checkpoint, capacity)?
     } else {
         let chunk = ChunkPlan::new(&program, &step, u32::try_from(prompt.len())?).and_then(|chunk| chunk.require_complete().map(|()| chunk))
-            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?;
+            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?
+            .with_combine(combine(repeatable));
         println!("prefill plan: chunks of up to {} tokens, the MTP prefill after them", chunk.tokens());
         DecodeMemory::prepare_round_chunked(&program, &bound, checkpoint, capacity, chunk, u32::try_from(prompt.len())?)?
     };
@@ -484,7 +498,7 @@ fn speculate_flash_next(
 #[allow(clippy::too_many_arguments)]
 fn draft_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    tokenizer: Option<&std::path::Path>, token_by_token: bool, hc_exact: bool, repeatable: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
     drafter: &sparkforge::drafter::weights::DrafterCheckpoint, shape: sparkforge::drafter::BlockShape, draft_head: bool, json: Option<(&std::path::Path, &[&std::path::Path])>,
 ) -> Result<()> {
     use anyhow::Context;
@@ -517,7 +531,8 @@ fn draft_flash_next(
     let step = program.bind_with_sampling(&manifest, sample)?;
     let chunk = if token_by_token { None } else {
         let chunk = ChunkPlan::new(&program, &step, u32::try_from(prompt.len())?).and_then(|chunk| chunk.require_complete().map(|()| chunk))
-            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?;
+            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?
+            .with_combine(combine(repeatable));
         println!("prefill plan: chunks of up to {} tokens, the last {} positions also for the drafter", chunk.tokens(), drafter_plan.longest_context());
         Some(chunk)
     };
@@ -572,7 +587,7 @@ fn draft_flash_next(
 #[allow(clippy::too_many_arguments)]
 fn generate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    tokenizer: Option<&std::path::Path>, bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, repeatable: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
     ple: sparkforge::load_plan::PleMode,
 ) -> Result<()> {
     use sparkforge::engine::{binding::Buffer, chunk::ChunkRunner, graph::DecodeGraph, memory::DecodeMemory,
@@ -602,7 +617,8 @@ fn generate_flash_next(
         let longest = bench_prefill.iter().copied().fold(prompt.len(), usize::max);
         let longest = u32::try_from(longest)?;
         let chunk = ChunkPlan::new(&program, &bound, longest).and_then(|chunk| chunk.require_complete().map(|()| chunk))
-            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?;
+            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?
+            .with_combine(combine(repeatable));
         let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
         println!("prefill plan: chunks of up to {} tokens: {:.1} MiB of values between stages, {:.1} MiB of MoE scratch",
             chunk.tokens(), mib(chunk.values().bytes()), mib(chunk.moe_scratch()));
@@ -864,7 +880,7 @@ struct Speculate {
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage, speculate: Speculate) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, repeatable: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage, speculate: Speculate) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -890,12 +906,12 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         sparkforge::speculation::Decode::Plain { reason: Some(reason) } => eprintln!("{reason}"),
         sparkforge::speculation::Decode::Plain { reason: None } => {}
         sparkforge::speculation::Decode::Mtp { drafts, index_share, draft_head } => {
-            return speculate_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, hc_exact, cuda_include, sampling, pdl, storage,
+            return speculate_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, hc_exact, repeatable, cuda_include, sampling, pdl, storage,
                 drafts, index_share, draft_head, json.map(|p| (p, inputs.as_slice())));
         }
         sparkforge::speculation::Decode::Block { shape, draft_head } => {
             let drafter = drafter.as_ref().expect("a block is chosen for an open drafter");
-            return draft_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, hc_exact, cuda_include, sampling, pdl, storage,
+            return draft_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, hc_exact, repeatable, cuda_include, sampling, pdl, storage,
                 drafter, shape, draft_head, json.map(|p| (p, inputs.as_slice())));
         }
     }
@@ -903,12 +919,13 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or context sweeps");
         let open_secs = opened.elapsed().as_secs_f64();
-        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, hc_exact, cuda_include, sampling, pdl, storage, speculate.ple);
+        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, hc_exact, repeatable, cuda_include, sampling, pdl, storage, speculate.ple);
     }
     anyhow::ensure!(speculate.ple == sparkforge::load_plan::PleMode::Disk, "--ple resident applies to Flash Next checkpoints, which have a PLE table");
     anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
     anyhow::ensure!(!token_by_token, "--token-by-token applies to Flash Next prompts");
     anyhow::ensure!(!hc_exact, "--hc-exact applies to Flash Next prompts");
+    anyhow::ensure!(!repeatable, "--repeatable applies to Flash Next prompts");
     // The dense runtime has no eligible linear: say so, as the plan does, and run as stored.
     for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
@@ -1578,7 +1595,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, bf16_storage, .. } => serve_steps(&dir, capacity, &cuda_include, bf16_storage)?,
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_exact, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, mtp_draft_head, drafter, drafts, drafter_block, ple, .. } => {
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_exact, repeatable, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, mtp_draft_head, drafter, drafts, drafter_block, ple, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
             let drafting = sparkforge::speculation::drafting_option(mtp.is_some(), drafter.is_some())?;
@@ -1588,7 +1605,7 @@ fn main() -> Result<()> {
             }));
             let on = |s: Option<Switch>| s.map(|s| matches!(s, Switch::On));
             let spec = Speculate { drafting, mtp, index_share: on(mtp_index_share), draft_head: on(mtp_draft_head), drafter, drafts, block: drafter_block, ple };
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_exact, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_exact, repeatable, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, seed, json, drafter: Some(drafter), .. } => verify_drafter(c, &drafter, &cuda_include, bench, seed, json.as_deref())?,

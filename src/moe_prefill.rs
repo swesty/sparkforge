@@ -191,7 +191,7 @@ pub enum Combine {
     /// launch per N group: production.
     Atomic,
     /// `gemm_moe_down_fp4_ordered` stores each sorted row, then `moe_prefill_combine` adds a
-    /// token's k rows in slot order: the same bits every run, for verification.
+    /// token's k rows in slot order: the same bits every run, for verification and `generate --repeatable`.
     Ordered,
 }
 
