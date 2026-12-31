@@ -29,7 +29,8 @@ fn entries<'a>(bound: &'a BoundDecode<'_>, stage: Stage) -> Vec<&'a str> {
 
 /// Every width GEMV class runs once at five rows; the kernels with no width form run once per row,
 /// in row order: the GDN recurrence chained through the state slots, each QSA layer's indexer row
-/// by row, then every row's K/V append before any row attends, and each PLE row's history saved
+/// by row, then every row's K/V append before the rows attend in one tensor-core launch
+/// (`qsa_sparse_attention_rows`, SHA-1315), and each PLE row's history saved
 /// after its convolution. Nothing reads or writes a plain decode buffer, under both BF16 storages.
 #[test]
 fn flash_next_binds_the_verify_pass_row_by_row() {
@@ -47,7 +48,7 @@ fn flash_next_binds_the_verify_pass_row_by_row() {
             [&["gemv_gdn_in_proj_m5"][..], &["gdn_recurrence"; 5], &["gemv_gdn_out_proj_m5"]].concat());
         let per_row = ["qsa_index_prep", "qsa_index_select"].repeat(5);
         assert_eq!(entries(&bound, Stage::Qsa { layer: qsa }), [&["gemv_qsa_in_proj_m5"][..], &per_row,
-            &["qsa_qk_norm_rope_kv_append"; 5], &["qsa_sparse_attention"; 5], &["gemv_qsa_o_proj_m5"]].concat());
+            &["qsa_qk_norm_rope_kv_append"; 5], &["qsa_sparse_attention_rows", "gemv_qsa_o_proj_m5"]].concat());
         assert_eq!(entries(&bound, Stage::Ple { layer: 1 }), [&["ple_ngram_gather"; 5][..], &["gemv_ple_key_proj_m5", "gemv_ple_value_proj_m5"],
             &["ple_conv_norm_apply", "ple_history_save"].repeat(5)].concat());
         assert_eq!(entries(&bound, Stage::Moe { layer: 0 }), ["moe_router_m5", "moe_mixed_gate_up_m5", "moe_mixed_down_m5"]);
@@ -80,8 +81,12 @@ fn flash_next_binds_the_verify_pass_row_by_row() {
         let prep: Vec<_> = bound.launches.iter().filter(|l| l.stage == st && l.kernel.entry == "qsa_index_prep").collect();
         assert_eq!(prep[3].args[0], Buffer::RowView(st, "projection", 5, 3 * 27_904 + 26_624));
         assert_eq!(prep[3].args[5], Buffer::RowView(Stage::Embed, "positions", 5, 3 * 16));
-        let attention: Vec<_> = bound.launches.iter().filter(|l| l.stage == st && l.kernel.entry == "qsa_sparse_attention").collect();
-        assert_eq!(attention[2].args[2], Buffer::RowView(st, "selected", 5, 2 * 8_208));
+        // The rows attend in one launch: 17 splits of 128 slots, both KV heads, five rows, reading the
+        // rows' buffers whole at their strides, with the split partials and counters in scratch.
+        let attention = bound.launches.iter().find(|l| l.stage == st && l.kernel.entry == "qsa_sparse_attention_rows").unwrap();
+        assert_eq!(attention.grid, [17, 2, 5]);
+        assert_eq!(&attention.args[2..4], [Buffer::Wide(st, "selected", 5), Buffer::Wide(Stage::Embed, "positions", 5)]);
+        assert_eq!(&attention.args[7..], [Buffer::Scratch("qsa_attn_partials"), Buffer::Scratch("qsa_attn_counter")]);
 
         // PLE row 3 reads the injection logits after the 320 low-rank values of the MoE mixer's
         // row 3 (324 values a row), and saves the ring into history block 3.
@@ -244,10 +249,11 @@ fn the_tiny_checkpoint_binds_the_verify_pass() {
 /// its arena resolves with the round's six state slots (task 2.2; what `generate --mtp 4` admits).
 #[test]
 fn flash_next_binds_the_whole_round() {
-    let plan = flash_next(Some(4), Bf16Storage::Auto);
-    let g = codegen::generate(&plan);
-    let program = DecodeProgram::build(&plan, 1).unwrap();
-    for (sample, share) in [(false, true), (false, false), (true, true)] {
+    let full = flash_next(Some(4), Bf16Storage::Auto);
+    let copied = full.clone().with_draft_head(&[]).unwrap();
+    for (sample, share, plan) in [(false, true, &full), (false, false, &full), (true, true, &full), (false, true, &copied), (true, false, &copied)] {
+        let g = codegen::generate(plan);
+        let program = DecodeProgram::build(plan, 1).unwrap();
         let bound = program.bind_round(&g, sample, share).unwrap();
         assert_eq!(bound.launches.iter().any(|l| l.kernel.entry == "qsa_draft_selection"), share);
         assert_eq!(bound.launches.iter().any(|l| l.kernel.entry == "qsa_sparse_attention_shared"), share);
@@ -260,7 +266,10 @@ fn flash_next_binds_the_whole_round() {
         assert_eq!(count("mtp_input_norm"), 4, "the catch-up and drafts 2..4: {entries:?}");
         assert_eq!(count("qsa_draft_selection"), if share { 3 } else { 0 });
         assert_eq!(count("state_select"), 2, "{entries:?}");
-        assert!(at("state_select") < at("gemv_lm_head") && at("gemv_lm_head") < at("argmax_rows"), "{entries:?}");
+        // Every draft's head and no other launch reads the 4-bit copy when the plan has one.
+        let (head, other) = if plan.draft_head().is_some() { ("gemv_lm_head_draft", "gemv_lm_head") } else { ("gemv_lm_head", "gemv_lm_head_draft") };
+        assert_eq!((count(head), count(other), count("gemv_lm_head_m5")), (4, 0, 1), "{entries:?}");
+        assert!(at("state_select") < at(head) && at(head) < at("argmax_rows"), "{entries:?}");
         assert!(at("argmax_rows") < at("verify_row_positions"), "draft 1 before the draft positions: {entries:?}");
         let accept = if sample { "accept_sampled" } else { "accept_greedy" };
         assert_eq!(count(accept), 1);
@@ -276,8 +285,9 @@ fn flash_next_binds_the_whole_round() {
 /// Task 2.2 (spec weight-loading), on the tiny checkpoint without a GPU: speculative decode copies
 /// the plain decode load's weights, every `mtp.*` tensor among them and its experts packed as the
 /// target's are; only with `--mtp` does the arena hold the MTP layer's caches and widened norms,
-/// `drafts + 2` recurrent state slots and `drafts + 1` provisional positions; and admission refuses
-/// before any copy, naming the bytes asked for and available.
+/// `drafts + 2` recurrent state slots and `drafts + 1` provisional positions. A 4-bit draft head adds
+/// its three buffers to the weights and its split sums and counters, if it is split, to the arena. Admission refuses before any copy,
+/// naming the bytes asked for and available.
 #[test]
 fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
     use sparkforge::engine::memory::DecodeMemory;
@@ -353,6 +363,26 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         }
         assert_eq!(len(&round, Buffer::Scratch("token_history")).unwrap(), room * 4, "{case}");
         assert!(round.total_bytes() > plain.total_bytes(), "{case}");
+
+        // The 4-bit draft head: every buffer of the load without it and its own three. This model's is
+        // split, so the arena also holds its sums and counters, each rounded up to the alignment.
+        let copied_plan = round_plan.clone().with_draft_head(&[]).unwrap();
+        let gc = codegen::generate(&copied_plan);
+        let pc = DecodeProgram::from_resolved_plan(&copied_plan).unwrap();
+        let copied = DecodeMemory::prepare_round(&pc, &pc.bind_speculation(&gc, false, share).unwrap(), &ck, capacity).unwrap();
+        let sizes = |m: &DecodeMemory| -> std::collections::BTreeMap<String, u64> { m.weights().buffers.iter().map(|b| (b.name.clone(), b.bytes)).collect() };
+        let mut want = sizes(&round);
+        let elems = u64::from(spec.vocab) * u64::from(spec.hidden);
+        want.extend([("lm_head.weight.nvfp4".into(), elems / 2), ("lm_head.weight.nvfp4_scale".into(), elems / 16), ("lm_head.weight.nvfp4_gscale".into(), 4)]);
+        assert_eq!(sizes(&copied), want, "{case}");
+        assert_eq!(copied.weights().bytes, round.weights().bytes + elems / 2 + elems / 16 + 4, "{case}");
+        let fp4 = copied_plan.draft_head().unwrap().fp4.as_ref().unwrap();
+        assert!(fp4.splits > 1);
+        let scratch = |name| len(&copied, Buffer::Scratch(name)).unwrap();
+        assert_eq!((scratch("lm_head_draft_partials"), scratch("lm_head_draft_counters")), (fp4.workspace_bytes, fp4.counter_bytes.max(16)), "{case}");
+        let grown = copied.arena().bytes() - round.arena().bytes();
+        assert!((fp4.workspace_bytes + fp4.counter_bytes..fp4.workspace_bytes + fp4.counter_bytes + 1024).contains(&grown), "{case}: the arena grew by {grown}");
+        assert!(copied.total_bytes() >= round.total_bytes() + grown + elems / 2 + elems / 16 + 4, "{case}: admission leaves the copy out");
     }
     for name in ["qsa_k", "attn_hc_norm", "qsa_compressed_keys"] {
         assert!(len(&plain, Buffer::Layer(mtp_layer, name)).is_err(), "plain decode holds MTP {name}");
@@ -571,6 +601,13 @@ fn the_captured_round_matches_plain_launches_on_gb10() {
     let g1 = codegen::generate(&plan1);
     let e1 = sparkforge::runtime::Engine::load(&g1, "/usr/local/cuda/include").unwrap();
     rows.extend(sparkforge::verify::round_graph(&plan1, &g1, &e1, &ck, &prompt, false, true).unwrap());
+    drop(e1);
+    // Drafts scored with the 4-bit copy of lm_head.
+    let plan4 = plan.clone().with_draft_head(&[]).unwrap();
+    let g4 = codegen::generate(&plan4);
+    let e4 = sparkforge::runtime::Engine::load(&g4, "/usr/local/cuda/include").unwrap();
+    let copied = sparkforge::verify::round_graph(&plan4, &g4, &e4, &ck, &prompt, false, true).unwrap();
+    assert!(!copied.is_empty() && copied.iter().all(|r| r.err == 0.0), "{:#?}", copied.iter().map(|r| (&r.case, r.err)).collect::<Vec<_>>());
     assert!(rows.last().unwrap().case.starts_with("k 1,"), "{}", rows.last().unwrap().case);
     for r in &rows {
         println!("{:<16} {} {}", r.kernel, r.case, r.err);
@@ -608,8 +645,8 @@ fn the_mtp_prefill_matches_per_token_passes_on_gb10() {
 }
 
 /// Task 5.3 on a GB10, the tiny checkpoint with random weights (`verify::speculate`): a whole
-/// speculative run as `generate --mtp` runs it gives plain decode's greedy output with index
-/// sharing on and off, stops through a stop token, and repeats its sampled output for a seed.
+/// speculative run as `generate --mtp` runs it, its drafts scored with the full head and then with
+/// the 4-bit copy, gives plain decode's greedy output with index sharing on and off, stops through a stop token, and repeats its sampled output for a seed.
 #[cfg(feature = "cuda")]
 #[test]
 fn a_speculative_run_matches_plain_decode_on_gb10() {
@@ -621,24 +658,27 @@ fn a_speculative_run_matches_plain_decode_on_gb10() {
     let resolved = resolve_checkpoint_dir(&dir).unwrap();
     let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
     let ck = Checkpoint::open_dir(&resolved).unwrap();
-    let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
-    let g = codegen::generate(&plan);
-    let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
-    // Prompt chunks are captured graphs: the engine's own stream, and no cudarc events inside them.
-    unsafe { e.ctx().disable_event_tracking() };
-    let e = e.on_new_stream().unwrap();
-    let empty = sparkforge::verify::speculate(&plan, &g, &e, &ck, &[]).unwrap_err().to_string();
-    assert!(empty.contains("needs a prompt"), "{empty}");
-    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
-    let rows = sparkforge::verify::speculate(&plan, &g, &e, &ck, &prompt).unwrap();
-    for r in &rows {
-        println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
+    let full = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
+    let copied = full.clone().with_draft_head(&[]).unwrap();
+    for plan in [full, copied] {
+        let g = codegen::generate(&plan);
+        let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+        // Prompt chunks are captured graphs: the engine's own stream, and no cudarc events inside them.
+        unsafe { e.ctx().disable_event_tracking() };
+        let e = e.on_new_stream().unwrap();
+        let empty = sparkforge::verify::speculate(&plan, &g, &e, &ck, &[]).unwrap_err().to_string();
+        assert!(empty.contains("needs a prompt"), "{empty}");
+        let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
+        let rows = sparkforge::verify::speculate(&plan, &g, &e, &ck, &prompt).unwrap();
+        for r in &rows {
+            println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
+        }
+        // Four token-by-token runs, then the prompt chunks' final streams, MTP prefill in groups and in blocks (caches, acceptance), and greedy run.
+        assert_eq!(rows.len(), 10);
+        assert!(rows.iter().any(|r| r.case.contains("in blocks of 64 against one row at a time")));
+        assert!(rows.iter().all(|r| !r.skipped), "the tiny checkpoint's prompt runs in chunks");
+        assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     }
-    // Four token-by-token runs, then the prompt chunks' final streams, MTP prefill in groups and in blocks (caches, acceptance), and greedy run.
-    assert_eq!(rows.len(), 10);
-    assert!(rows.iter().any(|r| r.case.contains("in blocks of 64 against one row at a time")));
-    assert!(rows.iter().all(|r| !r.skipped), "the tiny checkpoint's prompt runs in chunks");
-    assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

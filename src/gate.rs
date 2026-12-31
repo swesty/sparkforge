@@ -1,7 +1,9 @@
 //! The correctness gate ("Correctness is gated before speed is claimed", add-inference-engine design
 //! decision 10 and task 2.4): an engine's teacher-forced output on a reference set, compared with a
-//! reference engine's, passes only if top-1 agreement is at least [`MIN_TOP1`] and every other
-//! metric is at most [`FLOOR_FACTOR`] times the reference's own noise floor.
+//! reference engine's, passes only if every metric is within a limit taken from the reference's own
+//! noise floor. Errors, and disagreement on the top-1 token, may be [`FLOOR_FACTOR`] times the
+//! floor's (a top-1 agreement of [`MIN_TOP1`] always passes). The mean log-likelihood may differ by
+//! [`LOGLIK_SES`] standard errors of the floor's noise.
 //!
 //! The reference is the onboarding oracle's bundle (`harness/src/sparkforge_harness/oracle.py`,
 //! format [`ORACLE_FORMAT`]): `prompts.json`, one safetensors file per prompt under
@@ -25,7 +27,10 @@
 //! - **mean and p99 absolute logprob difference** of each next token (row t predicts token t + 1),
 //!   the p99 interpolated linearly as numpy's default;
 //! - **mean log-likelihood difference**: the absolute difference of the per-prompt mean
-//!   log-likelihoods, averaged over prompts.
+//!   log-likelihoods, averaged over prompts. It is a signed average, so rounding noise makes it land
+//!   anywhere around zero, near zero by luck too: a multiple of the floor's own value is no measure
+//!   of the noise. Its limit is the standard error it would have on the judged set if each position
+//!   erred independently by the floor's RMS logprob difference ([`Metrics::loglik_spread`]).
 //!
 //! An engine is observed over the step pipe (`crate::serve`): a prefill of the first token, then one
 //! decode per later token with `activations` on, then one score request. No request names a token
@@ -68,11 +73,15 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-/// The lowest passing top-1 agreement: the lower edge of the fleet engine's 96.5-97.1% band.
-/// Agreement above the band passes.
+/// A top-1 agreement that always passes: the lower edge of the fleet engine's 96.5-97.1% band. A
+/// model whose two reference runs disagree on more than 1 in 43 positions gets a lower minimum, by
+/// [`FLOOR_FACTOR`] on the disagreement ([`min_top1`]).
 pub const MIN_TOP1: f64 = 0.965;
-/// Every other metric may be at most this many times its noise floor.
+/// Every error, and the top-1 disagreement, may be at most this many times its noise floor.
 pub const FLOOR_FACTOR: f64 = 1.5;
+/// The mean log-likelihood may differ by at most this many standard errors of the floor's noise. A
+/// correct engine exceeds 3 on 0.27% of sets if the noise is normal.
+pub const LOGLIK_SES: f64 = 3.0;
 /// The limit of a metric whose measured floor is zero: the repo's verify tolerance, relative error
 /// 1/64 (design decision 10), since 1.5 times zero would fail any rounding at all.
 pub const ZERO_FLOOR_LIMIT: f64 = 1.0 / 64.0;
@@ -161,7 +170,12 @@ pub struct Metrics {
     pub top1_agreement: f64,
     pub mean_abs_logprob_diff: f64,
     pub p99_abs_logprob_diff: f64,
+    /// The root mean square of the logprob differences over every position.
+    pub rms_logprob_diff: f64,
     pub mean_loglik_diff: f64,
+    /// The standard error of `mean_loglik_diff` per unit of independent noise at each position:
+    /// sqrt(sum over prompts of 1 / its logprobs) / prompts.
+    pub loglik_spread: f64,
 }
 
 /// The gate's limits, from a floor.
@@ -171,7 +185,9 @@ pub struct Limits {
     pub per_layer_rel_rms: Vec<f64>,
     pub mean_abs_logprob_diff: f64,
     pub p99_abs_logprob_diff: f64,
-    pub mean_loglik_diff: f64,
+    /// The floor's RMS logprob difference. The mean log-likelihood's limit follows from it and the
+    /// judged set's prompt lengths ([`Limits::mean_loglik_diff`]).
+    pub logprob_noise: f64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -206,21 +222,39 @@ fn limit(floor: f64) -> f64 {
     }
 }
 
+/// The lowest passing top-1 agreement for a floor whose two runs agree on this fraction. An agreement of
+/// exactly the limit passes, so the limit sits 1e-12 low: more than its rounding error, and far less than
+/// one more mismatch (1 / positions).
+pub fn min_top1(floor_agreement: f64) -> f64 {
+    MIN_TOP1.min(1.0 - FLOOR_FACTOR * (1.0 - floor_agreement) - 1e-12)
+}
+
 impl Limits {
-    /// Refuses a floor with a negative or non-finite figure: its limit would pass or fail
-    /// everything.
-    pub fn from_floor(f: &Floor) -> Result<Self> {
-        let named = [("mean_abs_logprob_diff", f.mean_abs_logprob_diff), ("p99_abs_logprob_diff", f.p99_abs_logprob_diff), ("mean_loglik_diff", f.mean_loglik_diff)];
+    /// The limits a pooled comparison of the reference's two runs gives. Refuses a floor with a
+    /// negative or non-finite figure, whose limit would pass or fail everything, and one whose two
+    /// runs disagree on so much that an engine with no right token could pass.
+    pub fn from_floor(f: &Metrics) -> Result<Self> {
+        let named = [("mean_abs_logprob_diff", f.mean_abs_logprob_diff), ("p99_abs_logprob_diff", f.p99_abs_logprob_diff), ("rms_logprob_diff", f.rms_logprob_diff)];
         for (name, v) in named.iter().copied().chain(f.per_layer_rel_rms.iter().map(|&v| ("per_layer_rel_rms", v))) {
             ensure!(v.is_finite() && v >= 0.0, "the noise floor's {name} is {v}, so no limit can be taken from it");
         }
+        ensure!((0.0..=1.0).contains(&f.top1_agreement) && min_top1(f.top1_agreement) > 0.0, "the noise floor's top1_agreement is {}, so no limit can be taken from it", f.top1_agreement);
         Ok(Self {
-            min_top1: MIN_TOP1,
+            min_top1: min_top1(f.top1_agreement),
             per_layer_rel_rms: f.per_layer_rel_rms.iter().map(|&v| limit(v)).collect(),
             mean_abs_logprob_diff: limit(f.mean_abs_logprob_diff),
             p99_abs_logprob_diff: limit(f.p99_abs_logprob_diff),
-            mean_loglik_diff: limit(f.mean_loglik_diff),
+            logprob_noise: f.rms_logprob_diff,
         })
+    }
+
+    /// The largest passing mean log-likelihood difference on the set `m` was pooled from.
+    pub fn mean_loglik_diff(&self, m: &Metrics) -> f64 {
+        if self.logprob_noise == 0.0 {
+            ZERO_FLOOR_LIMIT
+        } else {
+            LOGLIK_SES * self.logprob_noise * m.loglik_spread
+        }
     }
 }
 
@@ -345,6 +379,8 @@ pub fn pool(results: &[PromptResult]) -> Result<Metrics> {
         .collect();
     let matches: Vec<bool> = results.iter().flat_map(|r| r.top1_match.iter().copied()).collect();
     let diffs: Vec<f64> = results.iter().flat_map(|r| r.abs_logprob_diff.iter().copied()).collect();
+    // A one-token prompt has no logprob: it adds nothing to the difference, so nothing to its spread.
+    let spread = results.iter().filter(|r| !r.abs_logprob_diff.is_empty()).map(|r| 1.0 / r.abs_logprob_diff.len() as f64).sum::<f64>().sqrt() / results.len() as f64;
     let loglik = (mean(&results.iter().map(|r| r.loglik_other).collect::<Vec<_>>()) - mean(&results.iter().map(|r| r.loglik_ref).collect::<Vec<_>>())).abs();
     Ok(Metrics {
         prompts: results.len(),
@@ -357,7 +393,9 @@ pub fn pool(results: &[PromptResult]) -> Result<Metrics> {
         top1_agreement: if matches.is_empty() { 1.0 } else { matches.iter().filter(|&&m| m).count() as f64 / matches.len() as f64 },
         mean_abs_logprob_diff: mean(&diffs),
         p99_abs_logprob_diff: percentile(&diffs, 99.0),
+        rms_logprob_diff: mean(&diffs.iter().map(|d| d * d).collect::<Vec<_>>()).sqrt(),
         mean_loglik_diff: loglik,
+        loglik_spread: spread,
     })
 }
 
@@ -391,7 +429,7 @@ pub fn judge(m: &Metrics, l: &Limits, scope: Scope) -> Result<Verdict> {
     }
     at_most("mean abs logprob diff".into(), m.mean_abs_logprob_diff, l.mean_abs_logprob_diff);
     at_most("p99 abs logprob diff".into(), m.p99_abs_logprob_diff, l.p99_abs_logprob_diff);
-    at_most("mean log-likelihood diff".into(), m.mean_loglik_diff, l.mean_loglik_diff);
+    at_most("mean log-likelihood diff".into(), m.mean_loglik_diff, l.mean_loglik_diff(m));
     // No floor applies: an engine whose logits aren't finite is wrong however close its top-1 is.
     at_most("non-finite final logits".into(), m.nonfinite_final_logits as f64, 0.0);
     checks.insert(0, Check { name: "top-1 agreement".into(), value: m.top1_agreement, limit: l.min_top1, at_least: true, pass: m.top1_agreement >= l.min_top1 });
@@ -622,8 +660,8 @@ pub fn pipe_limits(fixed: &Bundle) -> Result<(Limits, Floor)> {
         decode.push(compare(&r, &o.restricted(&decode_positions(ids.len())))?);
     }
     check_floor(&fixed.floor()?, &as_floor(&pool(&all)?))?;
-    let floor = as_floor(&pool(&decode)?);
-    Ok((Limits::from_floor(&floor)?, floor))
+    let floor = pool(&decode)?;
+    Ok((Limits::from_floor(&floor)?, as_floor(&floor)))
 }
 
 // ---- driving an engine over the step pipe ----

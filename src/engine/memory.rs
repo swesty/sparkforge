@@ -29,6 +29,7 @@ fn round_room(program: &DecodeProgram<'_>, capacity: u32) -> Result<(u32, u32)> 
 
 pub struct DecodeMemory {
     arena: Arena,
+    capacity: u32,
     chunk: Option<ChunkPlan>,
     weights: LoadPlan,
     #[cfg(feature = "cuda")]
@@ -92,6 +93,7 @@ impl DecodeMemory {
             .context("decode memory total plus headroom overflows")?;
         Ok(Self {
             arena,
+            capacity,
             chunk,
             weights,
             #[cfg(feature = "cuda")]
@@ -105,8 +107,9 @@ impl DecodeMemory {
     /// caches and its widened norms (D11). The PLE table is resident (D5); the arena has
     /// `drafts + 2` recurrent state slots (slot 0 and one per verify row, D3) and every cache and
     /// ring `drafts + 1` provisional positions past `capacity` (parent design decision 8). The
-    /// weights are the plain decode load's, so the bytes copied are the same with and without
-    /// `--mtp`.
+    /// weights are the plain decode load's, plus the 4-bit copy of `lm_head` when the plan has one
+    /// for its drafts (`Plan::with_draft_head`); without the copy the bytes loaded are the same with
+    /// and without `--mtp`.
     pub fn prepare_round(
         program: &DecodeProgram<'_>,
         bound: &BoundDecode<'_>,
@@ -147,6 +150,11 @@ impl DecodeMemory {
 
     pub fn arena(&self) -> &Arena {
         &self.arena
+    }
+
+    /// Positions the arena's caches hold, provisional ones included.
+    pub fn capacity(&self) -> u32 {
+        self.capacity
     }
 
     pub fn chunk(&self) -> Option<&ChunkPlan> {

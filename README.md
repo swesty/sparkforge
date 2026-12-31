@@ -50,11 +50,15 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
   chunk. A prompt's output can differ from run to run at temperature 0, most likely because the routed experts' rows are added in the order they finish in (not confirmed).
-- **Speculative decoding** (SHA-775): `generate --mtp 4 --token-by-token` decodes the fleet's 8 A/B prompts at
-  42.7 tok/s (29.8 to 57.1 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position
-  (0.761 / 0.562 / 0.409 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and the same output ids as plain decode. With
-  the prompt in chunks (the default) it reaches 42.5 tok/s with acceptance 0.787 / 0.572 / 0.411 / 0.281. A round's 5-row verify pass is 63% of it and the drafts' `lm_head` reads 22% (SHA-781's 4-bit copy reads it in 1.49 ms instead of 3.75–3.86).
-  Timed at `aa5fe9b` ([docs/performance.md](docs/performance.md), section 1).
+- **Decode checked against Hugging Face's model code** (SHA-1225, `660cca7`): `sparkforge gate` passes on both prompt sets, 12 prompts
+  and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
+  Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
+  seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
+- **Speculative decoding** (SHA-775, SHA-1484, SHA-1432): on the fleet's 8 A/B prompts, with the prompt fed token by token,
+  `generate --mtp 3` decodes at 53.3 tok/s (41.0 to 65.4 by prompt), `--mtp 4` at 52.6 and `--mtp 2` at 51.6, with the same
+  output ids as plain decode (31.3). vLLM's native MTP k=4 does 51.6 on the same prompts at best in three sessions. Its rate
+  includes HTTP streaming and sparkforge's does not. With its DFlash2 drafter vLLM is still faster (60.6). Timed at `f9eb3e1`;
+  the default, prompt chunks, has not been timed on that build ([docs/performance.md](docs/performance.md), section 1).
 - **First token with `--mtp 4`** (SHA-1433): 2.80 s for a 16K prompt and 0.93 s for 4K, 2.5–2.7% later than without
   speculation (at most 4.2–5.5% if both kept the PLE table in memory). The draft layer now computes only its caches, 2,048 positions at a time; before, it took 4.5 s and 1.1 s.
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
@@ -129,7 +133,7 @@ cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 1
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
     --steps 48 --bench-prefill 4096,16384   # Flash Next: prompt in chunks of up to 16,384 tokens; --token-by-token feeds it through the decode graph
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
-    --steps 256 --mtp 4 --json spec.json   # Flash Next speculative decode: 4 MTP drafts a round, checked in one 5-row pass; tok/s and acceptance by draft position
+    --steps 256 --mtp 3 --json spec.json   # Flash Next speculative decode: 3 MTP drafts a round, checked in one 4-row pass; tok/s and acceptance by draft position
     # Llama: add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
 ( set -euo pipefail   # any failure (mktemp, request writer, engine) stops before grading
   t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
@@ -137,6 +141,9 @@ cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp
     | ./target/release/sparkforge generate /path/to/llama-3.1-8b --serve-steps > "$t/answers"   # the engine answers every request
   ./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --answers "$t/answers" --json gate.json )   # correctness gate, below
 ```
+
+`--serve-steps` also takes a Flash Next checkpoint: it replays the decode graph that `generate` runs, one forced token at a
+time (prefills too), and reads the layer boundaries out of its arena afterwards, so no kernel is added to the step.
 
 `gate` judges any engine that speaks the step pipe (`generate --serve-steps`, protocol in `src/serve.rs`)
 teacher-forced over an onboarding oracle bundle's prompts. `--requests` prints the request lines: for each prompt,
@@ -148,9 +155,11 @@ can't judge is refused before an engine runs. No request depends on an answer, s
 engine can answer them all from a pipe. `--answers` reads the engine's answers, one line each, and compares its
 top-1 tokens, next-token logprobs and the residual stream at every layer boundary with the oracle's reference.
 The gate never runs the engine: its deadline and exit status belong to whoever runs it, so grade only after every
-command before it succeeds, as the subshell's `set -euo pipefail` above does. It passes when top-1 agreement is at least 96.5% and
-every other metric (per-layer error, mean and p99 absolute logprob difference, mean log-likelihood difference)
-is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. The per-layer error is the relative
+command before it succeeds, as the subshell's `set -euo pipefail` above does. Every limit comes from the
+reference's noise floor, the difference between its two runs. Per-layer error and mean and p99 absolute logprob difference
+may be 1.5 times the floor's (1/64 where that is zero). Top-1 disagreement may be 1.5 times the floor's too, and 96.5% agreement
+always passes. The mean log-likelihood may differ by 3 standard errors: it is a signed average, so the floor's own value
+can be near zero by luck, and its limit is taken from the floor's RMS logprob difference and the judged prompts' lengths instead. The per-layer error is the relative
 RMS `‖engine − reference‖₂ / ‖reference‖₂` over a layer boundary's positions in every prompt of the set together, not the worst prompt's: one prompt's error depends on its content, so a worst-prompt limit is set by the hardest fixed prompt. The largest
 element's error is printed beside it for information only: on bf16 activations it moves in whole steps of the largest
 value, so one rounding flip there can put a correct engine over a limit that is itself one step. It exits 1 on FAIL, and with an error when the transcript
@@ -182,8 +191,8 @@ nothing falls back on its own (rerun with `--bf16-storage checkpoint`).
 `--draft-head` (on `plan`, `emit`, `verify` and `load-weights`; off by default) adds a 4-bit (NVFP4) copy of a BF16
 `lm_head` for a speculative drafter to read, quantized while the checkpoint loads. The model's own head is unchanged and
 still picks every emitted token, so a worse draft costs an accepted token and never changes the output. On Flash Next the
-copy is 357.6 MB, against 955.5 MB for the 12-bit head. `generate` has no option yet: only
-`verify --drafter` reads the copy.
+copy is 357.6 MB, against 955.5 MB for the 12-bit head. `verify --drafter` reads the copy, and so does
+`verify --mtp`. `generate --mtp` makes its own without this flag (`--mtp-draft-head`, below).
 
 `verify <target config> --drafter configs/qwen3.8-flash-next-dflash2.json` checks the kernels of the DFlash2 block drafter
 against the target, and with `--bench` times its draft pass: 6.0 ms for 4 drafts with `--draft-head`.
@@ -223,6 +232,12 @@ numbers recorded in the PR. CI has no GPU: it runs only
   - `--mtp-index-share on|off`: whether drafts after the first reuse the first draft's indexer selection. The default
     is the checkpoint's `index_share_for_mtp_iteration`, and on when the checkpoint does not set it, as vLLM serves the
     model.
+  - `--mtp-draft-head on|off`: whether drafts are scored with a 4-bit copy of `lm_head`, made while the model loads
+    (0.36 GB more GPU memory), instead of the full head. On by default. The full head still checks every draft, so
+    from the same prompt state greedy output is the same either way. Prompt chunks, the default, do not repeat that state
+    bit for bit, so two chunked runs can differ at a near tie; use `--token-by-token` to compare the settings exactly.
+    On Flash Next the copy takes 10.4 to 11.8 ms off a round of about 75, with the same acceptance. A model that cannot
+    have the copy uses the full head and says why.
   - Speculation needs the PLE table resident in GPU memory (`--ple resident`, the default with `--mtp`). With
     `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
     105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so

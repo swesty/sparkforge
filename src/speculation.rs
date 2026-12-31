@@ -3,7 +3,7 @@
 //! before any weight is read, so a refusal costs nothing.
 use crate::config::ModelSpec;
 use crate::load_plan::PleMode;
-use crate::plan::MAX_MTP_DRAFTS;
+use crate::plan::{Plan, MAX_MTP_DRAFTS};
 use anyhow::{bail, Result};
 
 /// How `generate` decodes.
@@ -12,8 +12,9 @@ pub enum Decode {
     /// One token per step. `reason` says why speculation was asked for and is off.
     Plain { reason: Option<String> },
     /// `drafts` tokens a round from the MTP layer; `index_share` reuses the first draft's
-    /// indexer selection for the rest.
-    Mtp { drafts: u32, index_share: bool },
+    /// indexer selection for the rest; `draft_head` asks for the 4-bit copy of `lm_head` to score
+    /// drafts with ([`with_draft_head`]).
+    Mtp { drafts: u32, index_share: bool, draft_head: bool },
 }
 
 /// The PLE mode `generate` runs in: `--ple` when given, else resident with `--mtp` and on disk
@@ -36,16 +37,19 @@ pub fn refuse_with_mtp(mtp: Option<u32>, check: usize, bench_ctx: &[usize], benc
     Ok(())
 }
 
-/// The decode `generate` runs for model `m` given `--mtp`, `--mtp-index-share on|off` and the PLE
-/// mode. Index sharing is the flag when given, else the checkpoint's
+/// The decode `generate` runs for model `m` given `--mtp`, `--mtp-index-share on|off`,
+/// `--mtp-draft-head on|off` (on when not given) and the PLE mode. Index sharing is the flag when given, else the checkpoint's
 /// `index_share_for_mtp_iteration`, else on: the default vLLM's `Qwen4ExpTextConfig` gives a
 /// config that does not set it (design D6). Refuses `--mtp` outside 1..=[`MAX_MTP_DRAFTS`] and on
-/// a model with no MTP layer, and `--mtp-index-share` without `--mtp`. With the PLE table on disk,
+/// a model with no MTP layer, and `--mtp-index-share` or `--mtp-draft-head` without `--mtp`. With the PLE table on disk,
 /// speculation is off and `reason` names it.
-pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: Option<bool>, ple: PleMode) -> Result<Decode> {
+pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: Option<bool>, draft_head: Option<bool>, ple: PleMode) -> Result<Decode> {
     let Some(k) = mtp else {
         if index_share.is_some() {
             bail!("--mtp-index-share applies with --mtp");
+        }
+        if draft_head.is_some() {
+            bail!("--mtp-draft-head applies with --mtp");
         }
         return Ok(Decode::Plain { reason: None });
     };
@@ -58,7 +62,16 @@ pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: Option<bool>, ple: P
     if ple == PleMode::Disk {
         return Ok(Decode::Plain { reason: Some("speculation is off because the PLE table is on disk (--ple disk): the verify rows' PLE rows are found on the GPU only when it is resident; decoding one token per step".into()) });
     }
-    Ok(Decode::Mtp { drafts: k, index_share: index_share.or(h.mtp_index_share).unwrap_or(true) })
+    Ok(Decode::Mtp { drafts: k, index_share: index_share.or(h.mtp_index_share).unwrap_or(true), draft_head: draft_head.unwrap_or(true) })
+}
+
+/// `plan` with the 4-bit copy of `lm_head` its MTP drafts score with, or `plan` as it was and why
+/// the model cannot have the copy: its drafts then score with the full head.
+pub fn with_draft_head(plan: Plan) -> (Plan, Option<String>) {
+    match plan.clone().with_draft_head(&[]) {
+        Ok(copied) => (copied, None),
+        Err(e) => (plan, Some(format!("MTP drafts score with the full lm_head: {e:#}"))),
+    }
 }
 
 /// What one batch of rounds left on the device (design D8): the result ring's slots in order
@@ -177,6 +190,8 @@ pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32,
 pub struct SpecReport {
     pub drafts: u32,
     pub index_share: bool,
+    /// Whether drafts were scored with the 4-bit copy of `lm_head` (else the full head).
+    pub draft_head: bool,
     pub temperature: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -206,11 +221,11 @@ impl SpecReport {
     /// The report of a run whose prefill gave `first` after `ttft_ms` (`mtp_prefill_ms` of it the
     /// MTP prefill's after prompt chunks) and whose rounds gave `outcome` in `decode_secs`.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(drafts: u32, index_share: bool, temperature: f32, seed: Option<u64>, prompt_tokens: usize, ttft_ms: f64,
+    pub fn new(drafts: u32, index_share: bool, draft_head: bool, temperature: f32, seed: Option<u64>, prompt_tokens: usize, ttft_ms: f64,
                mtp_prefill_ms: Option<f64>, first: u32, outcome: &Outcome, decode_secs: f64) -> Self {
         let rounds = outcome.rounds.max(1) as f64;
         Self {
-            drafts, index_share, temperature, seed, prompt_tokens, ttft_ms, mtp_prefill_ms,
+            drafts, index_share, draft_head, temperature, seed, prompt_tokens, ttft_ms, mtp_prefill_ms,
             decode_tokens: outcome.tokens.len(),
             decode_secs,
             decode_tok_s: if decode_secs > 0.0 { outcome.tokens.len() as f64 / decode_secs } else { 0.0 },

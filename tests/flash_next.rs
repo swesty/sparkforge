@@ -1369,6 +1369,59 @@ fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory()
     assert!(p.notes.iter().any(|n| n.contains("qsa_index_select needs 4295005204 B")), "{:#?}", p.notes);
 }
 
+/// The step pipe reads layer i's output where the next kernel wrote it. Only the layer before the PLE
+/// layer has no such place, wherever the checkpoint puts the PLE module.
+#[test]
+fn every_layer_boundary_of_a_decode_step_is_found_in_its_launches() {
+    use sparkforge::engine::{binding::Buffer, program::{DecodeProgram, Stage}, steps::{boundaries, Boundary}};
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    for ple in [1, 2] {
+        let program = DecodeProgram::build(&plan, ple).unwrap();
+        let mut bound = program.bind(&generated).unwrap();
+        let got = boundaries(&bound, 48).unwrap();
+        assert_eq!(got.len(), 49);
+        assert_eq!(got[0], Boundary::Stored(Buffer::Output(Stage::Embed, "wide")));
+        assert_eq!(got[48], Boundary::Stored(Buffer::Output(Stage::MixFinal, "wide")));
+        for layer in 1..48 {
+            let want = if layer == ple {
+                Boundary::Combined {
+                    state: Buffer::Output(Stage::MixMoe { layer: layer - 1 }, "wide"),
+                    block: Buffer::Output(Stage::Moe { layer: layer - 1 }, "block"),
+                    injection: Buffer::View(Stage::MixMoe { layer: layer - 1 }, "down", 640),
+                }
+            } else {
+                Boundary::Stored(Buffer::Output(Stage::MixAttention { layer }, "wide"))
+            };
+            assert_eq!(got[layer as usize], want, "PLE at layer {ple}, boundary {layer}");
+        }
+        // A step that never adds a layer's block has no boundary to give.
+        bound.launches.retain(|l| l.stage != Stage::MixAttention { layer: 9 });
+        assert!(boundaries(&bound, 48).unwrap_err().to_string().contains("layer 8's MoE block"));
+    }
+}
+
+/// The host's repeat of the hyper-connection update, against the scalar reference that the mixer
+/// kernels are verified with.
+#[test]
+fn the_combined_boundary_is_the_mixers_update() {
+    use sparkforge::{engine::steps::combine, reference::{bf2f, f2bf, Rng}};
+    let mut rng = Rng(1225);
+    let mut row = |n: usize, scale: f32| (0..n).map(|_| f2bf(scale * rng.unif())).collect::<Vec<u16>>();
+    let (state, block, injection) = (row(4 * 512, 3.0), row(512, 2.0), row(4, 9.0));
+    let got = combine(&state, &block, &injection).unwrap();
+    let mut off = 0;
+    for (i, &v) in got.iter().enumerate() {
+        let gate = 2.0 / (1.0 + (-f64::from(bf2f(injection[i / 512])) / 4.0).exp());
+        let want = sparkforge::hc::f2bf(f64::from(bf2f(state[i])) + gate * f64::from(bf2f(block[i % 512])));
+        // f32 and f64 can fall on two sides of a BF16 tie, one step apart.
+        off += usize::from(v != want);
+        assert!(v.abs_diff(want) <= 1, "value {i}: {v:#x}, {want:#x}");
+    }
+    assert!(off <= 2, "{off} of {} values differ", got.len());
+    assert!(combine(&state[1..], &block, &injection).is_err() && combine(&state, &block, &[]).is_err() && combine(&[], &[], &[0]).is_err());
+}
+
 #[test]
 fn flash_next_decode_program_orders_the_ple_boundary_and_accounts_for_each_stage() {
     use sparkforge::engine::program::{DecodeProgram, Stage};
@@ -1762,16 +1815,194 @@ fn flash_next_attention_reads_selected_fp8_rows_on_gb10() {
     let selected = stream.memcpy_stod(&selected).unwrap();
     let mut attention = stream.alloc_zeros::<u16>(q_heads * d).unwrap();
     let (attend, attend_cfg) = launch("qsa_sparse_attention");
-    unsafe {
-        stream.launch_builder(attend).arg(&queries).arg(&proj).arg(&selected).arg(&position)
-            .arg(&keys).arg(&values).arg(&mut attention).launch(attend_cfg)
-    }.unwrap();
+    // The tensor-core form (SHA-1315) also takes its split partials and counters.
+    let entry = generated.kernels.iter().find(|k| k.entry == "qsa_sparse_attention").unwrap();
+    let width = plan.qsa_indexer.as_ref().unwrap().width;
+    let part_bytes = codegen::qsa_tc_partial_bytes(1, spec.kv_heads, spec.heads, spec.head_dim, width) as usize;
+    let (mut partials, mut counter) = (stream.alloc_zeros::<u8>(part_bytes).unwrap(), stream.alloc_zeros::<u32>(kv_heads).unwrap());
+    let mut b = stream.launch_builder(attend);
+    b.arg(&queries).arg(&proj).arg(&selected).arg(&position).arg(&keys).arg(&values).arg(&mut attention);
+    if entry.args == codegen::QSA_TC_ARGS {
+        b.arg(&mut partials).arg(&mut counter);
+    }
+    unsafe { b.launch(attend_cfg) }.unwrap();
     let got = stream.memcpy_dtov(&attention).unwrap();
     for (head, row) in got.chunks_exact(d).enumerate() {
         // Equal selected scores give a mean of 4 or 6 by KV head. The zero gate halves it.
         assert_eq!(row[0], if head < q_heads / kv_heads { 0x4000 } else { 0x4040 });
         assert!(row[1..].iter().all(|&x| x == 0));
     }
+}
+
+#[test]
+fn the_tensor_core_attention_has_no_row_layout_without_an_output_gate() {
+    let mut plan = plan_of(&spec_of(&raw()).unwrap());
+    assert!(codegen::qsa_tc_row_strides(&plan).is_some());
+    plan.model.hybrid.as_mut().unwrap().qsa.output_gate = false;
+    assert_eq!(codegen::qsa_tc_row_strides(&plan), None, "the kernel reads a gate beside every query head");
+}
+
+/// The largest error of BF16 outputs `got` against `want`, scaled by the largest reference value as
+/// `verify` does. A non-finite output or reference value is an infinite error: `f64::max` would drop a NaN
+/// and let an all-NaN output pass (codex-review fp:32182aea8d51).
+fn scaled_error(got: &[u16], want: &[f64]) -> f64 {
+    let got: Vec<f64> = got.iter().map(|&g| f64::from(f32::from_bits(u32::from(g) << 16))).collect();
+    if got.len() != want.len() || !got.iter().chain(want).all(|x| x.is_finite()) {
+        return f64::INFINITY;
+    }
+    let amax = want.iter().fold(1e-30f64, |a, &w| a.max(w.abs()));
+    got.iter().zip(want).map(|(g, w)| (g - w).abs() / amax).fold(0.0, f64::max)
+}
+
+#[test]
+fn a_non_finite_attention_output_is_an_infinite_error() {
+    assert_eq!(scaled_error(&[0x3f80, 0x4000], &[1.0, 2.0]), 0.0);
+    assert_eq!(scaled_error(&[0x7fc0, 0x4000], &[1.0, 2.0]), f64::INFINITY); // BF16 NaN, the other output exact
+    assert_eq!(scaled_error(&[0x7f80, 0x4000], &[1.0, 2.0]), f64::INFINITY); // BF16 +inf
+    assert_eq!(scaled_error(&[0x3f80, 0x4000], &[f64::NAN, 2.0]), f64::INFINITY);
+}
+
+/// Flash Next with `heads` query heads over 2 KV heads (head_dim 256).
+#[cfg(feature = "cuda")]
+fn with_heads(heads: u32) -> Value {
+    let mut v = raw();
+    v["text_config"]["num_attention_heads"] = json!(heads);
+    v
+}
+
+/// `qsa_sparse_attention` on GB10 against `qsa::sparse_attention` (f64), scaled by the largest
+/// reference value as `verify` does, and the bytes past its split partials untouched.
+#[cfg(feature = "cuda")]
+fn tc_attention_error(spec: &ModelSpec, q: &[u16], projection: &[u16], selected: &[i32], pos: usize, keys: &[u8], values: &[u8]) -> f64 {
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+    use sparkforge::runtime::Engine;
+
+    let plan = plan_of(spec);
+    let generated = codegen::generate(&plan);
+    let k = generated.kernels.iter().find(|k| k.entry == "qsa_sparse_attention").unwrap();
+    assert_eq!(k.args, codegen::QSA_TC_ARGS, "{} heads over {}: not the tensor-core form", spec.heads, spec.kv_heads);
+    let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
+    let stream = engine.ctx().new_stream().unwrap();
+    let (h, kv, d) = (spec.heads as usize, spec.kv_heads as usize, spec.head_dim as usize);
+    let width = plan.qsa_indexer.as_ref().unwrap().width;
+    let part = codegen::qsa_tc_partial_bytes(1, spec.kv_heads, spec.heads, spec.head_dim, width) as usize;
+    const GUARD: usize = 1 << 16;
+    let mut partials = stream.memcpy_stod(&vec![0xa5u8; part + GUARD]).unwrap();
+    let mut counter = stream.alloc_zeros::<u32>(kv).unwrap();
+    let mut sel = selected.to_vec();
+    sel.resize(width as usize, -1);
+    let (dq, dp, ds) = (stream.memcpy_stod(q).unwrap(), stream.memcpy_stod(projection).unwrap(), stream.memcpy_stod(&sel).unwrap());
+    let (dpos, dk, dv) = (stream.memcpy_stod(&[pos as i32]).unwrap(), stream.memcpy_stod(keys).unwrap(), stream.memcpy_stod(values).unwrap());
+    let mut out = stream.alloc_zeros::<u16>(h * d).unwrap();
+    let cfg = LaunchConfig { grid_dim: (k.grid[0], k.grid[1], k.grid[2]), block_dim: (k.block, 1, 1), shared_mem_bytes: k.dyn_smem };
+    let mut b = stream.launch_builder(engine.func("qsa_sparse_attention").unwrap());
+    b.arg(&dq).arg(&dp).arg(&ds).arg(&dpos).arg(&dk).arg(&dv).arg(&mut out).arg(&mut partials).arg(&mut counter);
+    unsafe { b.launch(cfg) }.unwrap();
+    let after = stream.memcpy_dtov(&partials).unwrap();
+    assert!(after[part..].iter().all(|&x| x == 0xa5), "{} heads over {}: a store past the split partials", spec.heads, spec.kv_heads);
+    let got = stream.memcpy_dtov(&out).unwrap();
+    let want = sparkforge::qsa::sparse_attention(q, projection, &sel, pos, keys, values, h, kv, d);
+    let e = scaled_error(&got, &want);
+    eprintln!("tensor-core attention, {h} heads over {kv}: scaled error {e:.3e}");
+    e
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tensor_core_attention_matches_the_reference_for_every_group_size_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+    // Groups of 1, 4, 7 and 12 query heads per KV head: under 8 a group leaves m16 rows unused,
+    // and its partial stores must stop at the group (codex-review fp:a7b1f9d0e176).
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+    for heads in [2u32, 8, 14, 24] {
+        let spec = spec_of(&with_heads(heads)).unwrap();
+        let (h, kv, d) = (spec.heads as usize, spec.kv_heads as usize, spec.head_dim as usize);
+        let width = plan_of(&spec).qsa_indexer.as_ref().unwrap().width as usize;
+        let positions = width + 64;
+        let mut small = |n: usize| -> Vec<u8> {
+            (0..n).map(|_| loop { let b = next() as u8; if sparkforge::fp4::e4m3(b).abs() <= 2.0 { break b; } }).collect()
+        };
+        let (keys, values) = (small(positions * kv * d), small(positions * kv * d));
+        let mut bf16 = |n: usize| -> Vec<u16> { (0..n).map(|_| ((((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0).to_bits() >> 16) as u16).collect() };
+        let (q, projection) = (bf16(h * d), bf16((2 * h + 2 * kv) * d));
+        let mut order: Vec<i32> = (0..positions as i32).collect();
+        for i in (1..order.len()).rev() { order.swap(i, (next() % (i as u64 + 1)) as usize); }
+        let e = tc_attention_error(&spec, &q, &projection, &order[..width], positions - 1, &keys, &values);
+        assert!(e <= 1.0 / 64.0, "{heads} heads over {kv}: error {e:.2e}");
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tensor_core_attention_keeps_near_equal_weights_apart_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+    // Two live keys whose scores differ by 3/16384: their weights differ by 1.8e-4, which one FP16
+    // rounding of P erases (both 1), cancelling values of +256 and -256 to 0 where the reference
+    // is 0.023 after the gate (codex-review fp:6cbc381fe6e3).
+    let spec = spec_of(&raw()).unwrap();
+    let (h, kv, d) = (spec.heads as usize, spec.kv_heads as usize, spec.head_dim as usize);
+    let mut q = vec![0u16; h * d];
+    q[0] = 0x3e40; // 0.1875, head 0, dimension 0
+    let projection = vec![0x4080u16; (2 * h + 2 * kv) * d]; // every gate 4
+    let (mut keys, mut values) = (vec![0u8; 2 * kv * d], vec![0u8; 2 * kv * d]);
+    keys[0] = 0x08; // E4M3 2^-6 at position 0, KV head 0, dimension 0
+    assert_eq!(sparkforge::fp4::e4m3(0x08), 0.015625);
+    assert_eq!((sparkforge::fp4::e4m3(0x78), sparkforge::fp4::e4m3(0xf8)), (256.0, -256.0));
+    values[..d].fill(0x78);
+    values[kv * d..kv * d + d].fill(0xf8);
+    let e = tc_attention_error(&spec, &q, &projection, &[0, 1], 1, &keys, &values);
+    assert!(e <= 1.0 / 64.0, "error {e:.2e}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tensor_core_attention_keeps_close_scores_apart_at_an_offset_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+    // Scaled scores 16 + 2^-19 and 16 for head 0: scaling each by log2(e) before subtracting rounds
+    // their difference to one FP32 spacing near 23 instead of 1.44 of them. Values +256 and -256
+    // cancel to about 1.22e-4 after the gate (codex-review fp:60e653854f41).
+    let spec = spec_of(&raw()).unwrap();
+    let (h, kv, d) = (spec.heads as usize, spec.kv_heads as usize, spec.head_dim as usize);
+    let mut q = vec![0u16; h * d];
+    q[0] = 0x3f80; // 1
+    q[1] = 0x3b00; // 2^-9
+    let projection = vec![0u16; (2 * h + 2 * kv) * d]; // every gate 0
+    let (mut keys, mut values) = (vec![0u8; 2 * kv * d], vec![0u8; 2 * kv * d]);
+    keys[0] = 0x78; // 256 at position 0, dimension 0
+    keys[1] = 0x08; // 2^-6 at position 0, dimension 1
+    keys[kv * d] = 0x78; // 256 at position 1, dimension 0
+    values[..d].fill(0x78);
+    values[kv * d..kv * d + d].fill(0xf8);
+    let e = tc_attention_error(&spec, &q, &projection, &[0, 1], 1, &keys, &values);
+    assert!(e <= 1.0 / 64.0, "error {e:.2e}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tensor_core_attention_keeps_a_weight_below_the_fp16_subnormals_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+    // Scaled scores 18 and 0: the smaller weight, e^-18 = 1.5e-8, is under half FP16's smallest
+    // subnormal and rounds to zero in both parts of P, though it carries the only nonzero value (256).
+    // The reference is about 1.95e-6 after the gate (codex-review fp:22ce3fcdc334).
+    let spec = spec_of(&raw()).unwrap();
+    let (h, kv, d) = (spec.heads as usize, spec.kv_heads as usize, spec.head_dim as usize);
+    let q = vec![0x3f80u16; h * d]; // every query component 1
+    let projection = vec![0u16; (2 * h + 2 * kv) * d]; // every gate 0
+    assert_eq!(sparkforge::fp4::e4m3(0x39), 1.125);
+    let (mut keys, mut values) = (vec![0u8; 2 * kv * d], vec![0u8; 2 * kv * d]);
+    keys[..kv * d].fill(0x39); // position 0: every key component 1.125, value 0
+    values[kv * d..].fill(0x78); // position 1: key 0, every value 256
+    let e = tc_attention_error(&spec, &q, &projection, &[0, 1], 1, &keys, &values);
+    assert!(e <= 1.0 / 64.0, "error {e:.2e}");
 }
 
 /// Kernels that load or prefetch weights before their wait, so the loads overlap the previous

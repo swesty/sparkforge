@@ -1,7 +1,8 @@
 """The reference's noise floor: how far two runs of the same reference drift apart when they differ
-only in kernel rounding. The correctness gate's limits are multiples of it ("Correctness is gated
-before speed is claimed", add-inference-engine: every metric at most 1.5 times its floor, top-1
-agreement at least a minimum), so a model with no measured floor can't be judged.
+only in kernel rounding. The correctness gate takes its limits from it ("Correctness is gated before
+speed is claimed", add-inference-engine: errors and top-1 disagreement at most 1.5 times the
+floor's, mean log-likelihood within 3 standard errors of its noise), so a model with no measured
+floor can't be judged.
 
 The metrics are the gate's (add-inference-engine task 2.3): per-layer error, teacher-forced top-1
 agreement, mean and p99 absolute logprob difference at the target tokens, and the mean

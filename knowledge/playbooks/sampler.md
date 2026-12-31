@@ -162,7 +162,9 @@ M = 5 pass. Per speculative step the sampler then runs:
   probes:runs/2026-12-29-SHA-775-tbt-mtp4-p0 to -p7, sparkforge `510ed78`, spark-5). With the default chunked ingest:
   0.793, 0.584, 0.401, 0.290 and 3.061 per round (measured: probes:runs/2026-12-28-SHA-775-mtp4-p0 to -p7, `410a89b`).
   Both are within 0.02 per position of vLLM's numbers above, so the drafts' kernels and formats cost no measurable
-  acceptance on this suite.
+  acceptance on this suite. Scored with the 4-bit copy of `lm_head`, the drafts do as well: 0.762, 0.563, 0.404 and 0.281, 3.010 a round, against
+  0.758, 0.559, 0.408 and 0.279, 3.004 a round, with the full head in the same session (measured: probes:runs/2026-12-30-SHA-1484-tbt-on-p0
+  to -p7 and -tbt-off-p0 to -p7, sparkforge `55547ff`).
 - **Greedy parity holds, given an ingest that repeats.** With `--token-by-token`, plain decode, `--mtp 4` and
   `--mtp 4 --mtp-index-share off` emit identical ids on all 8 prompts (measured: the tbt runs above, plus
   `tbt-plain-p*` and `tbt-mtp4-noshare-p*`), and `--temperature 0.7 --seed 7` twice gives identical ids
@@ -173,8 +175,8 @@ M = 5 pass. Per speculative step the sampler then runs:
 - **The sampler's share of a round.** In the round trace, `argmax_rows` (5 launches a round) and `accept_greedy` took
   0.31 and 0.04 ms of a 73.3 ms round, 0.5% together (measured share, PDL overlap removed: probes:SHA-775-mtp/
   round-shares.txt from runs/2026-12-28-SHA-775-round-nsys; that run says `cpu_shared: yes` from nsys itself, so the
-  shares are for planning). The sampler is not where an MTP round's time goes; the four draft `lm_head` reads are, 22%
-  of the round (SHA-781).
+  shares are for planning). The sampler is not where an MTP round's time goes; the four draft `lm_head` reads were, 22%
+  of the round (10% on the 4-bit copy, SHA-1484).
 
 Decision experiment for the MTP sampler (SHA-775): a 5-row kernel returning max, lowest id and log-sum-exp per row,
 timed in `verify --bench` against `argmax_advance` at M = 1 in the same session; done when it costs no more than one

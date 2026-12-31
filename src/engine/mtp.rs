@@ -309,7 +309,7 @@ impl DecodeProgram<'_> {
         let attention = if share { "qsa_sparse_attention_shared" } else { "qsa_sparse_attention" };
         let selected = |i| if share { out(Qsa, "shared_selected") } else { row_view(Qsa, "selected", rb.selected, i) };
         for i in 0..rows {
-            b.add(st(Qsa), attention, &[
+            b.add_qsa_attention(st(Qsa), attention, &[
                 ("q", row_view(Qsa, "queries", rb.queries, i)),
                 ("projection", projection(i)),
                 ("selected", selected(i)),
@@ -394,9 +394,10 @@ impl DecodeProgram<'_> {
         Ok(b.bound)
     }
 
-    /// The draft's head alone: the target's `lm_head` over the one-row MTP output
-    /// (`Output(Mtp { MixFinal, 1 }, "mixed")`) and its argmax into `token_out`. The round runs it
-    /// for draft 1 on the catch-up's row j, which `state_select` copies there (design D1).
+    /// The draft's head alone: the head drafts are scored with ([`Self::add_mtp_head`]) over the
+    /// one-row MTP output (`Output(Mtp { MixFinal, 1 }, "mixed")`) and its argmax into `token_out`.
+    /// The round runs it for draft 1 on the catch-up's row j, which `state_select` copies there
+    /// (design D1).
     pub fn bind_mtp_head<'a>(&self, generated: &'a Generated, token_out: Buffer) -> Result<BoundDecode<'a>> {
         self.plan.mtp.as_ref().context("the plan has no MTP layer (--mtp)")?;
         let mut b = Binder::new(generated, self.plan.target.arch)?;
@@ -404,13 +405,32 @@ impl DecodeProgram<'_> {
         Ok(b.bound)
     }
 
+    /// The head a draft is scored with, and its argmax: the 4-bit copy of `lm_head` when the plan has
+    /// one (`Plan::with_draft_head`), else the kernel plain steps use. The verify pass scores every
+    /// draft with the full head either way, so the copy can change which drafts are accepted, never
+    /// an emitted token.
     fn add_mtp_head(&self, b: &mut Binder<'_>, token_out: Buffer) -> Result<()> {
-        use Buffer::{Output, Packed, Weight};
+        use Buffer::{Null, Output, Packed, Scratch, Weight};
         let plan = self.plan;
         let st = |part| Stage::Mtp { part, rows: 1 };
         let x = Output(st(MtpPart::MixFinal), "mixed");
         let logits = Output(st(MtpPart::Head), "logits");
-        if plan.gemv.iter().any(|g| g.linear == "lm_head" && g.bf12) {
+        if let Some(g) = plan.draft_head() {
+            // A dense matrix reads no expert ids, and one split no sums or counters; the last of several
+            // splits resets the counter it finds full, which the arena starts at zero.
+            let split = g.fp4.as_ref().context("the 4-bit draft head is not an NVFP4 GEMV")?.splits > 1;
+            let scratch = |name| if split { Scratch(name) } else { Null };
+            b.add(st(MtpPart::Head), "gemv_lm_head_draft", &[
+                ("W", Packed(st(MtpPart::Head), "lm_head.weight.nvfp4")),
+                ("SF", Packed(st(MtpPart::Head), "lm_head.weight.nvfp4_scale")),
+                ("gscale", Packed(st(MtpPart::Head), "lm_head.weight.nvfp4_gscale")),
+                ("experts", Null),
+                ("x", x),
+                ("y", logits),
+                ("partial", scratch("lm_head_draft_partials")),
+                ("count", scratch("lm_head_draft_counters")),
+            ])?;
+        } else if plan.gemv.iter().any(|g| g.linear == "lm_head" && g.bf12) {
             b.add(st(MtpPart::Head), "gemv_lm_head", &[
                 ("P", Packed(st(MtpPart::Head), "lm_head.weight.bf12")),
                 ("table", Packed(st(MtpPart::Head), "lm_head.weight.bf12_table")),
@@ -485,6 +505,10 @@ impl DecodeProgram<'_> {
                 }
             }
             Scratch("router_logits") => r * u(router.experts) * 4,
+            Scratch(name @ ("lm_head_draft_partials" | "lm_head_draft_counters")) => {
+                let f = p.draft_head().and_then(|g| g.fp4.as_ref()).context("the plan has no 4-bit draft head")?;
+                u128::from(if name == "lm_head_draft_partials" { f.workspace_bytes } else { f.counter_bytes })
+            }
             Scratch(name @ ("moe_gate_up_partials" | "moe_gate_up_counters" | "moe_down_partials" | "moe_down_counters")) => {
                 let (gu, gc, dw, dc) = match (rows, width) {
                     (1, _) => (mixed.gu_workspace_bytes, mixed.gu_counter_bytes, mixed.dn_workspace_bytes, mixed.dn_counter_bytes),
