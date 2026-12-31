@@ -46,10 +46,10 @@ impl DecodeMemory {
         checkpoint: &Checkpoint,
         mode: PleMode,
         capacity: u32,
-        state_slots: u32,
+        history_slots: u32,
         chunk: Option<ChunkPlan>,
     ) -> Result<Self> {
-        let arena = program.arena(bound, capacity, state_slots)?;
+        let arena = program.arena(bound, capacity, history_slots)?;
         let weights = load_plan::plan(checkpoint, &program.plan.model, mode)?;
         let args = bound
             .launches
@@ -105,7 +105,7 @@ impl DecodeMemory {
     /// Memory for speculative decode with `drafts` drafts a round (task 2.2; spec weight-loading):
     /// `bound` is [`DecodeProgram::bind_speculation`], so the arena holds the MTP layer's KV and indexer
     /// caches and its widened norms (D11). The PLE table is resident (D5); the arena has
-    /// `drafts + 2` recurrent state slots (slot 0 and one per verify row, D3) and every cache and
+    /// `drafts + 2` conv history slots per GDN layer (slot 0 and one per verify row, D3) and every cache and
     /// ring `drafts + 1` provisional positions past `capacity` (parent design decision 8). The
     /// weights are the plain decode load's, plus the 4-bit copy of `lm_head` when the plan has one
     /// for its drafts (`Plan::with_draft_head`); without the copy the bytes loaded are the same with

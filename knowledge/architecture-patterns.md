@@ -39,7 +39,7 @@ were read through public mirrors, named in the table.
 | model | config opened | date | `gaps` verdict |
 |---|---|---|---|
 | Inkling 2 Mini | `configs/inkling-2-mini.json`; `thinkingmachines/Inkling-2-Mini` (byte-identical, SHA-256 `a7a34960…`), plus its `hf_quant_config.json` and safetensors header | released 2026-11-20 (model card) | parses; 28 records, 27 blocking (listed below) |
-| Qwen3.8 Flash Next NVFP4 | `configs/qwen3.8-flash-next-nvfp4.json` | in repo | supported family; 7 unread (`hidden_act`, `mamba_ssm_dtype`, `mtp.*`, `mtp_use_dedicated_embeddings`), `vision_config` out of scope |
+| Qwen3.8 Flash Next NVFP4 | `configs/qwen3.8-flash-next-nvfp4.json` | in repo | supported family; `vision_config` out of scope. The 7 unread keys of 2026-12-02 (`hidden_act`, `mamba_ssm_dtype`, `mtp.*`, `mtp_use_dedicated_embeddings`) are read and checked since SHA-946 |
 | Qwen3-30B-A3B | `configs/qwen3-30b-a3b.json` | in repo | supported; one flagged record (`qk_norm`) |
 | Llama 3.1 8B | `configs/llama-3.1-8b.json` | in repo | no gaps |
 | Gemma 2 9B | `unsloth/gemma-2-9b-it` (mirror of gated `google/gemma-2-9b-it`) | paper 2024-07-31 (arXiv 2408.00118) | parses; unknown family, 10 unread (two are mirror metadata) incl. both softcaps and `sliding_window` |

@@ -103,11 +103,28 @@ struct RawHybrid {
     // (vLLM's `index_share_for_mtp_iteration`). When absent, vLLM's `Qwen4ExpTextConfig` defaults
     // it to true; `speculation::choose` applies that default (design D6).
     index_share_for_mtp_iteration: Option<bool>,
+    // Keys with one implemented value, each checked by `hybrid_errors` from the raw body: kept here
+    // so their types are checked and the gap report's unread-key walk counts them as read.
+    #[allow(dead_code)]
+    hidden_act: Option<String>,
+    #[allow(dead_code)]
+    mamba_ssm_dtype: Option<String>,
+    #[allow(dead_code)]
+    mtp_use_dedicated_embeddings: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawMtp {
     num_hidden_layers: Option<u32>,
+    // Checked by `hybrid_errors` from the raw body, as `RawHybrid`'s single-value keys.
+    #[allow(dead_code)]
+    hybrid: Option<bool>,
+    #[allow(dead_code)]
+    layer_types: Option<Vec<String>>,
+    #[allow(dead_code)]
+    mtp_use_hidden_state_from_layer: Option<serde_json::Value>,
+    #[allow(dead_code)]
+    rope_theta: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -806,12 +823,66 @@ pub(crate) fn hybrid_errors(body: &serde_json::Value, layers: Option<u32>, head_
         let path = if flat_mtp.is_some() { "mtp_num_hidden_layers" } else { "mtp.num_hidden_layers" };
         e.push(path, format!("{mtp_layers} MTP layers: at most one MTP layer is planned so far"));
     }
+    single_value_errors(&mut e, mtp_layers);
     for f in ["linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
         "indexer_n_heads", "indexer_head_dim", "indexer_kv_heads", "indexer_compress_ratio", "indexer_budget", "hc_count", "hc_lowrank"]
     {
         e.dim(f);
     }
     e.out
+}
+
+/// The keys with one implemented value (SHA-946). Each accepts the value the kernels implement,
+/// and absence only where the absent default is that value; any other value is an error naming
+/// the key and the value.
+fn single_value_errors(e: &mut HybridErrors, mtp_layers: u32) {
+    // The routed and shared experts' gate is SiLU (`silu_mul_bf16`, `SILU_MUL` in codegen). The
+    // Gated DeltaNet output gate is `output_gate_type`'s, not this key's. Absent, `qwen4_exp`
+    // defaults it to "silu" (mlx-vlm 0.7.9 `ModelArgs`).
+    if let Some(act) = e.opt::<String>("hidden_act").filter(|a| a != "silu") {
+        e.push("hidden_act", format!("hidden_act {act:?} is not supported (silu)"));
+    }
+    // The Gated DeltaNet recurrent state is FP32 (`gdn_recurrence`). vLLM sizes its state cache
+    // from this key; absent, the cache keeps the model dtype (BF16), so absence is refused too.
+    if let Some(d) = e.need::<String>("mamba_ssm_dtype").filter(|d| d != "float32") {
+        e.push("mamba_ssm_dtype", format!("mamba_ssm_dtype {d:?} is not supported: the Gated DeltaNet state is float32"));
+    }
+    // The MTP layer reads the model's own `embed_tokens` (`mtp_input_norm`); there is no MTP table.
+    if e.opt::<bool>("mtp_use_dedicated_embeddings") == Some(true) {
+        e.push("mtp_use_dedicated_embeddings", "mtp_use_dedicated_embeddings true is not supported: \
+            the MTP layer reads the model's embed_tokens".into());
+    }
+    // The MTP layer is built as the shipped checkpoint's: a HyperConnection layer over the
+    // residual streams with sparse full attention and an MoE, one per `mtp.num_hidden_layers`.
+    if e.opt::<bool>("mtp.hybrid") == Some(false) {
+        e.push("mtp.hybrid", "mtp.hybrid false is not supported: the MTP layer is built as the hybrid one (true)".into());
+    }
+    if let Some(t) = e.opt::<Vec<String>>("mtp.layer_types") {
+        if t.len() != mtp_layers as usize || t.iter().any(|k| k != "full_attention") {
+            e.push("mtp.layer_types", format!(
+                "mtp.layer_types {t:?} is not supported: each of the {mtp_layers} MTP layer(s) is a full_attention (sparse attention) layer"));
+        }
+    }
+    // The MTP layer takes the last layer's residual streams (`MixFinal`'s output), which is what
+    // null asks for; another layer's hidden state is not wired.
+    if let Some(l) = e.get("mtp.mtp_use_hidden_state_from_layer") {
+        e.push("mtp.mtp_use_hidden_state_from_layer", format!(
+            "mtp.mtp_use_hidden_state_from_layer {l} is not supported: the MTP layer takes the last layer's hidden state (null)"));
+    }
+    // The MTP layer's attention runs the model's one `qsa_qk_norm_rope_kv_append`, whose
+    // frequencies come from the model's rope_theta.
+    let main = main_rope_theta(e.body);
+    if let Some(t) = e.opt::<f64>("mtp.rope_theta").filter(|&t| t != main) {
+        e.push("mtp.rope_theta", format!("mtp.rope_theta {t} is not supported: the MTP layer rotates with the model's rope_theta {main}"));
+    }
+}
+
+/// The model's RoPE base as `ModelSpec` resolves it: the top level, else `rope_parameters`, else
+/// 10,000.
+fn main_rope_theta(body: &serde_json::Value) -> f64 {
+    body.get("rope_theta").and_then(|x| x.as_f64())
+        .or_else(|| body.get("rope_parameters").and_then(|p| p.get("rope_theta")).and_then(|x| x.as_f64()))
+        .unwrap_or(10_000.0)
 }
 
 /// A required dimension: present and positive (zero would divide by zero or underflow later).

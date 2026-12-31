@@ -1533,7 +1533,7 @@ fn flash_next_arena_covers_launch_views_context_and_recurrent_snapshots() {
     }
     assert_eq!(bytes(Buffer::Layer(3, "qsa_k")), 4096 * 512);
     assert_eq!(bytes(Buffer::Layer(3, "qsa_compressed_keys")), 1024 * 128 * 2);
-    assert_eq!(bytes(Buffer::Layer(0, "gdn_state")), 5 * 48 * 128 * 128 * 4);
+    assert_eq!(bytes(Buffer::Layer(0, "gdn_state")), 48 * 128 * 128 * 4);
     assert_eq!(bytes(Buffer::View(Stage::Qsa { layer: 3 }, "projection", 26_624)), 5 * 128 * 2);
     assert_eq!(bytes(Buffer::View(Stage::MixAttention { layer: 0 }, "down", 640)), 8);
     let a = arena.range(Buffer::Layer(0, "gdn_state")).unwrap();
