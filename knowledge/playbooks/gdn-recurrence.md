@@ -192,7 +192,11 @@ allows** (measured: three runs of `6c99537` with different seeds, probes:runs/20
 36-layer figure is one layer's time times 36, not a trace of a prefill). vLLM's GDN core takes 308 ms for the 36 layers on GB10
 (measured: lab:REPORT.md §13.8); whether that row covers the same steps was not checked.
 
-**Floor.** A layer reads 540 MB of input rows, writes 201 MB of output, and moves its 3.15 MB state once each way: 748 MB, 2.85 ms at
+**MXFP8 output (SHA-1457).** A prompt chunk runs `gdn_prefill_mx8`, which writes the MXFP8 rows that `gemm_gdn_out_proj` reads. It takes
+3.49 ms against 3.48 for the BF16 form, which also needed a 1.30 ms quantizer after it: 46 ms less over 36 layers (measured: medians of 3,
+probes:runs/2026-12-31-SHA-1457-r1-* to `-r3-*`). See [prefill-gemm.md](prefill-gemm.md), "sparkforge MXFP8".
+
+**Floor.** With BF16 output, a layer reads 540 MB of input rows, writes 201 MB of output, and moves its 3.15 MB state once each way: 748 MB, 2.85 ms at
 262.6 GB/s (arithmetic).
 
 **How it works** (code: `GDN_PREFILL` in `src/codegen.rs`). The input is the raw output of `gemm_gdn_in_proj`. One CTA per value head walks

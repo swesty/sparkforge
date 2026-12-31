@@ -12,7 +12,8 @@ See proposal.md for the motivation. The prototypes, their byte checks and their 
 | `qsa_prefill_attention`, its MXFP8 form | 166, 168 | 0, 0 | 2 |
 | the two MoE quantizers, the merged one | 37, 40 | 0, 0 | 6 |
 
-Those are nvcc's numbers. sparkforge compiles with NVRTC, so they are read again from the loaded kernels.
+Those are nvcc's numbers. sparkforge compiles with NVRTC, whose loaded kernels take the same registers and blocks per SM, except 168 registers
+for `qsa_prefill_attention`, 36 for `quant_fp4_rows`, and 32 B of local memory in both `gdn_prefill` forms (`mutants.txt`).
 
 ## Goals / Non-Goals
 
@@ -49,11 +50,10 @@ whole step wherever a value lies near a threshold, and could not see a wrong sca
 
 ## Risks / Trade-offs
 
-- [The mixer's form uses all 128 registers that two blocks per SM allow, and NVRTC may allocate more than nvcc] → The registers
-  of the loaded kernel are read on spark-5. If it needs more, one block runs per SM, and the paired timing shows whether the
-  fold still pays.
-- [A stage saves less inside a prompt than alone, because its rows are still in L2 there] → Time to first token is compared
-  in one session. A fold that is not faster by more than the spread between runs does not ship.
+- [The mixer's form uses all 128 registers that two blocks per SM allow, and NVRTC may allocate more than nvcc] → Measured:
+  the loaded kernel takes 128 registers and no local memory, and two blocks fit. An edit that adds a register would halve that.
+- [A stage saves less inside a prompt than alone, because its rows are still in L2 there] → Measured in
+  one session: 2,629 ms to the first token against 2,730 and 2,729 on `main`. Alone, the savings add up to about 108 ms.
 - [Another branch edits the same kernels (SHA-1433, SHA-1466, SHA-1315)] → Whichever lands second merges `main` and
   regenerates the digests. The BF16 forms stay for callers that need them.
 

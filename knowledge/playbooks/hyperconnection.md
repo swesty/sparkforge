@@ -214,6 +214,9 @@ the 28 µs unpack is a known cost of the 12-bit weights.
 | `hc_prefill_up` | 2.18 ms | 2.22 ms |
 | one mixer | 8.38 ms | 8.69 ms |
 
+- **MXFP8 output (SHA-1457).** The attention mixer's `up` now writes its rows in the MXFP8 that the next GEMM reads (`hc_prefill_up_mx8`):
+  2.06 ms against 2.25 for the BF16 form, which also needed a 0.52 ms quantizer after it (measured: medians of 3,
+  probes:runs/2026-12-31-SHA-1457-r1-* to `-r3-*`). It writes 1.03 bytes a value instead of 2. Table and registers: [prefill-gemm.md](prefill-gemm.md), "sparkforge MXFP8".
 - **Floor.** This three-pass design moves about 93 KB a token, 5.80 ms a mixer and 0.56 s over 96 at 262.6 GB/s
   (arithmetic). SHA-1360's 0.31 s floor assumed `up` finds the streams in L2; it does not.
 - **The kernels wait for DRAM.** In the prototype, skipping the matrix products saves nothing, and serving the streams from
