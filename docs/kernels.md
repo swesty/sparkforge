@@ -453,7 +453,9 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`), rounding at each add (SHA-1477, `1f3d365`).
   At 100, 1,024 and 4,096 tokens, in 3 processes, all 81 repeats differed from their process's first run with atomic adds, and none of 81 with
   `Combine::Ordered`, which changes nothing else in the chunk. In all 36 atomic repeats that were read layer by layer the first difference was
-  layer 0's MoE output, on equal inputs (sparkforge-probes `SHA-1477-fixed-order-down/repeats.txt`; the test is
+  layer 0's MoE output, on equal inputs. The real checkpoint does the same at 100, 1,024 and 16,384 tokens (`60dba44`): 27 of 27 repeats differ with
+  atomics, 0 of 27 with a fixed order (`repeats-checkpoint.txt`, in the same directory). The small model's runs are in sparkforge-probes
+  `SHA-1477-fixed-order-down/repeats.txt` (the test is
   `a_chunk_repeats_exactly_if_the_experts_rows_are_added_in_a_fixed_order`). `ChunkRunner::set_combine` picks the order; `generate` always uses atomics.
 
 - `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
