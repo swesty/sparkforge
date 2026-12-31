@@ -194,8 +194,9 @@ fn model_cu(g: &codegen::Generated) -> &str {
 #[test]
 fn the_dense_models_source_and_cache_key_are_unchanged() {
     // `bf12_storage` pins Llama's key from before this change; Qwen3-30B-A3B (dense attention, MoE)
-    // is pinned here at its value before the GEMM template gained an output type.
-    for (config, key) in [("configs/llama-3.1-8b.json", "372eee9e207d8b39"), ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be")] {
+    // is pinned here at its value before the GEMM template gained an output type,
+    // apart from SHA-1466's plain step inputs in both.
+    for (config, key) in [("configs/llama-3.1-8b.json", "49adf2582b2c7199"), ("configs/qwen3-30b-a3b.json", "9a523785302552ea")] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
         let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
         assert!(p.moe_layer_prefill.is_none(), "{config}");

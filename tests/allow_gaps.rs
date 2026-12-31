@@ -647,7 +647,13 @@ fn a_quantization_with_unknown_vector_coverage_marks_the_short_convolution_and_n
     for k in names {
         assert!(j["rows"].as_array().unwrap().iter().any(|r| r["kernel"] == k && r["stand_in"] == json!(true) && r["passed"] == json!(true)), "{k}");
     }
-    assert_eq!(report.verified, 0);
+    // Only kernels that read no weight count as verified: the quantization's stand-ins cover every
+    // other row. (Before SHA-946, Flash Next's unread keys kept these out of `verified` too.)
+    let verified: Vec<&str> = rows.iter().filter(|r| !stand_ins.row(r)).map(|r| r.kernel.as_str()).collect();
+    assert!(verified.iter().all(|k| facets(k).is_none_or(|f| matches!(f.weights, Weights::None))), "{verified:?}");
+    assert_eq!(report.verified, verified.len());
+    assert_eq!(verified, ["argmax_advance", "sample_temperature_partials", "sample_temperature_advance", "qsa_sparse_attention",
+        "qsa_index_select", "moe_prefill_combine", "attn_decode (split+combine)"]);
 
     // The GDN gate, short-convolution and gated-norm kernels are only planned here (the plan has no
     // GDN layout without the checkpoint's mixed-precision map), so they have no row; the rule still
