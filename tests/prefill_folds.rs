@@ -31,34 +31,60 @@ fn lines<'a>(src: &'a str, name: &str) -> Vec<&'a str> {
     codegen::kernel_body(src, name).unwrap().lines().map(|l| l.split("//").next().unwrap().trim()).filter(|l| !l.is_empty()).collect()
 }
 
-/// The lines of `a` that are not in its longest common subsequence with `b`.
-fn replaced<'a>(a: &[&'a str], b: &[&str]) -> Vec<&'a str> {
-    let mut common = vec![vec![0; b.len() + 1]; a.len() + 1];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            common[i][j] = if a[i] == b[j] { 1 + common[i + 1][j + 1] } else { common[i + 1][j].max(common[i][j + 1]) };
-        }
+/// Where an MXFP8 form may differ from its BF16 form: `(first, old, new)` says that `old` lines of the BF16 form, from
+/// the one place where `first` stands, are `new` lines of the MXFP8 one.
+type Region = (&'static str, usize, usize);
+
+/// The regions of each of [`FORMS`]: the last step, which stores the output. The mixer's also gates the streams there, in
+/// another order of rows and clamped to the chunk. The attention's has the output's offset, which its BF16 form takes
+/// earlier, and what lets every lane reach the store.
+const REGIONS: [&[Region]; 3] = [
+    &[("const int t = blk * C + tk, col = ", 2, 10)],
+    &[("#pragma unroll\nfor (int q = 0; q < Q; ++q)\n#pragma unroll\nfor (int e = 0; e < 2; ++e) {\nconst int r = ", 2, 2), ("const int r = mt * 16 + (lane >> 2) + e * 8, h = ", 2, 5),
+        ("const unsigned c = reinterpret_cast<const unsigned*>(state + ", 1, 1), ("const float f = factors[", 2, 2), ("unsigned packed;", 4, 11)],
+    &[("const size_t o = ", 1, 0), ("if (!live) return;", 1, 3), ("*(unsigned*)(out + o", 3, 15)],
+];
+
+/// Fails unless `b` is `a` with only `regions` changed, in order: each has its number of lines, and every line before,
+/// between and after them is the same.
+fn same_outside(a: &[&str], b: &[&str], regions: &[Region]) -> Result<(), String> {
+    let (mut i, mut j) = (0, 0);
+    let same = |a: &[&str], b: &[&str]| if a == b { Ok(()) } else { Err(format!("{a:#?} became {b:#?}")) };
+    for &(first, old, new) in regions {
+        let places: Vec<usize> = (0..a.len()).filter(|&p| a[p..].join("\n").starts_with(first)).collect();
+        let &[at] = &places[..] else { return Err(format!("{} places hold {first}", places.len())) };
+        let n = at.checked_sub(i).ok_or(format!("{first} is out of order"))?;
+        same(&a[i..at], b.get(j..j + n).ok_or("the MXFP8 form ends early")?)?;
+        (i, j) = (at + old, j + n + new);
     }
-    let (mut j, mut out) = (0, vec![]);
-    for (i, line) in a.iter().enumerate() {
-        if common[i][j] == common[i + 1][j] {
-            out.push(*line);
-        } else {
-            j += (j..b.len()).position(|j| b[j] == *line).unwrap() + 1;
-        }
-    }
-    out
+    same(&a[i..], b.get(j..).ok_or("the MXFP8 form ends early")?)
 }
 
-/// An MXFP8 form keeps every line of its BF16 form but the few of its last step, which stores the output (the mixer's
-/// also gates the streams there, in another order of rows), and only the MXFP8 form calls the quantizer.
+/// An MXFP8 form is its BF16 form but for the last step, and only the MXFP8 form calls the quantizer.
 #[test]
-fn an_mxfp8_form_replaces_only_the_lines_of_the_last_step() {
+fn an_mxfp8_form_changes_only_the_last_step() {
     let src = source();
-    for ((bf16, mx8), most) in FORMS.into_iter().zip([2, 11, 3]) {
+    for ((bf16, mx8), regions) in FORMS.into_iter().zip(REGIONS) {
         let (a, b) = (lines(&src, bf16), lines(&src, mx8));
-        let (stored, quantized) = (replaced(&a, &b), replaced(&b, &a));
-        assert_eq!(stored.len(), most, "{mx8} replaces {stored:#?}");
-        assert!(!a.iter().any(|l| l.contains("mx8_quant8")) && quantized.iter().any(|l| l.contains("mx8_quant8")), "{mx8} does not quantize where {bf16} stores");
+        same_outside(&a, &b, regions).unwrap_or_else(|e| panic!("{mx8}: {e}"));
+        let quantizes = |l: &[&str]| l.iter().any(|l| l.contains("mx8_quant8"));
+        assert!(!quantizes(&a) && quantizes(&b), "{mx8} does not quantize where {bf16} stores");
+    }
+}
+
+/// The comparison refuses a line added anywhere to an MXFP8 form, and a changed one everywhere but in the last step.
+#[test]
+fn an_instruction_outside_the_last_step_is_refused() {
+    const EXTRA: &str = "if (tokens == 7) return;";
+    let src = source();
+    for ((bf16, mx8), regions) in FORMS.into_iter().zip(REGIONS) {
+        let (a, b) = (lines(&src, bf16), lines(&src, mx8));
+        for at in 0..=b.len() {
+            let mut c = b.clone();
+            c.insert(at, EXTRA);
+            assert!(same_outside(&a, &c, regions).is_err(), "{mx8}: a line added at {at} passes");
+        }
+        let passes = (0..b.len()).filter(|&at| { let mut c = b.clone(); c[at] = EXTRA; same_outside(&a, &c, regions).is_ok() }).count();
+        assert_eq!(passes, regions.iter().map(|r| r.2).sum::<usize>(), "{mx8}: lines that may change");
     }
 }

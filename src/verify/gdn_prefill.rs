@@ -96,7 +96,7 @@ struct Forms<'a> {
     chunks: Cell<usize>,
     /// Bytes of the MXFP8 form's output that differ from the host quantizer of the BF16 form's.
     bytes: Cell<usize>,
-    /// Chunks whose states differ between the forms.
+    /// Chunks whose states differ between the forms after any of their parts.
     states: Cell<usize>,
 }
 
@@ -135,7 +135,9 @@ impl Device {
 fn launch(forms: &Forms, s: &Arc<CudaStream>, c: &Chunk, ends: &[usize]) -> Result<Out> {
     let run = &forms.run;
     let mut d = Device::new(s, c)?;
-    let (mut at, mut clean) = (0, true);
+    // The convolution state and the state that each part leaves for the next one.
+    let states = |d: &Device| anyhow::Ok((s.memcpy_dtov(&d.conv)?, s.memcpy_dtov(&d.state)?));
+    let (mut at, mut clean, mut after) = (0, true, vec![]);
     for &end in ends {
         s.memcpy_htod(&vec![POISON; c.conv.len()], &mut d.tail)?;
         let (w, x) = d.part(s, &c.shape, at);
@@ -143,6 +145,7 @@ fn launch(forms: &Forms, s: &Arc<CudaStream>, c: &Chunk, ends: &[usize]) -> Resu
         unsafe { run.run(&w, &x, (end - at) as u32)? };
         // Now, because the next part writes these rows.
         clean &= s.memcpy_dtov(&d.y.slice(end * c.shape.vd()..))?.iter().all(|&v| v == POISON);
+        after.push(states(&d)?);
         at = end;
     }
     let mut y = s.memcpy_dtov(&d.y)?;
@@ -151,20 +154,22 @@ fn launch(forms: &Forms, s: &Arc<CudaStream>, c: &Chunk, ends: &[usize]) -> Resu
 
     let (mut q, vd) = (Device::new(s, c)?, c.shape.vd());
     let rows = Mx8Rows::new(s, c.tokens() + 1, vd)?;
-    let (mut at, mut differ) = (0, 0);
-    for &end in ends {
+    let (mut at, mut differ, mut same) = (0, 0, true);
+    for (&end, (conv, state)) in ends.iter().zip(&after) {
         s.memcpy_htod(&vec![POISON; c.conv.len()], &mut q.tail)?;
         let (w, x) = q.part(s, &c.shape, at);
         // SAFETY: as above.
         unsafe { run.run(&w, &GdnChunk { y: rows.from(s, at), ..x }, (end - at) as u32)? };
         // Every row so far, because a part must also leave the ones before it alone.
         differ += rows.differ(s, &out.y[..end * vd])?;
+        // After every part, because a later one overwrites the convolution state.
+        let got = states(&q)?;
+        same &= got.0 == *conv && same_bits(&got.1, state);
         at = end;
     }
-    let states = s.memcpy_dtov(&q.conv)? == out.conv && same_bits(&s.memcpy_dtov(&q.state)?, &out.state);
     forms.chunks.set(forms.chunks.get() + 1);
     forms.bytes.set(forms.bytes.get() + differ);
-    forms.states.set(forms.states.get() + usize::from(!states));
+    forms.states.set(forms.states.get() + usize::from(!same));
     Ok(out)
 }
 
@@ -367,7 +372,7 @@ impl Ctx<'_> {
         }
         let (bytes, states) = (run.bytes.get(), run.states.get());
         let folded = exact(bytes + states);
-        self.push(GDN_PREFILL_MX8_KERNEL, format!("each of the {} chunks above: {bytes} bytes differ from the host quantizer of {ROW}'s output, {states} chunks' states from its states", run.chunks.get()), folded, None, 0.0);
+        self.push(GDN_PREFILL_MX8_KERNEL, format!("each of the {} chunks above: {bytes} bytes differ from the host quantizer of {ROW}'s output, {states} chunks' states from its states, after every part", run.chunks.get()), folded, None, 0.0);
         if self.o.bench {
             let c = chunk(&sh, Kind::Uniform, longest, self.rng.next_u64());
             let dev = Device::new(&s, &c)?;
@@ -403,6 +408,13 @@ impl Ctx<'_> {
             let same = got.y == whole.y && got.conv == whole.conv && same_bits(&got.state, &whole.state) && got.clean && whole.clean;
             worst = if same { 0.0 } else { f64::INFINITY };
             self.push(ROW, format!("{tokens} tok split at 48: {}", if same { "bitwise" } else { "DIFFERS" }), worst, None, 0.0);
+        }
+        if tokens > 40 {
+            // A filter that takes only the newest token: a wrong convolution state after the first part changes no output and
+            // is gone after the second, so only the comparison of the forms' states after every part sees it.
+            let mut c = chunk(sh, Kind::Normal, 40, self.rng.next_u64());
+            c.filter = (0..4 * sh.qkv()).map(|i| f2bf(if i % 4 == 3 { 1.0 } else { 0.0 })).collect();
+            launch(run, &s, &c, &[19, 40])?;
         }
         if tokens > 37 {
             let e = against_device(sh, &launch(run, &s, &c, &[37, tokens])?, &whole);
