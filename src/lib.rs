@@ -19,6 +19,7 @@ pub mod moe;
 pub mod moe_prefill;
 pub mod repack;
 pub mod fp4;
+pub mod mtp_caches;
 pub mod mx8;
 pub mod hc;
 pub mod gdn;

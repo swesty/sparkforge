@@ -403,7 +403,8 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         let dir = common::write_hybrid("round_memory_chunks", &config, &ts, &common::TINY_VOCAB_SIZES);
         let resolved = resolve_checkpoint_dir(&dir).unwrap();
         let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
-        let round_plan = plan::build(&spec, &GB10, &opts(Some(4)));
+        // The exact mixer's chunk is the smaller one (streams in rows, no reordered weights), so the blocks need more than it holds.
+        let round_plan = plan::build(&spec, &GB10, &opts(Some(4))).with_hc_exact().unwrap();
         let gr = codegen::generate(&round_plan);
         let pr = DecodeProgram::from_resolved_plan(&round_plan).unwrap();
         let round = DecodeMemory::prepare_round(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity).unwrap();
@@ -420,8 +421,12 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         let shards = round.weights().ple_table.shards.len() as u64;
         assert_eq!(tables, (u64::from(round_plan.model.hybrid.as_ref().unwrap().ple.ngram_size) + 2 * heads + 2 * shards) * 8);
         let extra = chunk.bytes().unwrap() + StreamsOut::bytes(&pr, &chunk, prompt).unwrap() + tables;
+        // The MTP prefill's blocks run in the memory the chunk frees, and only what they need beyond it is added.
+        let blocks = sparkforge::engine::mtp_blocks::block_bytes(&round_plan, prompt).unwrap();
+        let beyond = blocks.saturating_sub(chunk.bytes().unwrap());
+        assert!(blocks > 64 * 2 * row && beyond > 0, "{blocks} bytes of blocks, {beyond} beyond the chunk's");
         let chunked = DecodeMemory::prepare_round_chunked(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity, chunk, prompt).unwrap();
-        assert_eq!(chunked.total_bytes(), round.total_bytes() + extra);
+        assert_eq!(chunked.total_bytes(), round.total_bytes() + extra + beyond);
         assert_eq!((chunked.weights().bytes, chunked.arena().bytes()), (round.weights().bytes, round.arena().bytes()));
         assert_eq!(chunked.chunk().map(|c| c.tokens()), Some(64));
     }
@@ -598,12 +603,47 @@ fn a_speculative_run_matches_plain_decode_on_gb10() {
         for r in &rows {
             println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
         }
-        // Four token-by-token runs, then the prompt chunks' final streams and greedy run.
-        assert_eq!(rows.len(), 6);
+        // Four token-by-token runs, then the prompt chunks' final streams, MTP prefill in groups and in blocks (caches, acceptance), and greedy run.
+        assert_eq!(rows.len(), 10);
+        assert!(rows.iter().any(|r| r.case.contains("in blocks of 64 against one row at a time")));
         assert!(rows.iter().all(|r| !r.skipped), "the tiny checkpoint's prompt runs in chunks");
         assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The MTP prefill on the real checkpoint (SHA-1433): `verify::mtp_prefill` (its own lists against
+/// the whole layer one token at a time, bit for bit) over the prompt's first 40 tokens, then
+/// `verify::speculate_chunked` (blocks and groups of 8 against single rows) over the whole prompt. It takes all of a
+/// GB10's memory, so it runs only if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` names the checkpoint's
+/// directory and `SPARKFORGE_FLASH_NEXT_MTP_PROMPT` a file with a JSON array of at least 40 token ids.
+#[cfg(feature = "cuda")]
+#[test]
+fn the_checkpoint_s_mtp_prefill_matches_on_gb10() {
+    let [Some(dir), Some(ids)] = ["CHECKPOINT", "MTP_PROMPT"].map(|name| std::env::var_os(format!("SPARKFORGE_FLASH_NEXT_{name}"))) else {
+        return println!("skipped: SPARKFORGE_FLASH_NEXT_CHECKPOINT and SPARKFORGE_FLASH_NEXT_MTP_PROMPT are not both set");
+    };
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    let prompt: Vec<u32> = serde_json::from_slice(&std::fs::read(ids).unwrap()).unwrap();
+    let head = prompt.get(..40).unwrap_or_else(|| panic!("SPARKFORGE_FLASH_NEXT_MTP_PROMPT needs at least 40 token ids, not {}", prompt.len()));
+    let resolved = resolve_checkpoint_dir(std::path::Path::new(&dir)).unwrap();
+    let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
+    let ck = Checkpoint::open_dir(&resolved).unwrap();
+    // Room for the 1,024 greedy tokens that the acceptance is counted over.
+    let ctx = prompt.len() as u32 + 1024 + 64;
+    let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: sparkforge::engine::prefill::CHUNK_TOKENS, ctx, verify_rows: vec![], mtp: Some(4) });
+    let g = codegen::generate(&plan);
+    let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+    // Prompt chunks are captured graphs: the engine's own stream, and no cudarc events inside them.
+    unsafe { e.ctx().disable_event_tracking() };
+    let e = e.on_new_stream().unwrap();
+    let mut rows = sparkforge::verify::mtp_prefill(&plan, &g, &e, &ck, head).unwrap();
+    rows.extend(sparkforge::verify::speculate_chunked(&plan, &g, &e, &ck, &prompt).unwrap());
+    for r in &rows {
+        println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
+    }
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().all(|r| r.err == 0.0 && !r.skipped), "{:#?}", rows.iter().filter(|r| r.err != 0.0).map(|r| &r.case).collect::<Vec<_>>());
 }
 
 /// On a GB10, `generate --repeatable` on the tiny checkpoint with random weights. With the experts' rows added in a fixed

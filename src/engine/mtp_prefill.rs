@@ -7,9 +7,10 @@
 //! positions 0..P - 2 of a P-token prompt; position P - 1 is the first round's catch-up row 0.
 //! After the target's step at p the host copies those streams on the device into row p mod 8 of
 //! the 8-row MTP input; when the row is the group's last, the MTP layer runs over the group at
-//! 8 rows (the catch-up's program at another width, D7). Positions past the last whole group run
-//! one at a time at one row, so no row of the prefill writes a cache entry at a position it does
-//! not own.
+//! 8 rows, cut after its last cache write ([`DecodeProgram::bind_mtp_caches`], SHA-1433).
+//! Positions past the last whole group run one at a time at one row, so no row of the prefill writes
+//! a cache entry at a position it does not own. A prompt that went in as chunks takes the blocks of
+//! [`super::mtp_blocks`] instead.
 //!
 //! After the prompt's last step the header holds P and the target's first token y. The first
 //! round ([`super::round`]) then runs with B = P - 1 and j = 0 (D1): the catch-up's row 0 takes
@@ -36,9 +37,9 @@ pub fn grouped_positions(prompt: usize) -> usize {
 
 impl DecodeProgram<'_> {
     /// The MTP prefill's launch lists: the MTP layer at 8 rows (a whole group) and at one row (a
-    /// position past the last group), each on its own input buffers.
+    /// position past the last group), each through its cache writes only and on its own input buffers.
     pub fn bind_mtp_prefill<'a>(&self, generated: &'a Generated) -> Result<[BoundDecode<'a>; 2]> {
-        Ok([self.bind_mtp(generated, MTP_PREFILL_ROWS)?, self.bind_mtp(generated, 1)?])
+        Ok([self.bind_mtp_caches(generated, MTP_PREFILL_ROWS)?, self.bind_mtp_caches(generated, 1)?])
     }
 }
 
@@ -92,28 +93,31 @@ impl MtpPrefill {
     /// graph's stream and every prompt token is below the vocabulary.
     pub unsafe fn after_step(&self, graph: &mut super::graph::DecodeGraph<'_>, p: usize) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { self.feed(graph, p, None) }
+        unsafe { self.feed(graph, p, self.grouped, None) }
     }
 
     /// The whole MTP prefill from the prompt's final streams at `streams`, one position's after
-    /// another (task 5.5): what [`Self::after_step`] does at every position, after the prompt went in
-    /// as chunks ([`super::chunk::ChunkRunner::ingest_streams`]).
+    /// another (task 5.5), for a plan without blocks ([`super::mtp_blocks`]): what [`Self::after_step`]
+    /// does at every position, after the prompt went in as chunks
+    /// ([`super::chunk::ChunkRunner::ingest_streams`]). With `by_row` every position runs at one row,
+    /// the reference of `verify`.
     ///
     /// # Safety
     /// As [`Self::after_step`] after the prompt's last step, and `streams` must hold the final streams
     /// of every prompt position, `[positions][streams][hidden]` BF16, as live device memory of the
     /// graph's context that stays allocated until the queued work has run.
-    pub unsafe fn from_streams(&self, graph: &mut super::graph::DecodeGraph<'_>, streams: u64) -> Result<()> {
+    pub unsafe fn from_streams(&self, graph: &mut super::graph::DecodeGraph<'_>, streams: u64, by_row: bool) -> Result<()> {
+        let grouped = if by_row { 0 } else { self.grouped };
         for p in 0..self.prompt.len() {
             // SAFETY: the caller's; position p's streams are row p.
-            unsafe { self.feed(graph, p, Some(streams + p as u64 * self.stream_bytes)) }?;
+            unsafe { self.feed(graph, p, grouped, Some(streams + p as u64 * self.stream_bytes)) }?;
         }
         Ok(())
     }
 
-    /// Position `p`'s part of the MTP prefill, its final streams read from `source` (a device
+    /// Position `p`'s part of the MTP prefill, whose first `grouped` positions run in groups, its final streams read from `source` (a device
     /// address) or, without one, from the step's `Output(MixFinal, "wide")`.
-    unsafe fn feed(&self, graph: &mut super::graph::DecodeGraph<'_>, p: usize, source: Option<u64>) -> Result<()> {
+    unsafe fn feed(&self, graph: &mut super::graph::DecodeGraph<'_>, p: usize, grouped: usize, source: Option<u64>) -> Result<()> {
         use Buffer::{Output, View};
         if p + 1 >= self.prompt.len() {
             return Ok(());
@@ -126,7 +130,7 @@ impl MtpPrefill {
             }
         };
         let tokens = |from: usize, n: usize| -> Vec<u8> { self.prompt[from + 1..from + 1 + n].iter().flat_map(|&t| (t as i32).to_le_bytes()).collect() };
-        if p < self.grouped {
+        if p < grouped {
             let rows = MTP_PREFILL_ROWS as usize;
             let st = Stage::Mtp { part: MtpPart::Input, rows: MTP_PREFILL_ROWS };
             let row = p % rows;

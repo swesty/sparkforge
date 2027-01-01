@@ -30,7 +30,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 | vLLM + b12x, production recipe (MTP k=4) | 43.0 / 42.9 tok/s | 1.38 s / 4.98 s / 10.1 s |
 | vLLM + b12x, MTP off | 28.3 / 28.2 tok/s | 1.22 s / 4.70 s / 9.6 s |
 | sparkforge, QSA attention rewritten (SHA-915) | 28.8 / 28.7 tok/s | 140 s / – / 1,129 s |
-| sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | – / **2.63 s** / – (prompt chunks, SHA-1361) |
+| sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | – / **2.58 s** / – (prompt chunks, SHA-1361) |
 
 - **Answers can differ from run to run, even at temperature 0.** The default prompt path trades exact repeatability for speed. Pass
   `--repeatable` to `generate` for the same output every time from the same build, machine, prompt and options (above temperature 0, also the same `--seed`). It adds
@@ -41,8 +41,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   HyperConnection down matrices in a lossless 12-bit form: same output tokens, and 6,861 MB read per token in place
   of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
   merged as `c5b9214`; `main` has not been timed since.
-- **Time to first token:** a cold 16K prompt takes 2.63 s, 1.79× faster than vLLM without speculation and 1.75 times the
-  1.5 s target. Timed at `c3390aa`, where the prompt kernels round their own outputs to MXFP8 (SHA-1457); 2.73 s on `main` before it, in the same session. Both have the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
+- **Time to first token:** a cold 16K prompt takes 2.58 s, 1.82× faster than vLLM without speculation and 1.72 times the
+  1.5 s target. Timed at `e5de448`, which keeps the HyperConnection mixers' streams in tiles (SHA-1597); 2.62 s on `main` before it, in the same session. Both have the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
   because more of the PLE table is read from the SSD. `--ple resident` keeps the table in GPU memory and copies the rows there:
   the prose prompt then took 2.61 and 2.69 s against 2.81 s on disk at `7d9d957`, for 26.8 GiB more memory (SHA-1458). `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
   are from when it fed the decode graph one token at a time. The GPU is never idle in a chunk, so only faster kernels can
@@ -50,7 +50,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   ([docs/performance.md](docs/performance.md), section 1).
 - **Prompt kernels timed alone** at 16K: the MoE layers 945 ms
   over 48 layers (their routed experts 800 ms, without the quantizer they now share with the shared expert, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.4× less per
-  token), the HyperConnection mixers 0.67–0.70 s, QSA attention about 0.19 s, Gated DeltaNet 126 ms, the embedding and PLE
+  token), the HyperConnection mixers 0.63–0.64 s, QSA attention about 0.19 s, Gated DeltaNet 126 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
@@ -60,15 +60,19 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
   Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
   seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
-- **Speculative decoding** (SHA-884, SHA-775, SHA-1484, SHA-1432, SHA-1493): on the fleet's 8 A/B prompts, with the prompt fed token by
-  token, `generate --drafter` (the DFlash2 checkpoint, 5 drafts a round) decodes at **63.8 tok/s** (40.7 to 87.9 by prompt) and
+- **Speculative decoding** (SHA-884, SHA-1545, SHA-775, SHA-1484, SHA-1432, SHA-1493): on the fleet's 8 A/B prompts, with the prompt fed token by
+  token, `generate --drafter` (the DFlash2 checkpoint) with a fixed 5 drafts a round decodes at **63.8 tok/s** (40.7 to 87.9 by prompt) and
   `--mtp 3` (the checkpoint's own MTP layer) at 55.8, both with the same output ids as plain decode (31). vLLM does 60.9 with DFlash2
   and 51.6 with its native MTP k=4, each at best over its sessions. Its rate includes HTTP streaming and sparkforge's does not, and the two engines ran on
-  different days. The gain over MTP is on code and arithmetic; on prose and chat the two are about level
+  different days. At 5 drafts the gain over MTP is on code and arithmetic; on prose and chat the two are about level.
+  By default the drafter's confidence now chooses 2, 4, 6 or 7 drafts every round (SHA-1545). Against a fixed 5 that is **7.8% faster** on the six of those prompts with a
+  pair of undisturbed runs (74.5 against 69.1 tok/s). On six prompts of 4K and 16K tokens it was 10.3% faster than 5 drafts run through the same graphs
   ([docs/performance.md](docs/performance.md), section 1).
+- **First token with `--mtp 4`** (SHA-1433): 2.80 s for a 16K prompt and 0.93 s for 4K, 2.5–2.7% later than without
+  speculation (at most 4.2–5.5% if both kept the PLE table in memory). Timed at `2f4c448`, before SHA-1457 made the 16K prompt about 0.1 s faster. The draft layer now computes only its caches, 2,048 positions at a time; before, it took 4.5 s and 1.1 s.
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and
-  speculative decoding with the MTP layer (SHA-775) and with DFlash2 (SHA-884).
+  speculative decoding with the MTP layer (SHA-775) and with DFlash2 (SHA-884), its draft count chosen every round (SHA-1545).
 
 What each kernel is, how fast it is, and what changed it: **[docs/kernels.md](docs/kernels.md)**.
 
@@ -140,7 +144,7 @@ cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
     --steps 256 --mtp 3 --json spec.json   # Flash Next speculative decode: 3 MTP drafts a round, checked in one 4-row pass; tok/s and acceptance by draft position
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
-    --steps 256 --drafter /path/to/Qwen3.8-Flash-Next-DFlash2   # the same with 5 drafts a round from the DFlash2 checkpoint, the fastest on average
+    --steps 256 --drafter /path/to/Qwen3.8-Flash-Next-DFlash2   # the same with 2 to 7 drafts a round from the DFlash2 checkpoint, chosen every round: the fastest
     # Llama: add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
 ( set -euo pipefail   # any failure (mktemp, request writer, engine) stops before grading
   t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
@@ -249,8 +253,8 @@ numbers recorded in the PR. CI has no GPU: it runs only
     `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
     105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so
     nothing else large fits beside it.
-  - The prompt goes in as chunks, then the MTP layer runs over it in groups of 8 positions; `--token-by-token` runs
-    both one position at a time. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
+  - The prompt goes in as chunks, then the MTP layer's caches are filled in blocks of 2,048 positions; with `--token-by-token`
+    the prompt goes in one position at a time and the MTP layer's caches are filled in groups of 8, then singly for what is left over. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
   - It prints the time to first token and the MTP prefill's part of it, decode tok/s over the tokens after the first,
     rounds and replays, mean tokens emitted per round, the acceptance rate at each draft position, and the output ids.
     `--json` writes the same fields: `ttft_ms`, `mtp_prefill_ms`, `decode_tokens`, `decode_secs`, `decode_tok_s`,
@@ -261,8 +265,9 @@ numbers recorded in the PR. CI has no GPU: it runs only
   - Its speed and acceptance on the fleet's 8 A/B prompts are in `docs/performance.md` section 1.
 - `generate --drafter <dir>` decodes Flash Next the same way with drafts from the DFlash2 checkpoint in `dir`
   (`incoai/Qwen3.8-Flash-Next-DFlash2`) instead of the MTP layer (SHA-884). The two options exclude each other.
-  - `--drafts K` (1 to 7, default 5) is the drafts a round checks, and `--drafter-block ROWS` (K + 1 to 8, default 8, as trained) the rows
-    of the drafter's block. Code and arithmetic do best with 5 to 7 drafts, prose and chat with 3.
+  - `--drafts auto`, the default, checks 2, 4, 6 or 7 drafts a round, whichever the drafter's confidence in its own drafts says gives the most tokens a
+    second (SHA-1545). `--drafts K` (1 to 7) checks K every round. `--drafter-block ROWS` (K + 1 to 8, default 8, as trained) is the rows
+    of the drafter's block. With a fixed count, code and arithmetic do best with 5 to 7 drafts, prose and chat with 3.
   - Greedy output is plain decode's from the same prompt state, checked on the real checkpoint by
     `the_checkpoints_rounds_match_plain_decode_on_gb10` (run with `--ignored`) in `tests/block_round.rs`. As with `--mtp`, two runs with the prompt in chunks can
     differ at a near tie without `--repeatable`.
@@ -334,7 +339,7 @@ decode and time to first token). In order of tokens/s at stake:
    `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
 3. **Speculative decoding:** the MTP layer (SHA-775) and DFlash2 (SHA-884) are in. Next: choosing the number of drafts while generating (SHA-1545).
 4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364) and
-   `generate` runs them: a cold 16K prompt takes 2.63 s (SHA-1361, SHA-1430, SHA-1457; vLLM: 4.70 s). Left: kernels 1.75 times as fast. Target: under 1.5 s.
+   `generate` runs them: a cold 16K prompt takes 2.58 s (SHA-1361, SHA-1430, SHA-1457, SHA-1597; vLLM: 4.70 s). Left: kernels 1.72 times as fast. Target: under 1.5 s.
 5. **Serving:** tokenizer, chat template and parsers (SHA-779), an OpenAI-compatible server (SHA-780).
 6. **Autotune** (SHA-752), **paged KV and small batches** (SHA-753), **multi-Spark tensor parallel** over ConnectX-7 (SHA-754).
 7. **Model onboarding harness** (SHA-921 and its children): point sparkforge at a new model and let agents bring it in against a fixed judge.

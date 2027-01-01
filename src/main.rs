@@ -339,10 +339,10 @@ enum Cmd {
         /// --mtp's are. Needs the PLE table resident
         #[arg(long, value_name = "DIR", conflicts_with = "mtp")]
         drafter: Option<PathBuf>,
-        /// With --drafter: the drafts a round verifies, 1 to 7 [default: 5, or one fewer than the rows of a
-        /// shorter block]
-        #[arg(long, value_name = "K", requires = "drafter")]
-        drafts: Option<u32>,
+        /// With --drafter: the drafts a round verifies, 1 to 7, or auto: 2, 4, 6 or 7, chosen every round from how sure
+        /// the drafter is of them [default: auto with a block of 8 rows, else 5 or one fewer than the block's rows]
+        #[arg(long, value_name = "K|auto", requires = "drafter")]
+        drafts: Option<sparkforge::speculation::Drafts>,
         /// With --drafter: the rows of the drafter's block, K + 1 to 8 [default: the block the drafter was trained with]
         #[arg(long, value_name = "ROWS", requires = "drafter")]
         drafter_block: Option<u32>,
@@ -499,10 +499,11 @@ fn speculate_flash_next(
 fn draft_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
     tokenizer: Option<&std::path::Path>, token_by_token: bool, hc_exact: bool, repeatable: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
-    drafter: &sparkforge::drafter::weights::DrafterCheckpoint, shape: sparkforge::drafter::BlockShape, draft_head: bool, json: Option<(&std::path::Path, &[&std::path::Path])>,
+    drafter: &sparkforge::drafter::weights::DrafterCheckpoint, shape: sparkforge::drafter::BlockShape, auto: bool, draft_head: bool, json: Option<(&std::path::Path, &[&std::path::Path])>,
 ) -> Result<()> {
     use anyhow::Context;
     use sparkforge::drafter::{self as d, plan::DrafterPlan};
+    use sparkforge::speculation::{Chooser, CountRule, AUTO_DRAFTS};
     use sparkforge::engine::{block_drafter, graph::DecodeGraph, memory::DecodeMemory, prefill::{ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram, speculate};
     anyhow::ensure!(!prompt.is_empty() && steps > 0, "need a prompt and at least one step");
     anyhow::ensure!(prompt.iter().all(|&t| t < spec.vocab), "a prompt token is past the vocabulary of {}", spec.vocab);
@@ -511,9 +512,9 @@ fn draft_flash_next(
     anyhow::ensure!(capacity.checked_add(shape.rows).is_some_and(|end| end <= max_pos),
         "{capacity} positions and a block of {} rows exceed the {max_pos} positions both models have", shape.rows);
     // The full head scores all the drafts at once, on a kernel of that width.
-    let verify_rows = if shape.drafts > 1 { vec![shape.drafts, shape.drafts + 1] } else { vec![2] };
-    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: capacity + shape.rows, verify_rows, mtp: None }, storage)?
-        .with_block_drafter(shape.drafts)?;
+    let verify_rows = if auto { AUTO_DRAFTS.iter().map(|k| k + 1).collect() } else if shape.drafts > 1 { vec![shape.drafts, shape.drafts + 1] } else { vec![2] };
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: capacity + shape.rows, verify_rows, mtp: None }, storage)?;
+    let plan = if auto { plan.with_draft_counts(&AUTO_DRAFTS)? } else { plan.with_block_drafter(shape.drafts)? };
     let plan = if hc_exact { plan.with_hc_exact()? } else { plan };
     let (plan, full_head) = if draft_head { sparkforge::speculation::with_draft_head(plan, &(2..=d::MAX_DRAFTS).collect::<Vec<_>>()) } else { (plan, None) };
     if let Some(reason) = full_head {
@@ -540,8 +541,8 @@ fn draft_flash_next(
     let seed = sampling.seed()?;
     let decoder = tokenizer.map(sparkforge::tokenizer::Decoder::from_file).transpose()?;
     let admission = memory.admit()?;
-    println!("--drafter: {} drafts a round from blocks of {} rows, {} draft head: admitted {:.2} GiB of weights (PLE table resident), {:.2} GiB of arena ({} positions) and {:.2} GiB for the drafter",
-        shape.drafts, shape.rows, if draft_head { "4-bit" } else { "full" }, gib(memory.weights().bytes), gib(memory.arena().bytes()), memory.capacity(),
+    println!("--drafter: {}{} drafts a round from blocks of {} rows, {} draft head: admitted {:.2} GiB of weights (PLE table resident), {:.2} GiB of arena ({} positions) and {:.2} GiB for the drafter",
+        if auto { "up to " } else { "" }, shape.drafts, shape.rows, if draft_head { "4-bit" } else { "full" }, gib(memory.weights().bytes), gib(memory.arena().bytes()), memory.capacity(),
         gib(drafter.copy_bytes() + drafter_plan.buffer_bytes()));
     let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
     let drafter_engine = sparkforge::runtime::Engine::load(&drafter_manifest, cuda_include).context("compiling the drafter's kernels")?;
@@ -567,9 +568,12 @@ fn draft_flash_next(
     }
     let sampled = seed.map(|seed| speculate::Sampled { temperature: f64::from(sampling.temperature), seed });
     // The capacity holds the prompt and every output token, and the memory a round's provisional positions past them.
-    let run = unsafe { block_drafter::run(&mut graph, programs, &loaded, &program, &memory, checkpoint, prompt, steps, sampled, &[], Some(&mut chunked)) }?;
+    let mut rule = CountRule::new();
+    let chooser = auto.then_some(&mut rule as &mut dyn Chooser);
+    let run = unsafe { block_drafter::run(&mut graph, programs, &loaded, &program, &memory, checkpoint, prompt, steps, sampled, &[], Some(&mut chunked), chooser) }?;
     let mut report = sparkforge::speculation::SpecReport::new(shape.drafts, false, draft_head, sampling.temperature, seed, prompt.len(),
         run.ttft_secs * 1e3, None, run.first, &run.outcome, run.decode_secs).with_block(shape.rows, !token_by_token);
+    if auto { report = report.with_chosen(&run.outcome); }
     for line in report.lines() {
         println!("{line}");
     }
@@ -873,7 +877,7 @@ struct Speculate {
     index_share: Option<bool>,
     draft_head: Option<bool>,
     drafter: Option<PathBuf>,
-    drafts: Option<u32>,
+    drafts: Option<sparkforge::speculation::Drafts>,
     block: Option<u32>,
     ple: sparkforge::load_plan::PleMode,
 }
@@ -909,10 +913,10 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
             return speculate_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, hc_exact, repeatable, cuda_include, sampling, pdl, storage,
                 drafts, index_share, draft_head, json.map(|p| (p, inputs.as_slice())));
         }
-        sparkforge::speculation::Decode::Block { shape, draft_head } => {
+        sparkforge::speculation::Decode::Block { shape, auto, draft_head } => {
             let drafter = drafter.as_ref().expect("a block is chosen for an open drafter");
             return draft_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, hc_exact, repeatable, cuda_include, sampling, pdl, storage,
-                drafter, shape, draft_head, json.map(|p| (p, inputs.as_slice())));
+                drafter, shape, auto, draft_head, json.map(|p| (p, inputs.as_slice())));
         }
     }
     if spec.hybrid.is_some() {
@@ -1203,7 +1207,7 @@ fn print_moe_prefill(p: &plan::Plan) {
     }
     if let Some(x) = &p.hc_prefill {
         println!("\nHyperConnection mixers at prefill (combine and norm factors, down, up with the gated mean; chunks of up to {} tokens{}):", x.tokens,
-            if x.unpack { "; 12-bit down weights unpacked once per mixer" } else { "" });
+            if x.unpack { "; 12-bit down weights unpacked once per mixer" } else if x.repack() { "; down weights reordered once per mixer" } else { "" });
         for (name, t, n, k) in [(if x.one_pass { codegen::HC_PREFILL_ONE_PASS_KERNEL } else { "hc_prefill_down" }, &x.down, x.lowrank + x.streams, x.streams * x.hidden), ("hc_prefill_up", &x.up, x.streams * x.hidden, x.lowrank)] {
             println!("  {name:<24} M={:<5} N={n:<6} K={k:<6} {} tokens a block, K {} stages {} smem {:>6} blocks/SM {}", x.tokens, t.tokens, t.k, t.stages, t.smem_bytes, t.blocks_per_sm);
         }

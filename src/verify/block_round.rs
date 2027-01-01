@@ -10,6 +10,7 @@
 //!   captured parts, and the host overwrites the drafts between them: plain decode's next j tokens, then wrong
 //!   ones. Every j from 0 to k is followed by a round captured whole, with the drafter's own drafts.
 //! - Whole greedy runs as `generate --drafter` makes them, one to a stop token, and sampled runs that repeat.
+//! - With a plan of several draft counts, rounds that change their count ([`changing_rounds`]).
 //! - A prompt of two chunks and 5 tokens: the reference cache comes from copies of the chunks' own streams, and both
 //!   caches start as NaN, so a position outside the window that is written shows.
 use super::drafter::SCORE_ROUNDING;
@@ -18,15 +19,16 @@ use super::{Row, TOL};
 use crate::codegen::Generated;
 use crate::drafter::pass::{Launch, Memory, Pass};
 use crate::drafter::reference::{misprojected, misselected, scores, Weights};
+use crate::drafter::score_records::{Recorded, Scored};
 use crate::drafter::{plan::DrafterPlan, weights::DrafterCheckpoint, BlockShape};
-use crate::engine::block_drafter::{self as block, chunked_check_tokens, context_position, round_check_bytes, window_part, Drafter, Prompted};
+use crate::engine::block_drafter::{self as block, chunked_check_tokens, context_position, every_change, round_check_bytes, window_part, Drafter, Prompted};
 use crate::engine::graph::{DecodeGraph, Part};
 use crate::engine::{binding::Buffer, chunk::ChunkRunner, memory::DecodeMemory, ple::PleHash, prefill::ChunkPlan, speculate::{Chunked, Sampled}};
 use crate::engine::program::{DecodeProgram, Stage};
 use crate::input_prefill::Span;
 use crate::plan::Plan;
 use crate::runtime::Engine;
-use crate::speculation::agreed;
+use crate::speculation::{Chooser, CountRule};
 use crate::weights::Checkpoint;
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::{result, sys, CudaSlice, CudaStream, DevicePtr};
@@ -111,6 +113,26 @@ impl<'d, 'a> Shadow<'d, 'a> {
         self.follow(&copies.iter().map(|c| span(&self.s, c).ptr).collect::<Vec<_>>(), start, rows)?;
         Ok(self.s.synchronize()?)
     }
+
+    /// The first position of the window before `at` where the checked drafter's cache is not this one's.
+    fn cache_differs(&self, p: &DrafterPlan, at: usize) -> Result<Option<usize>> {
+        Ok(CacheCopy::read(&self.s, self.drafter.memory())?.differs(&CacheCopy::read(&self.s, self.pass.memory())?, p, at - p.longest_context() as usize..at))
+    }
+
+    /// What a round that started at `at` and should have emitted `next` left wrong in `graph` and the checked drafter, once this one
+    /// has followed the same rows, and whether another round can go on from there.
+    fn round_differs(&self, graph: &mut DecodeGraph<'_>, p: &DrafterPlan, at: usize, next: &[u32]) -> Result<(Vec<String>, bool)> {
+        let (mut wrong, end) = (vec![], at + next.len());
+        let ring = words(&graph.read(Buffer::Scratch("result_ring"))?);
+        if ring[0] as usize != next.len() || ring[1..][..next.len()] != *next { wrong.push(format!("the round emitted {:?}, plain decode {next:?}", &ring[..self.shape.drafts as usize + 2])); }
+        let header = [words(&graph.read(Buffer::Header("position"))?)[0], words(&graph.read(Buffer::Header("token"))?)[0]];
+        if header != [u32::try_from(end)?, next[next.len() - 1]] { wrong.push(format!("the round left position and token {header:?}")); }
+        let committed = next.len() * p.spec.tap_width() as usize * 2;
+        let taps = |m: &Memory| -> Result<Vec<u8>> { Ok(read(&self.s, m.buffers["taps"])?[..committed].to_vec()) };
+        if taps(self.drafter.memory())? != taps(self.pass.memory())? { wrong.push("the tapped rows differ".into()); }
+        if let Some(pos) = self.cache_differs(p, end)? { wrong.push(format!("the cache differs at {pos}")); }
+        Ok((wrong, ring[0] as usize == next.len() && header[0] as usize == end))
+    }
 }
 
 /// What a drafter's cache holds.
@@ -121,6 +143,18 @@ struct CacheCopy {
 
 impl CacheCopy {
     fn read(s: &CudaStream, m: &Memory) -> Result<Self> { Ok(Self { k: read(s, m.buffers["k_cache"])?, v: read(s, m.buffers["v_cache"])? }) }
+
+    /// Puts the copy back, after all earlier work on the stream.
+    fn write(&self, s: &CudaStream, m: &Memory) -> Result<()> {
+        for (name, bytes) in [("k_cache", &self.k), ("v_cache", &self.v)] {
+            let at = m.buffers[name];
+            ensure!(bytes.len() as u64 == at.bytes, "a copy of {} bytes for {name}'s {}", bytes.len(), at.bytes);
+            s.synchronize()?;
+            // SAFETY: the span is live device memory of the copy's length, and nothing queued uses it any more.
+            unsafe { result::memcpy_htod_sync(at.ptr, bytes) }.with_context(|| format!("writing {name}"))?;
+        }
+        Ok(())
+    }
 
     /// The keys and values of position `pos`, a layer at a time.
     fn at<'c>(&'c self, p: &DrafterPlan, pos: usize) -> impl Iterator<Item = &'c [u8]> {
@@ -170,9 +204,12 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
         let mut graph = unsafe { DecodeGraph::capture(e, s.clone(), &step, &memory, device, true) }.context("capturing the decode step")?;
         let drafter = Drafter::load(&mut graph, &program, (g, e), dp, m.drafter_generated, m.drafter_engine, m.drafter, m.shape)?;
         let programs = unsafe { block::capture(&mut graph, &program, &drafter, sample, true) }?;
+        // With a plan of several counts, a run's rounds take them in turn.
         let run = |graph: &mut DecodeGraph<'_>, sampled, stops: &[u32]| -> Result<Vec<u32>> {
+            let mut turns = InTurn { counts: &p.draft_counts, round: 0 };
+            let chooser = programs.chosen.map(|_| &mut turns as &mut dyn Chooser);
             // SAFETY: the memory has room for the prompt and every output token, all below the vocabulary.
-            let r = unsafe { block::run(graph, programs, &drafter, &program, &memory, ck, prompt, STEPS, sampled, stops, None) }?;
+            let r = unsafe { block::run(graph, programs, &drafter, &program, &memory, ck, prompt, STEPS, sampled, stops, None, chooser) }?;
             Ok(std::iter::once(r.first).chain(r.outcome.tokens).collect())
         };
         if sample {
@@ -204,12 +241,9 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
         for pos in n - window..n {
             shadow.follow_plain(&streams, pos, 1)?;
         }
-        let compare = |at: usize| -> Result<Option<usize>> {
-            Ok(CacheCopy::read(&s, drafter.memory())?.differs(&CacheCopy::read(&s, shadow.pass.memory())?, dp, at - window..at))
-        };
         let mut wrong = vec![];
         if prompted.first != want[0] { wrong.push(format!("the first token is {}, plain decode's {}", prompted.first, want[0])); }
-        if let Some(pos) = compare(n)? { wrong.push(format!("the cache differs at {pos}")); }
+        if let Some(pos) = shadow.cache_differs(dp, n)? { wrong.push(format!("the cache differs at {pos}")); }
         out.push(row(format!("{shape}: the cache after a {n}-token prompt, one step at a time"), &wrong));
 
         // Every accepted count, each before a round captured whole.
@@ -232,17 +266,12 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
             shadow.follow_plain(&streams, at, k + 1)?;
             let mut wrong = vec![];
             if made != own { wrong.push(format!("the block drafted {made:?}, the reference {own:?}")); }
-            let ring = words(&graph.read(Buffer::Scratch("result_ring"))?);
-            if ring[0] as usize != j + 1 || ring[1..][..j + 1] != next[..=j] { wrong.push(format!("the round emitted {:?}, plain decode {:?}", &ring[..k + 2], &next[..=j])); }
-            let header = [words(&graph.read(Buffer::Header("position"))?)[0], words(&graph.read(Buffer::Header("token"))?)[0]];
-            if header != [u32::try_from(at + j + 1)?, next[j]] { wrong.push(format!("the round left position and token {header:?}")); }
-            let committed = (j + 1) * dp.spec.tap_width() as usize * 2;
-            if read(&s, drafter.memory().buffers["taps"])?[..committed] != read(&s, shadow.pass.memory().buffers["taps"])?[..committed] { wrong.push("the tapped rows differ".into()); }
-            if let Some(pos) = compare(at + j + 1)? { wrong.push(format!("the cache differs at {pos}")); }
+            let (differs, went_on) = shadow.round_differs(&mut graph, dp, at, &next[..=j])?;
+            wrong.extend(differs);
             counts.push(j);
             out.push(row(format!("{shape}: a round at {at} {} {j} drafts", if forced.is_some() { "made to accept" } else { "captured whole accepts" }), &wrong));
             // The rounds after a wrong token would only repeat it.
-            if ring[0] as usize != j + 1 || header[0] as usize != at + j + 1 { return Ok(out); }
+            if !went_on { return Ok(out); }
             at += j + 1;
         }
 
@@ -303,12 +332,171 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
         let snapshot = graph.read_arena()?;
         let want = plain_on(&mut graph, &memory, ck, model, long.iter().copied().chain([first]).collect(), STEPS)?;
         graph.write_arena(&snapshot)?;
-        let r = unsafe { block::finish(&mut graph, programs, &program, Prompted { first, secs: started.elapsed().as_secs_f64() }, STEPS, &[]) }?;
+        let r = unsafe { block::finish(&mut graph, programs, &program, Prompted { first, secs: started.elapsed().as_secs_f64() }, STEPS, &[], None) }?;
         let got: Vec<u32> = std::iter::once(r.first).chain(r.outcome.tokens).collect();
         let wrong = if got == want { vec![] } else { vec![format!("got {got:?}, plain decode from the same state {want:?}")] };
         out.push(row(format!("{shape}, greedy after that prompt: {STEPS} tokens"), &wrong));
     }
     Ok(out)
+}
+
+/// Takes the counts in turn, whatever the confidences.
+struct InTurn<'c> {
+    counts: &'c [u32],
+    round: usize,
+}
+
+impl Chooser for InTurn<'_> {
+    fn pick(&mut self, _: &[f32], _: usize) -> u32 { self.counts[self.round % self.counts.len()] }
+
+    fn saw(&mut self, _: u32, _: usize) { self.round += 1; }
+}
+
+/// Rounds whose draft count changes, against plain decode, for a plan with several counts (OpenSpec change
+/// `choose-draft-count-per-round`, D7): [`every_change`], as [`block_round`] checks a round. The drafts and confidences each
+/// graph leaves must be the reference drafter's. The host then overwrites the drafts, and before each pass fills every
+/// buffer the passes share with 0xFF bytes, NaN or token -1, so a pass that reads a row it has not written shows. Last, a pass of
+/// the narrowest count with the next count's accept kernel, which reads such a row, must fail the same comparison.
+pub fn changing_rounds(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
+    let (p, dp, counts, n) = (m.plan, m.drafter_plan, &m.plan.draft_counts[..], prompt.len());
+    let (window, most) = (dp.longest_context() as usize, m.shape.drafts as usize);
+    ensure!(counts.len() > 1 && n > window, "the check needs a plan of several draft counts and a prompt of more than {window} tokens");
+    let changes = every_change(counts);
+    // The last rounds still verify a whole block of rows past what they commit.
+    let steps = changes.iter().map(|&(_, j)| j as usize + 1).sum::<usize>() + 2 * (most + 2);
+    let row_bytes = dp.streams as usize * p.model.hidden as usize * 2;
+    let tapped: Vec<Stage> = dp.spec.taps.iter().map(|&l| Stage::MixAttention { layer: l + 1 }).collect();
+    let mut out = vec![];
+    let kept = |memory: &DecodeMemory| round_check_bytes(dp, n + steps, 0, row_bytes, memory.arena().bytes()).unwrap_or(u64::MAX);
+    each_prompt(m, &[prompt.to_vec()], steps, n, kept, |_, graph, l, _| {
+        let s = graph.stream().clone();
+        let programs = l.programs.chosen.context("the plan has one draft count")?;
+        let mut streams: Vec<Vec<Vec<u8>>> = vec![];
+        let want = plain_watched(graph, l.memory, m.checkpoint, &p.model, prompt, steps, |graph, _| {
+            streams.push(tapped.iter().map(|&t| Ok(graph.read(Buffer::Output(t, "wide"))?[..row_bytes].to_vec())).collect::<Result<_>>()?);
+            Ok(())
+        })?;
+        // The planted fault: the accept kernel of the second count behind a pass of the first.
+        let mut mixed = l.program.bind_verify_with(m.generated, counts[0] + 1, true)?;
+        mixed.extend(l.program.bind_accept(m.generated, counts[1] + 1, false, Buffer::Scratch("round_next"))?);
+        mixed.extend(l.program.bind_state_select(m.generated)?);
+        // No block after it: the token it leaves is not one.
+        let context = l.drafter.context_of(counts[0])?;
+        let stale = unsafe { graph.capture_parts(l.models.engine, &[Part::Bound(&mixed), l.drafter.part(&context)], true) }.context("capturing the planted fault")?;
+
+        let shadow = Shadow::new(l.models, l.drafter, &s, row_bytes)?;
+        unsafe { block::prompt(graph, l.programs, l.drafter, l.program, l.memory, m.checkpoint, prompt, None, &[], None) }?;
+        for pos in n - window..n {
+            shadow.follow_plain(&streams, pos, 1)?;
+        }
+        graph.write_header("remaining", &1_000_000i32.to_le_bytes())?;
+        let shared: Vec<Buffer> = l.memory.arena().buffers().filter(|b| matches!(b, Buffer::Wide(..) | Buffer::Scratch("router_logits"))).collect();
+        let drafts = Buffer::Wide(Stage::Embed, "drafts", most as u32 + 1);
+        ensure!(shared.len() > 1 && shared.contains(&drafts), "the arena names no shared buffers");
+        unsafe { graph.replay_also(programs.first) }?;
+
+        // One round of `k` drafts through `program`, the first `j` of them made right. What is wrong, and whether rounds go on.
+        let round = |graph: &mut DecodeGraph<'_>, program: usize, k: usize, j: usize, at: usize| -> Result<(Vec<String>, bool)> {
+            let (pending, next) = (want[at - n], &want[at - n + 1..][..j + 1]);
+            let own = shadow.draft(pending, u32::try_from(at)?)?;
+            let made = words(&graph.read(drafts)?)[..most].to_vec();
+            let mut wrong = vec![];
+            if made != own { wrong.push(format!("the block before drafted {made:?}, the reference {own:?}")); }
+            let sure = [l.drafter.memory(), shadow.pass.memory()].map(|m| read(&s, m.buffers["confidence"]));
+            let [sure, reference] = sure;
+            let (sure, reference) = (&sure?[..most * 4], &reference?[..most * 4]);
+            if sure != reference || sure.as_chunks::<4>().0.iter().any(|&c| f32::from_le_bytes(c).is_nan()) { wrong.push("the confidences differ".into()); }
+            for &b in &shared {
+                let at = graph.span(b)?;
+                // SAFETY: the buffer is `bytes` long, and only this stream uses it.
+                unsafe { sys::cuMemsetD8Async(at.ptr, 0xff, usize::try_from(at.bytes)?, s.cu_stream()) }.result().with_context(|| format!("filling {b:?}"))?;
+            }
+            let chosen: Vec<u8> = (0..k).map(|i| if i < j { next[i] } else { (want[at - n + 1 + i] + 1) % p.model.vocab }).flat_map(u32::to_le_bytes).collect();
+            graph.write(drafts, &chosen)?;
+            graph.write(Buffer::Scratch("ring_slot"), &0i32.to_le_bytes())?;
+            unsafe { graph.replay_also(program) }?;
+            shadow.follow_plain(&streams, at, k + 1)?;
+            let (differs, went_on) = shadow.round_differs(graph, dp, at, next)?;
+            wrong.extend(differs);
+            Ok((wrong, went_on))
+        };
+        let (mut at, mut before) = (n, None);
+        for &(k, j) in &changes {
+            let program = programs.rounds[k as usize].with_context(|| format!("no graph of {k} drafts"))?;
+            let (wrong, went_on) = round(graph, program, k as usize, j as usize, at)?;
+            let after = before.map_or("first".into(), |(b, i)| format!("after one of {b} that accepted {i}"));
+            out.push(row(format!("counts {counts:?}: a round of {k} at {at}, {after}"), &wrong));
+            if !went_on { return Ok(()); }
+            at += j as usize + 1;
+            before = Some((k, j));
+        }
+        // Every draft right, so the accept kernel goes past the pass's rows.
+        let (wrong, _) = round(graph, stale, counts[1] as usize, counts[1] as usize, at)?;
+        let missed = if wrong.iter().any(|w| w.starts_with("the round emitted")) { vec![] } else { vec![format!("it went unseen: {wrong:?}")] };
+        out.push(row(format!("counts {counts:?}: {} rows accepted as {} drafts must fail", counts[0] + 1, counts[1]), &missed));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// How a timed run's rounds are replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Replay {
+    /// The most drafts, in batches.
+    Batches,
+    /// This many drafts, the host reading each round's result before it replays the next.
+    Read(u32),
+    /// As many as [`CountRule`] picks from that result.
+    Rule,
+}
+
+/// A prompt's rounds after one state, all of one kind.
+pub struct Timed {
+    pub replay: Replay,
+    pub equal: bool,
+    pub rounds: crate::engine::speculate::Run,
+}
+
+/// The same count every round.
+struct Always(u32);
+
+impl Chooser for Always {
+    fn pick(&mut self, _: &[f32], _: usize) -> u32 { self.0 }
+
+    fn saw(&mut self, _: u32, _: usize) {}
+}
+
+/// Times `steps` greedy tokens after each of `prompts` with every one of `kinds` in order, over one load of both models with a plan of
+/// several counts. Each starts from a copy of the state the prompt left, the drafter's cache included, and is compared with plain decode
+/// from it. A prompt longer than `chunks_from` goes in as chunks.
+pub fn time_counts(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, kinds: &[Replay], mut each: impl FnMut(usize, Vec<Timed>) -> Result<()>) -> Result<()> {
+    // Before the minutes a load takes.
+    if kinds.contains(&Replay::Rule) { CountRule::for_counts(&m.plan.draft_counts)?; }
+    let cache: u64 = m.drafter_plan.buffers.iter().filter(|b| ["k_cache", "v_cache"].contains(&b.name)).map(|b| b.bytes).sum();
+    each_prompt(m, prompts, steps, chunks_from, |memory| memory.arena().bytes() + cache, |i, graph, l, prompted| {
+        let (state, s) = (graph.read_arena()?, graph.stream().clone());
+        // Rounds after a long prompt go around the cache and over its last window.
+        let cache = CacheCopy::read(&s, l.drafter.memory())?;
+        let plain = plain_on(graph, l.memory, m.checkpoint, &m.plan.model, prompts[i].iter().copied().chain([prompted.first]).collect(), steps)?;
+        let timed = kinds.iter().map(|&replay| {
+            graph.write_arena(&state)?;
+            cache.write(&s, l.drafter.memory())?;
+            graph.stream().synchronize()?;
+            let (mut always, mut rule) = (Always(0), CountRule::new());
+            let chooser: Option<&mut dyn Chooser> = match replay {
+                Replay::Batches => None,
+                Replay::Read(drafts) => { always.0 = drafts; Some(&mut always) }
+                Replay::Rule => Some(&mut rule),
+            };
+            // SAFETY: the state is the prompt's, and the memory has room for every output token.
+            let rounds = unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[], chooser) }
+                .with_context(|| format!("{replay:?} after prompt {i}"))?;
+            let equal = std::iter::once(rounds.first).chain(rounds.outcome.tokens.iter().copied()).eq(plain.iter().copied());
+            Ok(Timed { replay, equal, rounds })
+        }).collect::<Result<_>>()?;
+        each(i, timed)
+    })
 }
 
 /// A prompt's output from plain decode and from rounds.
@@ -321,6 +509,7 @@ pub struct Compared {
 
 /// Both models over one load, as [`each_prompt`] gives them.
 struct Loaded<'l, 'a> {
+    models: &'l Models<'a>,
     programs: block::Programs,
     drafter: &'l Drafter<'a>,
     program: &'l DecodeProgram<'a>,
@@ -331,7 +520,7 @@ struct Loaded<'l, 'a> {
 /// longer than `chunks_from` goes in as chunks. The memory holds exactly the longest prompt and its output. `beside` is what
 /// `each` keeps on the host while the models are loaded, in bytes.
 fn each_prompt(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, beside: impl Fn(&DecodeMemory) -> u64,
-               mut each: impl FnMut(usize, &mut DecodeGraph<'_>, &Loaded<'_, '_>, Prompted) -> Result<()>) -> Result<()> {
+               mut each: impl for<'g> FnMut(usize, &mut DecodeGraph<'g>, &Loaded<'_, 'g>, Prompted) -> Result<()>) -> Result<()> {
     let (p, g, e, ck, dp) = (m.plan, m.generated, m.engine, m.checkpoint, m.drafter_plan);
     let longest = prompts.iter().map(Vec::len).max().context("no prompts")?;
     ensure!(steps > 0 && prompts.iter().all(|p| !p.is_empty() && p.iter().all(|&t| t < m.plan.model.vocab)), "every prompt needs tokens of the vocabulary, and a run a step");
@@ -349,7 +538,7 @@ fn each_prompt(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: 
     let mut graph = unsafe { DecodeGraph::capture(e, s, &step, &memory, device, true) }.context("capturing the decode step")?;
     let drafter = Drafter::load(&mut graph, &program, (g, e), dp, m.drafter_generated, m.drafter_engine, m.drafter, m.shape)?;
     let programs = unsafe { block::capture(&mut graph, &program, &drafter, false, true) }?;
-    let loaded = Loaded { programs, drafter: &drafter, program: &program, memory: &memory };
+    let loaded = Loaded { models: m, programs, drafter: &drafter, program: &program, memory: &memory };
     for (i, prompt) in prompts.iter().enumerate() {
         let mut chunked = Chunked { engine: e, generated: g, step: &step, admission: None };
         let chunked = (prompt.len() > chunks_from).then_some(&mut chunked);
@@ -363,14 +552,17 @@ fn each_prompt(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: 
 /// Decodes `steps` greedy tokens after each of `prompts` with plain decode and with rounds, over one load of both models
 /// ([`each_prompt`]). After a prompt in chunks both decodes start from a copy of the state it left, because two ingests in chunks need
 /// not agree bit for bit. A shorter one goes in a token at a time, once for each decode, so plain decode's output, first
-/// token included, takes nothing from the rounds. The longest prompt's last rounds verify rows past the last committed
+/// token included, takes nothing from the rounds. With a plan of several counts [`CountRule`] picks each round's, or if the plan
+/// lacks one of its counts, they take turns. The longest prompt's last rounds verify rows past the last committed
 /// position. `each` gets the results as they come.
 pub fn compare_runs(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, mut each: impl FnMut(usize, Compared) -> Result<()>) -> Result<()> {
     let (ck, model) = (m.checkpoint, &m.plan.model);
     // Beside what a run needs, the host's copy of the arena that both decodes start from.
     each_prompt(m, prompts, steps, chunks_from, |memory| memory.arena().bytes(), |i, graph, l, prompted| {
         let prompt = &prompts[i];
-        let rounds = |graph: &mut DecodeGraph<'_>| unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[]) }.with_context(|| format!("the rounds after prompt {i}"));
+        let (mut rule, mut turns) = (CountRule::for_counts(&m.plan.draft_counts).ok(), InTurn { counts: &m.plan.draft_counts, round: 0 });
+        let chooser = l.programs.chosen.map(|_| rule.as_mut().map_or(&mut turns as &mut dyn Chooser, |r| r));
+        let rounds = |graph: &mut DecodeGraph<'_>| unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[], chooser) }.with_context(|| format!("the rounds after prompt {i}"));
         if prompt.len() > chunks_from {
             let state = graph.read_arena()?;
             let started = std::time::Instant::now();
@@ -392,25 +584,6 @@ pub fn compare_runs(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_f
         let plain_secs = started.context("the prompt had no last step")?.elapsed().as_secs_f64();
         each(i, Compared { plain, plain_secs, rounds })
     })
-}
-
-/// The drafter's block at one output position.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct Scored {
-    pub drafts: Vec<u32>,
-    /// Drafts in a row that plain decode emits too.
-    pub agreed: usize,
-    /// Whether the output's end cut `agreed` off.
-    pub cut: bool,
-    /// The selector's scores of each draft position's candidates, best first.
-    pub scores: Vec<Vec<f64>>,
-}
-
-/// A prompt's plain output, and the block drafted from each of its tokens but the last.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct Recorded {
-    pub output: Vec<u32>,
-    pub blocks: Vec<Scored>,
 }
 
 /// Decodes `steps` greedy tokens after each of `prompts` with plain decode, over one load of both models ([`each_prompt`]), and
@@ -450,15 +623,11 @@ pub fn record_scores(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_
             if let Some(d) = misprojected(spec, projection, &bf16("normed", (count + 1) * h)?[h..], &hidden, TOL) {
                 bail!("prompt {i}, position {pos}: the scores of draft {} come from another row's hidden states", d + 1);
             }
-            let scores = scores(spec, &candidates, &hidden, before, after, pending, &drafts);
-            blocks.push(Scored { drafts, agreed: 0, cut: false, scores });
+            let ranked = scores(spec, &candidates, &hidden, before, after, pending, &drafts);
+            blocks.push(Scored::new(drafts, ranked).with_context(|| format!("prompt {i}, position {pos}: a draft is no candidate"))?);
             Ok(())
         })?;
-        for (at, b) in blocks.iter_mut().enumerate() {
-            let next = &output[at + 1..];
-            (b.agreed, b.cut) = agreed(&b.drafts, &next[..next.len().min(count)]);
-        }
-        each(i, Recorded { output, blocks })
+        each(i, Recorded::new(output, blocks))
     })
 }
 
@@ -480,11 +649,9 @@ pub fn recorded_drafts_are_the_rounds(m: &Models<'_>, prompt: &[u32], steps: usi
             unsafe { graph.replay_also(l.programs.round) }?;
             let drafts = words(&graph.read(Buffer::Wide(Stage::Embed, "drafts", k as u32 + 1))?)[..k].to_vec();
             let ring = words(&graph.read(Buffer::Scratch("result_ring"))?);
-            let (want, emitted) = (&recorded.blocks[at], ring[0] as usize);
-            if drafts != want.drafts { wrong.push(format!("the round at {} drafted {drafts:?}, recorded {:?}", n + at, want.drafts)); }
-            // The budget can cut the last round's tokens short.
-            if emitted != (want.agreed + 1).min(steps - 1 - at) { wrong.push(format!("the round at {} emitted {emitted} tokens, recorded {} drafts agreed", n + at, want.agreed)); }
-            at += emitted.max(1);
+            let emitted = ring[1..].get(..ring[0] as usize).with_context(|| format!("the round at {} emitted {} tokens", n + at, ring[0]))?;
+            if let Some(d) = recorded.differs(at, &drafts, emitted) { wrong.push(format!("the round at {} {d}", n + at)); }
+            at += emitted.len().max(1);
             rounds += 1;
         }
         Ok(())

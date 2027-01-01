@@ -24,7 +24,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | Gated DeltaNet recurrence (+ conv1d epilogue) | 30.6–31.0 µs, 204 GB/s (27.6–28.4 before SHA-1341's bench change) | 35 µs | PR #38, #43, #49, #55 (SHA-770) | none: its 303 GB/s in the trace is L2-resident state |
 | QSA indexer (`qsa_index_prep`, `qsa_index_select`) | select 152 µs at 262K context (keys from DRAM); 12.7 µs at 2,051 | – | PR #32 and follow-ups (SHA-771) | none open |
 | QSA sparse attention | 16.4 µs per launch (verify, merged head; 14.4 before the review fixes, one run each, cause of the difference unresolved); 32.6 µs added per launch in the graph at 4K, 0.39 ms per step; the MTP verify pass's 5 rows in one launch, 43.1 µs per layer against 178.1 µs for 5 launches | at most 1 ms per step | SHA-1315 (tensor cores), after PR #82 (SHA-915) | open: why the graph time is above the step-like probe's 23.9 µs (`knowledge/playbooks/qsa-attention.md`, Open questions) |
-| DFlash2 drafter (`dflash_*`; runs in `generate --drafter`) | with the 4-bit draft head, whole pass 5.94 ms at 5 block rows (236 GB/s), 5.83 at 2 and 6.34 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | choosing the draft count during a run, SHA-1545 (`knowledge/playbooks/dflash2-drafter.md`) |
+| DFlash2 drafter (`dflash_*`; runs in `generate --drafter`) | with the 4-bit draft head, whole pass 5.94 ms at 5 block rows (236 GB/s), 5.83 at 2 and 6.34 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | the draft count is chosen every round since SHA-1545; what direct reads cost an overlapped pass is open (`knowledge/playbooks/dflash2-drafter.md`) |
 | MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
@@ -42,8 +42,9 @@ otherwise, and "run-to-run variation" is about 2%.
 | Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 16.81 ms a layer for 16,384 tokens (`gate_up` 133 TFLOP/s, 27% of peak; `down` 66, 13%), from 17.46 in the same session | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759, SHA-1323 (two blocks per SM), SHA-1455 (`down` keeps its activations) | the gap to the floor, 3.7× here (every layer takes 16.8–17.8 ms at 16K): `gate_up`'s loads (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
 | MoE layer at prefill (router GEMM, top-k, device route table, MXFP8 shared expert, grouped routed experts), Flash Next | 945 ms per 16K prefill over 48 layers' real routes: routed 800, shared 91 with the quantizer that now serves both, router and top-k 48, route table 5 (SHA-1457, median of 3; its base read 960 in the same session) | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323, SHA-1455; shared expert SHA-1349, folded into three kernels in SHA-1429, one quantizer for both kinds of expert in SHA-1457 | the routed experts, 85% of the layer (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
 | MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | `generate` on the chunk runner (SHA-1361), which calls it for GDN, QSA and the shared expert; cuDNN is 4–13% faster on three shapes at 4,096 |
-| HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 7.0–7.3 ms a mixer, 0.67–0.70 s over 96 | memory floor 4.52 ms a mixer, 0.43 s; vLLM 0.73–1.0 s | SHA-1360, SHA-1380, SHA-1430 | One pass over the streams, the default since it passed a full accuracy benchmark (SHA-1430). The exact kernels (`--hc-exact`) take 8.4–8.9 ms |
+| HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 6.5–6.7 ms a mixer, 0.63–0.64 s over 96 | memory floor 4.52 ms a mixer, 0.43 s; vLLM 0.73–1.0 s | SHA-1360, SHA-1380, SHA-1430, SHA-1597 | One pass over the streams, the default since it passed a full accuracy benchmark (SHA-1430), with the streams in tiles (SHA-1597; 6.9–7.0 ms in rows). The exact kernels (`--hc-exact`) take 8.4–8.9 ms |
 | QSA at prefill (K/V and index prep, top-512 selection, gated attention), Flash Next | 16,384 tokens: 15.6 ms a layer, 0.187 s over 12 (prep 0.496, selection 2.15, attention 13.1) | attention's matrix work 5.5 ms a layer; vLLM's attention alone about 62 ms, 29.4 with the lab's fixes | SHA-757 | dependent instructions in the attention (`knowledge/playbooks/qsa-attention.md`, "Open questions") |
+| MTP layer's caches after a prompt (`gemm_mtp_fc`, `gemm_mtp_qsa_in_proj`, the exact mixer, `qsa_prefill_prep`), Flash Next | 53.7–54.1 ms for 16,383 positions, 13.5–14.3 for 4,095; `gemm_mtp_fc` 68 TFLOP/s, `gemm_mtp_qsa_in_proj` 62 | 4,522.7 and 1,120.0 ms with the whole layer, 8 positions at a time | SHA-1433 | none open |
 | GDN at prefill (`gdn_prefill`: convolution, norms, gates, recurrence and gated norm), Flash Next | 16,384 tokens: 3.49–3.58 ms a layer, 126–129 ms over 36 | memory floor 2.85 ms a layer, 103 ms; vLLM's GDN core 308 ms over 36 | SHA-778 | a Flash Next `prefill_chunk` to call it |
 
 ### Loader, reference and harness
@@ -403,9 +404,20 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   By default (SHA-1380, SHA-1430) `hc_prefill_combine_down` replaces `combine` and `down`: one read of the
   streams, with each stream's norm factor applied to its sums at the end, after the BF16 rounding. 16,384 tokens: 4.70 ms
   against 3.41 + 2.82 ms.
+  Since SHA-1597 streams that only mixers read lie in tiles, `[token / 128][stream][column / 32][token % 128][column % 32]`, so a block reads 8 KB
+  pieces. The one pass reads its down weights from a scratch copy in the order of its steps, which `hc_prefill_unpack` writes with 12-bit storage and
+  `hc_prefill_repack` with BF16 storage. The output bits are the same: 4.38 ms against 4.69. Streams that another stage reads keep their rows, and so do
+  the exact kernels.
   The attention mixer's `up` runs as `hc_prefill_up_mx8` (SHA-1457), which writes the MXFP8 rows that GDN's or QSA's input
   projection reads instead of BF16. The MoE mixer's stays `hc_prefill_up`: the router and the shared expert's gate need the BF16 rows.
-  `engine::chunk::ChunkRunner` calls it.
+  `engine::chunk::ChunkRunner` calls it. With `--mtp` the plan holds the exact kernels too, for the MTP layer's blocks (below).
+
+- `gemm_mtp_fc`, `gemm_mtp_qsa_in_proj` — the BF16 products of Flash Next's MTP layer over a block of up to 2,048 prompt
+  positions (SHA-1433). `gemm_mtp_fc` serves both input projections: `fc_embedding` at one row a position and `fc_hidden` at four.
+  `engine::mtp_blocks` runs them after the prompt's last chunk: `mtp_input_norm`, the two projections, `mtp_input_add`, the exact
+  mixer, the attention input projection, then `qsa_prefill_prep` writes the layer's keys, values and index. Nothing after the last
+  cache write runs. At a block's size, 8,192 × 2,560 × 2,560 takes 1.57 ms (68.4 TFLOP/s) and 2,048 × 13,952 × 2,560 takes 2.34 ms
+  (62.4) (`verify --mtp 4 --bench` at `a3f66e7`, probes `runs/2026-12-29-SHA-1433-kernels-bench`).
 
 - `engine::chunk::ChunkRunner` — not a kernel: it runs a Flash Next prompt chunk through every stage in decode order
   (SHA-1361), writing decode's own caches, recurrent states and histories, so decode continues from them. After the
@@ -457,7 +469,21 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   up to 7 more tokens. With the one-pass mixer as the default (`777fcc3`, SHA-1430) both checkpoint tests pass again: the same prompts are 0.026
   and 0.249 away, and at most 0.314 after up to 7 more tokens, where one of 28 steps picks another token, 1.25 less likely in log probability (limit
   2.0); each MoE layer is at least 2.42 times closer to the W4A4 reference than W4A16 is
-  (sparkforge-probes `SHA-1430-one-pass-accuracy/checkpoint-prompts.log`, `checkpoint-layers.log`). The 7 more tokens after a longer prompt have only run on the small random model.
+  (sparkforge-probes `SHA-1430-one-pass-accuracy/checkpoint-prompts.log`, `checkpoint-layers.log`).
+
+  At `3947c16` (2026-12-31, sparkforge-probes `SHA-1361-flash-next-prefill`, `checkpoint/prompts-full.log`; `cpu_shared: yes`, so it gives no
+  times) it passes with prompts of 1, 16,384 and 16,385 tokens. Distances of the logits from the reference with the same rounding:
+
+  | prompt | experts on, from W4A4 | after up to 7 more tokens | experts zeroed, from FP8 | after up to 7 more tokens |
+  |---|---|---|---|---|
+  | 1 token | 0.025 | at most 0.296 | 0.044 | at most 0.110 |
+  | 16,384 | 0.250 | at most 0.440 | 0.140 | at most 0.088 |
+  | 16,385 | 0.226 | at most 0.381 | 0.065 | at most 0.100 |
+  | limit | 0.5 | 0.5 | 0.25 | 0.25 |
+
+  After the 16,384 tokens, with the experts on, the chunk picks another token than the reference, 0.5 less likely in log probability (limit
+  2.0). The chunk is about as far from itself: a second run moved its logits by 0.237 and cutting it in two by 0.265 (see below). Four of the 84
+  steps after the prompts also pick another token, at most 0.625 less likely.
 
   **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
   the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The cause is `gemm_moe_down_fp4`,

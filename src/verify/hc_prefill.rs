@@ -1,11 +1,12 @@
 //! The HyperConnection mixers over a prompt chunk (OpenSpec change `add-hc-prefill`,
 //! gpu-verification): every kernel against f64, each from the device's output of the kernel before
-//! it; a split chunk against a whole one; and both against the one-token decode kernels.
+//! it; a split chunk against a whole one; both against the one-token decode kernels; and streams in
+//! tiles against the same streams in rows, bit for bit.
 use super::moe_prefill::par_map;
 use super::mx8_rows::{exact, Mx8Rows};
 use super::{cfg, gemm_row, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
 use crate::bf12::{self, Layout};
-use crate::codegen::{hc_prefill_launches, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
+use crate::codegen::{hc_prefill_entries, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
 use crate::hc::{bf16_round, bf2f, f2bf};
 use crate::hc_prefill::{DownWeights, HcPrefill, MixerChunk, MixerWeights, PackedRows, Pending};
 use crate::input_prefill::{Rows, Span};
@@ -57,6 +58,34 @@ impl Shape {
     fn wide(&self) -> usize {
         self.h * self.s
     }
+
+    /// `rows`, whole tokens' streams, in tiles of `tile` tokens and `k` columns ([`MixerChunk::state`]) in a buffer of `len`
+    /// values whose other values are [`POISON`].
+    fn tiled(&self, rows: &[u16], (tile, k): (usize, usize), len: usize) -> Vec<u16> {
+        let mut out = vec![POISON; len];
+        for (t, row) in rows.chunks_exact(self.wide()).enumerate() {
+            for (c, piece) in row.chunks_exact(k).enumerate() {
+                let (s, step) = (c * k / self.h, c * k % self.h / k);
+                out[t / tile * tile * self.wide() + (s * self.h + step * k) * tile + t % tile * k..][..k].copy_from_slice(piece);
+            }
+        }
+        out
+    }
+
+    /// What the kernel before the mixer leaves in a buffer of `len` values: the down rows, then the injection rows if there are any,
+    /// or with `steps` of k columns those rows' pieces in the one pass's order. Everything else is [`POISON`].
+    fn weights(&self, down: &[u16], inject: Option<&[u16]>, steps: Option<usize>, len: usize) -> Vec<u16> {
+        let (mut out, wide) = (vec![POISON; len], self.wide());
+        for (r, row) in down.chunks_exact(wide).chain(inject.into_iter().flat_map(|i| i.chunks_exact(wide))).enumerate() {
+            match steps {
+                None => out[r * wide..][..wide].copy_from_slice(row),
+                Some(k) => for (i, piece) in row.chunks_exact(k).enumerate() {
+                    out[(i * (self.l + self.s) + r) * k..][..k].copy_from_slice(piece);
+                },
+            }
+        }
+        out
+    }
 }
 
 /// Random operands for the longest chunk, on the host.
@@ -98,8 +127,10 @@ struct Device {
     w_down: CudaSlice<u16>,
     w_inject: CudaSlice<u16>,
     w_up: CudaSlice<u16>,
-    /// The down and injection matrices in 12 bits, and the rows rebuilt from them.
-    packed: Option<([Packed; 2], CudaSlice<u16>)>,
+    /// The down and injection matrices in 12 bits.
+    packed: Option<[Packed; 2]>,
+    /// The same rebuilt, or reordered for the one pass.
+    weights: CudaSlice<u16>,
     state_out: CudaSlice<u16>,
     factors: CudaSlice<f32>,
     partials: CudaSlice<f32>,
@@ -132,13 +163,14 @@ impl Device {
     /// Outputs of `rows` tokens, and partial sums for a call of `call` tokens plus `spare` elements.
     fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, plan: &HcPrefillPlan, rows: usize, call: u32, spare: usize) -> Result<Self> {
         let packed = if plan.unpack {
-            Some(([Packed::new(s, &x.w_down, shape.l)?, Packed::new(s, &x.w_inject, shape.s)?], s.alloc_zeros((shape.l + shape.s + 1) * shape.wide())?))
+            Some([Packed::new(s, &x.w_down, shape.l)?, Packed::new(s, &x.w_inject, shape.s)?])
         } else {
             None
         };
         Ok(Self {
             state: s.memcpy_stod(&x.state)?, block: s.memcpy_stod(&x.block)?, injection: s.memcpy_stod(&x.injection)?, norm: s.memcpy_stod(&x.norm)?,
             w_down: s.memcpy_stod(&x.w_down)?, w_inject: s.memcpy_stod(&x.w_inject)?, w_up: s.memcpy_stod(&x.w_up)?, packed,
+            weights: s.alloc_zeros((shape.l + shape.s + 1) * shape.wide())?,
             state_out: s.alloc_zeros(rows * shape.wide())?, factors: s.alloc_zeros(rows * shape.s)?,
             partials: s.alloc_zeros(plan.partial_bytes(call) as usize / 4 + spare)?,
             activated: s.alloc_zeros(rows * shape.l)?, injection_out: s.alloc_zeros(rows * shape.s)?, out: s.alloc_zeros(rows * shape.h)?,
@@ -149,8 +181,8 @@ impl Device {
     fn weights(&self, s: &CudaStream, kind: Kind) -> MixerWeights {
         let inject = kind != Kind::Final;
         let down = match &self.packed {
-            Some(([down, i], weights)) => DownWeights::Packed { down: down.rows(s), inject: inject.then(|| i.rows(s)), weights: span(s, weights) },
-            None => DownWeights::Bf16 { down: span(s, &self.w_down), inject: inject.then(|| span(s, &self.w_inject)) },
+            Some([down, i]) => DownWeights::Packed { down: down.rows(s), inject: inject.then(|| i.rows(s)), weights: span(s, &self.weights) },
+            None => DownWeights::Bf16 { down: span(s, &self.w_down), inject: inject.then(|| span(s, &self.w_inject)), weights: Some(span(s, &self.weights)) },
         };
         MixerWeights { norm: span(s, &self.norm), down, up: span(s, &self.w_up) }
     }
@@ -159,7 +191,7 @@ impl Device {
     fn chunk(&self, s: &CudaStream, shape: &Shape, at: usize, kind: Kind) -> MixerChunk {
         let row = |b: &CudaSlice<u16>, width: usize| from(span(s, b), at * width * 2);
         MixerChunk {
-            state: row(&self.state, shape.wide()),
+            state: row(&self.state, shape.wide()), state_tiled: false, out_tiled: false,
             pending: (kind != Kind::First).then(|| Pending { block: row(&self.block, shape.h), injection: row(&self.injection, shape.s) }),
             state_out: row(&self.state_out, shape.wide()), factors: from(span(s, &self.factors), at * shape.s * 4), partials: span(s, &self.partials),
             activated: row(&self.activated, shape.l), injection_out: (kind != Kind::Final).then(|| row(&self.injection_out, shape.s)), out: Rows::Bf16(row(&self.out, shape.h)),
@@ -173,29 +205,29 @@ impl Device {
         poison(s, &mut self.factors)?;
         poison(s, &mut self.partials)?;
         self.out_mx8.as_mut().map_or(Ok(()), |b| b.reset(s))?;
-        self.packed.as_mut().map_or(Ok(()), |(_, weights)| poison(s, weights))
+        poison(s, &mut self.weights)
     }
 
-    /// The outputs in full, and for the unpack, combine, down and up kernels whether everything outside
+    /// The outputs in full, and for the combine, down and up kernels whether everything outside
     /// what calls over the tokens `..end`, the last of them of `call` tokens, may write still holds the poison.
-    fn read(&self, s: &Arc<CudaStream>, plan: &crate::plan::HcPrefillPlan, shape: &Shape, end: usize, call: usize, kind: Kind) -> Result<(Outputs, [bool; 4])> {
+    fn read(&self, s: &Arc<CudaStream>, plan: &crate::plan::HcPrefillPlan, shape: &Shape, end: usize, call: usize, kind: Kind) -> Result<(Outputs, [bool; 3])> {
         let o = Outputs { state: s.memcpy_dtov(&self.state_out)?, factors: s.memcpy_dtov(&self.factors)?, partials: s.memcpy_dtov(&self.partials)?,
             activated: s.memcpy_dtov(&self.activated)?, injection: s.memcpy_dtov(&self.injection_out)?, out: s.memcpy_dtov(&self.out)? };
         let clean = |v: &[u16], from: usize| v[from..].iter().all(|&x| x == POISON);
         let clean32 = |v: &[f32], from: usize| v[from..].iter().all(|x| x.to_bits() == u32::MAX);
-        let unpacked = match &self.packed {
-            Some((_, weights)) => clean(&s.memcpy_dtov(weights)?, (shape.l + if kind == Kind::Final { 0 } else { shape.s }) * shape.wide()),
-            None => true,
-        };
         let sums = plan.partial_bytes(call as u32) as usize / 4;
         let guards = [
-            unpacked,
             clean(&o.state, end * shape.wide()) && clean32(&o.factors, end * shape.s),
             clean(&o.activated, end * shape.l) && clean(&o.injection, if kind == Kind::Final { 0 } else { end * shape.s }) && clean32(&o.partials, sums),
             clean(&o.out, end * shape.h),
         ];
         Ok((o, guards))
     }
+}
+
+/// The kernel that puts the down weights where the mixer's own kernels read them, if any does.
+fn prepares(run: &HcPrefill) -> Option<&'static str> {
+    if run.plan.unpack { Some(HC_PREFILL_UNPACK_KERNEL) } else { run.one_pass.then_some(HC_PREFILL_REPACK_KERNEL) }
 }
 
 /// Infinite if a guard failed.
@@ -215,17 +247,12 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// The kernels a mixer with a BF16 output launches.
-fn covers(plan: &HcPrefillPlan) -> Vec<&'static str> {
-    hc_prefill_launches(plan).into_iter().chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).collect()
-}
-
 impl Ctx<'_> {
     pub(super) fn hc_prefill(&mut self) -> Result<()> {
         let (p, g, e) = (self.p, self.g, self.e);
         let Some(plan) = p.hc_prefill.as_ref() else { return Ok(()) };
         // A kernel missing from the manifest or the module gets no row, which `verify` fails.
-        if covers(plan).iter().chain(plan.quantize.then_some(&HC_PREFILL_UP_MX8_KERNEL)).any(|k| kernel(g, e, k).is_none()) {
+        if hc_prefill_entries(plan).iter().any(|k| kernel(g, e, &k.entry).is_none()) {
             return Ok(());
         }
         let run = HcPrefill::new(p, g, e)?;
@@ -247,20 +274,35 @@ impl Ctx<'_> {
         let rows = longest + plan.down.tokens.max(plan.up.tokens) as usize;
         let mut dev = Device::new(&s, &host, &shape, plan, rows, plan.tokens, shape.np)?;
 
+        // The target's mixer, and the exact one if only the MTP layer's blocks run it.
+        self.hc_mixer(&run, &host, &mut dev, &shape)?;
+        if plan.exact_too {
+            let exact = HcPrefill::exact(p, g, e)?;
+            if plan.unpack {
+                self.hc_unpack(&exact, &shape)?;
+            }
+            self.hc_mixer(&exact, &host, &mut dev, &shape)?;
+        }
+        Ok(())
+    }
+
+    /// Every check of one of the plan's mixers.
+    fn hc_mixer(&mut self, run: &HcPrefill, host: &Host, dev: &mut Device, shape: &Shape) -> Result<()> {
+        let (plan, longest) = (run.plan, run.plan.tokens as usize);
         let mut all = 0f64;
-        let (combine, down) = if plan.one_pass { (HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_KERNEL) } else { ("hc_prefill_combine", "hc_prefill_down") };
+        let (combine, down) = if run.one_pass { (HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_KERNEL) } else { ("hc_prefill_combine", "hc_prefill_down") };
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
             let (mut errs, mut differ) = ([0f64; 5], 0);
             for kind in [Kind::First, Kind::Combining, Kind::Final] {
-                let (e, wrong) = self.mixer_against_f64(&run, &host, &mut dev, &shape, tokens, kind)?;
+                let (e, wrong) = self.mixer_against_f64(run, host, dev, shape, tokens, kind)?;
                 for (a, b) in errs.iter_mut().zip(e) {
                     *a = a.max(b);
                 }
                 differ += wrong;
             }
             let case = |what: &str| format!("{tokens} tok, first, combining and final mixer: {what}");
-            if plan.unpack {
-                self.push(HC_PREFILL_UNPACK_KERNEL, case("every weight bitwise"), errs[0], None, 0.0);
+            if let Some(first) = prepares(run) {
+                self.push(first, case("every weight bitwise"), errs[0], None, 0.0);
             }
             self.push(combine, case("every value and factor"), errs[1], None, 0.0);
             self.push(down, case("sampled rows and columns"), errs[2], None, 0.0);
@@ -270,10 +312,13 @@ impl Ctx<'_> {
             }
             all = errs.iter().fold(all, |a, &b| a.max(b));
         }
-        all = all.max(self.mixer_exact_buffers(&run, &host, &shape)?);
-        all = all.max(self.mixer_split(&run, &host, &mut dev, &shape)?);
+        all = all.max(self.mixer_exact_buffers(run, host, shape)?);
+        all = all.max(self.mixer_split(run, host, dev, shape)?);
+        if run.one_pass {
+            all = all.max(self.mixer_tiled(run, host, dev, shape)?);
+        }
         if self.o.bench {
-            self.mixer_bench(&run, &dev, &shape, all)?;
+            self.mixer_bench(run, host, dev, shape, all)?;
         }
         Ok(())
     }
@@ -297,18 +342,18 @@ impl Ctx<'_> {
             poison(&s, &mut weights)?;
             let w = MixerWeights { norm: none, up: none, down: DownWeights::Packed { down: pd.rows(&s), inject: with.then(|| pi.rows(&s)), weights: span(&s, &weights) } };
             // SAFETY: the ranges are the live allocations above, sized for this plan's matrices.
-            unsafe { run.unpack(&w)? };
+            unsafe { run.prepare(&w)? };
             let got = s.memcpy_dtov(&weights)?;
-            let want = down.iter().chain(with.then_some(&inject).into_iter().flatten()).copied().chain(std::iter::repeat(POISON));
-            wrong += got.iter().zip(want).filter(|&(&a, b)| a != b).count();
+            let want = shape.weights(&down, with.then_some(&inject), run.one_pass.then_some(run.plan.down.k as usize), got.len());
+            wrong += got.iter().zip(&want).filter(|(a, b)| a != b).count();
         }
-        let case = format!("{} and {} rows of {wide} with planted escapes, and without the injection rows: {}", shape.l, shape.s,
+        let case = format!("{} and {} rows of {wide} with planted escapes, and without the injection rows, {}: {}", shape.l, shape.s, if run.one_pass { "in step order" } else { "as rows" },
             if wrong == 0 { "bitwise".into() } else { format!("{wrong} weights DIFFER") });
         self.push(HC_PREFILL_UNPACK_KERNEL, case, if wrong == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
         Ok(())
     }
 
-    /// The errors of the unpack, combine, down and up kernels, and of the up that writes MXFP8, over one
+    /// The errors of the unpack or repack, combine, down and up kernels, and of the up that writes MXFP8, over one
     /// chunk, and that last one's wrong bytes. A value written outside the chunk's rows makes its kernel's error infinite.
     fn mixer_against_f64(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape, tokens: usize, kind: Kind) -> Result<([f64; 5], usize)> {
         let s = self.e.stream().clone();
@@ -327,13 +372,13 @@ impl Ctx<'_> {
             None => 0,
         };
 
-        let unpack = match &dev.packed {
-            Some((_, weights)) => {
-                let got = s.memcpy_dtov(weights)?;
-                let same = got[..l * wide] == x.w_down && (kind == Kind::Final || got[l * wide..][..sn * wide] == x.w_inject);
-                if same { 0.0 } else { f64::INFINITY }
-            }
-            None => 0.0,
+        let unpack = {
+            let got = s.memcpy_dtov(&dev.weights)?;
+            let want = match prepares(run) {
+                Some(_) => shape.weights(&x.w_down, (kind != Kind::Final).then_some(&x.w_inject), run.one_pass.then_some(run.plan.down.k as usize), got.len()),
+                None => vec![POISON; got.len()],
+            };
+            if got == want { 0.0 } else { f64::INFINITY }
         };
 
         let combine = worst(par_map(tokens, |t| {
@@ -363,7 +408,7 @@ impl Ctx<'_> {
         };
         // Token t's products with rows of `w`. The one pass rounds bf16(c + c norm) and applies each stream's factor to its
         // sum; otherwise the factor is inside the rounding, as in decode.
-        let one_pass = run.plan.one_pass;
+        let one_pass = run.one_pass;
         let products = |t: usize, w: &[u16], rows: &[usize]| -> Vec<f64> {
             let (n, f): (Vec<f64>, Vec<f64>) = if one_pass {
                 ((0..wide).map(|i| { let c = bf2f(o.state[t * wide + i]); bf16_round(c + c * f64::from(x.norm[i])) }).collect(), (0..sn).map(|q| f64::from(o.factors[t * sn + q])).collect())
@@ -415,7 +460,7 @@ impl Ctx<'_> {
             max_err_scaled(&to_f32(&got), &want)
         });
         up = up.max(worst(every));
-        Ok(([past(unpack, clean[0]), past(combine, clean[1]), past(down, clean[2]), past(up, clean[3]), exact(mx8)], mx8))
+        Ok(([unpack, past(combine, clean[0]), past(down, clean[1]), past(up, clean[2]), exact(mx8)], mx8))
     }
 
     /// One token and two token tiles, the second of one row, in buffers of exactly those rows, on states
@@ -423,7 +468,7 @@ impl Ctx<'_> {
     /// at elements 0, 8, 16 and 24, and 1/256 elsewhere.
     fn mixer_exact_buffers(&mut self, run: &HcPrefill, x: &Host, shape: &Shape) -> Result<f64> {
         let s = self.e.stream().clone();
-        let covers: Vec<_> = covers(run.plan).into_iter().chain(run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).collect();
+        let covers: Vec<_> = run.names().into_iter().chain(run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).collect();
         let mut all = 0f64;
         for tokens in [1, run.plan.down.tokens as usize + 1].into_iter().filter(|&t| t <= run.plan.tokens as usize) {
             let host = Host {
@@ -448,7 +493,7 @@ impl Ctx<'_> {
     /// decode kernels run token by token.
     fn mixer_split(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape) -> Result<f64> {
         let s = self.e.stream().clone();
-        let (covers, folded) = (covers(run.plan), run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL));
+        let (covers, folded) = (run.names(), run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL));
         let longest = run.plan.tokens as usize;
         let short = longest.min(DECODED);
         let mut lengths = vec![(short, vec![1, 37, 99])];
@@ -512,7 +557,7 @@ impl Ctx<'_> {
                 let pending = c.pending.expect("a combining mixer");
                 let (row, normed, out) = (from(span(&s, &y), t * stride * 2), span(&s, &normed), from(span(&s, &dev.out), t * shape.h * 2));
                 let down_weights: Vec<u64> = match &w.down {
-                    DownWeights::Bf16 { down, inject } => vec![down.ptr, inject.expect("not the final mixer").ptr],
+                    DownWeights::Bf16 { down, inject, .. } => vec![down.ptr, inject.expect("not the final mixer").ptr],
                     DownWeights::Packed { down, inject, .. } => [*down, inject.expect("not the final mixer")].iter().flat_map(|p| [p.rows.ptr, p.table.ptr, p.escapes.ptr]).collect(),
                 };
                 // SAFETY: one token's launches over live allocations.
@@ -544,14 +589,61 @@ impl Ctx<'_> {
         Ok(all)
     }
 
+    /// The one pass's mixer with its streams in tiles on either side or both gives what it gives with rows, which the f64 checks cover:
+    /// every output bitwise, the places of tokens past the chunk still poisoned.
+    fn mixer_tiled(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape) -> Result<f64> {
+        let s = self.e.stream().clone();
+        let (longest, tile) = (run.plan.tokens as usize, (run.plan.down.tokens as usize, run.plan.down.k as usize));
+        let covers: Vec<_> = run.names().into_iter().chain(run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).collect();
+        let state = s.memcpy_stod(&shape.tiled(&x.state, tile, longest.next_multiple_of(tile.0) * shape.wide()))?;
+        let mut all = 0f64;
+        for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
+            let (mut differ, mut mx8, mut clean) = (0, 0, true);
+            for kind in [Kind::First, Kind::Combining, Kind::Final] {
+                let mut rows: Option<Outputs> = None;
+                for (state_tiled, out_tiled) in [(false, false), (true, true), (true, false), (false, true)] {
+                    dev.reset(&s)?;
+                    let c = dev.chunk(&s, shape, 0, kind);
+                    let c = MixerChunk { state: if state_tiled { span(&s, &state) } else { c.state }, state_tiled, out_tiled, ..c };
+                    // SAFETY: the ranges are live allocations.
+                    unsafe { run.mixer(&dev.weights(&s, kind), &c, tokens as u32)? };
+                    let (mut o, [state_clean, down_clean, up_clean]) = dev.read(&s, run.plan, shape, tokens, tokens, kind)?;
+                    // Tiles pad the state's rows, so the comparison below guards those. Nothing else compares the partial sums.
+                    clean &= down_clean && up_clean && (out_tiled || state_clean);
+                    if let Some(out) = &dev.out_mx8 {
+                        // SAFETY: as above; the call left every input of the up kernel.
+                        unsafe { run.up(&dev.weights(&s, kind), &MixerChunk { out: out.from(&s, 0), ..c }, tokens as u32)? };
+                        mx8 += out.differ(&s, &o.out[..tokens * shape.h])?;
+                    }
+                    let Some(rows) = &rows else { rows = Some(o); continue };
+                    let want = if out_tiled { shape.tiled(&rows.state[..tokens * shape.wide()], tile, rows.state.len()) } else { std::mem::take(&mut o.state) };
+                    let (state, want) = if out_tiled { (&o.state, &want) } else { (&want, &rows.state) };
+                    let wrong = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+                    differ += wrong(state, want) + wrong(&o.activated, &rows.activated) + wrong(&o.injection, &rows.injection) + wrong(&o.out, &rows.out)
+                        + o.factors.iter().zip(&rows.factors).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                }
+            }
+            let err = past(exact(differ + mx8), clean);
+            self.push_covering(ROW, &covers, format!("{tokens} tok, first, combining and final mixer, streams in tiles in, out and both, against rows: {differ} values and {mx8} MXFP8 bytes differ{}",
+                if clean { "" } else { ", WRITES PAST ITS BUFFERS" }), err, None, 0.0);
+            all = all.max(err);
+        }
+        Ok(all)
+    }
+
     /// Cold-L2 medians of each kernel and of the whole combining mixer at the plan's tokens, every row
-    /// with the checks' error.
-    fn mixer_bench(&mut self, run: &HcPrefill, dev: &Device, shape: &Shape, err: f64) -> Result<()> {
+    /// with the checks' error. The one pass runs on streams in tiles, as most of a chunk's mixers do, and then the mixer on rows.
+    fn mixer_bench(&mut self, run: &HcPrefill, host: &Host, dev: &Device, shape: &Shape, err: f64) -> Result<()> {
         let s = self.e.stream().clone();
         let tokens = run.plan.tokens;
         let (t, h, wide) = (tokens as usize, shape.h, shape.wide());
-        let (w, c) = (dev.weights(&s, Kind::Combining), dev.chunk(&s, shape, 0, Kind::Combining));
-        crate::hc_prefill::check_mixer(run.plan, &w, &c, tokens)?;
+        let (w, rows) = (dev.weights(&s, Kind::Combining), dev.chunk(&s, shape, 0, Kind::Combining));
+        let tile = (run.plan.down.tokens as usize, run.plan.down.k as usize);
+        let state = if run.one_pass { Some(s.memcpy_stod(&shape.tiled(&host.state, tile, t.next_multiple_of(tile.0) * wide))?) } else { None };
+        let c = state.as_ref().map_or(rows, |state| MixerChunk { state: span(&s, state), state_tiled: true, out_tiled: true, ..rows });
+        for c in [&rows, &c] {
+            crate::hc_prefill::check_mixer(run.plan, run.one_pass, &w, c, tokens)?;
+        }
         let ev = self.ev()?;
         let tflops = |n: usize, k: usize, us: f64| 2.0 * (t * n * k) as f64 / us / 1e6;
         // SAFETY: the ranges are `dev`'s live allocations, checked above.
@@ -559,16 +651,16 @@ impl Ctx<'_> {
         let up = time_us_cold(&s, ev, || unsafe { run.up(&w, &c, tokens) })?;
         let (n, matrix) = (shape.l + shape.s, |rows: usize| rows * wide * 2);
         let mut bytes = 0;
-        if dev.packed.is_some() {
-            let unpack = time_us_cold(&s, ev, || unsafe { run.unpack(&w) })?;
-            let read = (bf12::rows_bytes(shape.l, wide) + bf12::rows_bytes(shape.s, wide)) as usize;
-            self.push(HC_PREFILL_UNPACK_KERNEL, format!("one mixer's {n} rows: bench, {unpack}"), err, Some(unpack.median), (read + matrix(n)) as f64);
+        if let Some(first) = prepares(run) {
+            let unpack = time_us_cold(&s, ev, || unsafe { run.prepare(&w) })?;
+            let read = if dev.packed.is_some() { (bf12::rows_bytes(shape.l, wide) + bf12::rows_bytes(shape.s, wide)) as usize } else { matrix(n) };
+            self.push(first, format!("one mixer's {n} rows: bench, {unpack}"), err, Some(unpack.median), (read + matrix(n)) as f64);
             bytes += read;
         }
         // DRAM traffic: the streams, the block output and the weights. The low-rank rows and the factors
         // are under 11 MB, and the partial sums are read back from L2.
         let (combined, up_bytes) = (matrix(t) * 2 + t * h * 2, matrix(t) + matrix(shape.l) + t * h * 2);
-        if run.plan.one_pass {
+        if run.one_pass {
             let both = time_us_cold(&s, ev, || unsafe { run.combine_down(&w, &c, tokens) })?;
             let read = combined + matrix(n);
             self.push(HC_PREFILL_ONE_PASS_KERNEL, format!("{t} tok: bench, {:.1} TFLOP/s, {both}", tflops(n, wide, both.median)), err, Some(both.median), read as f64);
@@ -584,7 +676,7 @@ impl Ctx<'_> {
         self.push("hc_prefill_up", format!("{t} tok: bench, {:.1} TFLOP/s, {up}", tflops(shape.l, wide, up.median)), err, Some(up.median), up_bytes as f64);
         if let Some(rows) = &dev.out_mx8 {
             let q = MixerChunk { out: rows.from(&s, 0), ..c };
-            crate::hc_prefill::check_mixer(run.plan, &w, &q, tokens)?;
+            crate::hc_prefill::check_mixer(run.plan, run.one_pass, &w, &q, tokens)?;
             // SAFETY: the ranges are `dev`'s live allocations, checked above.
             let up = time_us_cold(&s, ev, || unsafe { run.up(&w, &q, tokens) })?;
             let written = crate::mx8::rows_bytes(t as u64, h as u64) as usize;
@@ -592,9 +684,14 @@ impl Ctx<'_> {
         }
         bytes += up_bytes;
         let mixers = self.p.model.hybrid.as_ref().expect("a mixer prefill plan has a hybrid model").hc_mixers() - 1;
-        let covers = covers(run.plan);
-        self.push_covering(ROW, &covers, format!("{t} tok: bench, one mixer {:.2} ms, {mixers} mixers {:.3} s, {mixer}", mixer.median / 1e3, mixer.median * f64::from(mixers) / 1e6),
-            err, Some(mixer.median), bytes as f64);
+        let covers = run.names();
+        self.push_covering(ROW, &covers, format!("{t} tok: bench{}, one mixer {:.2} ms, {mixers} mixers {:.3} s, {mixer}", if run.one_pass { ", streams in tiles" } else { "" },
+            mixer.median / 1e3, mixer.median * f64::from(mixers) / 1e6), err, Some(mixer.median), bytes as f64);
+        if run.one_pass {
+            // SAFETY: the ranges are `dev`'s live allocations, checked above.
+            let mixer = time_us_cold(&s, ev, || unsafe { run.mixer(&w, &rows, tokens) })?;
+            self.push_covering(ROW, &covers, format!("{t} tok: bench, streams in rows, one mixer {:.2} ms, {mixer}", mixer.median / 1e3), err, Some(mixer.median), bytes as f64);
+        }
         Ok(())
     }
 }

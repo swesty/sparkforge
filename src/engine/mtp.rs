@@ -26,6 +26,18 @@ pub const MTP_NORMS: [(MtpPart, &str); 3] = [
     (MtpPart::MixFinal, "final_hc_norm"),
 ];
 
+/// Which part of the MTP layer a launch list runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MtpRun {
+    /// The whole layer, with its own index selection.
+    Full,
+    /// The whole layer over the selection the catch-up recorded (design D6).
+    Shared,
+    /// Through the last cache write, the K/V append (SHA-1433). Nothing reads the layer's output at
+    /// a prompt position: the first round starts from the target's streams at P - 1.
+    Caches,
+}
+
 /// Bytes of one row of each per-row sparse-attention value of the MTP layer, and the index query
 /// projection's offset in a projection row. Rows of a value read by a width GEMV (`projection`,
 /// `attention`) are exactly the GEMV's row; the others are padded to 16 bytes, so each row's view
@@ -124,7 +136,14 @@ impl DecodeProgram<'_> {
 
     /// [`Self::bind_mtp`], its token and streams read from `inputs` when given.
     pub fn bind_mtp_from<'a>(&self, generated: &'a Generated, rows: u32, inputs: Option<MtpInputs>) -> Result<BoundDecode<'a>> {
-        self.bind_mtp_rows(generated, rows, inputs, false)
+        self.bind_mtp_rows(generated, rows, inputs, MtpRun::Full)
+    }
+
+    /// [`Self::bind_mtp`] cut after its last cache write, for the MTP prefill (SHA-1433): the input
+    /// fusion, the attention mixer, the attention input projection, `qsa_index_prep` and the K/V
+    /// append. It leaves the K/V, raw ring and compressed keys [`Self::bind_mtp`] leaves, and no output.
+    pub fn bind_mtp_caches<'a>(&self, generated: &'a Generated, rows: u32) -> Result<BoundDecode<'a>> {
+        self.bind_mtp_rows(generated, rows, None, MtpRun::Caches)
     }
 
     /// A draft after the first with index sharing (design D6): [`Self::bind_mtp_from`] at one row,
@@ -135,12 +154,13 @@ impl DecodeProgram<'_> {
     /// run before it in the same arena. No raw index key or compressed key is written for the draft,
     /// as in b12x's reuse.
     pub fn bind_mtp_shared_from<'a>(&self, generated: &'a Generated, inputs: Option<MtpInputs>) -> Result<BoundDecode<'a>> {
-        self.bind_mtp_rows(generated, 1, inputs, true)
+        self.bind_mtp_rows(generated, 1, inputs, MtpRun::Shared)
     }
 
-    fn bind_mtp_rows<'a>(&self, generated: &'a Generated, rows: u32, inputs: Option<MtpInputs>, share: bool) -> Result<BoundDecode<'a>> {
+    fn bind_mtp_rows<'a>(&self, generated: &'a Generated, rows: u32, inputs: Option<MtpInputs>, run: MtpRun) -> Result<BoundDecode<'a>> {
         use Buffer::{Layer, ModelWeight, Null, Output, Packed, Scratch, View, Weight};
         use MtpPart::{Head, Input, MixAttention, MixFinal, MixMoe, Moe, Qsa};
+        let share = run == MtpRun::Shared;
         let plan = self.plan;
         let mt = plan.mtp.as_ref().context("the plan has no MTP layer (--mtp)")?;
         ensure!(
@@ -259,6 +279,9 @@ impl DecodeProgram<'_> {
                 ("pos_p", position(i)),
                 ("q_out", row_view(Qsa, "index_queries", rb.index_queries, i)),
             ])?;
+            if run == MtpRun::Caches {
+                continue;
+            }
             b.add(st(Qsa), "qsa_index_select", &[
                 ("q", row_view(Qsa, "index_queries", rb.index_queries, i)),
                 ("comp", comp),
@@ -279,6 +302,9 @@ impl DecodeProgram<'_> {
                 ("keys", keys),
                 ("values", values),
             ])?;
+        }
+        if run == MtpRun::Caches {
+            return Ok(b.bound);
         }
         let attention = if share { "qsa_sparse_attention_shared" } else { "qsa_sparse_attention" };
         let selected = |i| if share { out(Qsa, "shared_selected") } else { row_view(Qsa, "selected", rb.selected, i) };

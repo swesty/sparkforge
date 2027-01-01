@@ -170,6 +170,7 @@ fn buffers(s: &DrafterSpec, ring: u32, attn: &DrafterAttnPlan) -> Vec<Buffer> {
         word("candidate_ids", d * s.top_k),
         word("candidate_logits", d * s.top_k),
         word("drafts", d),
+        word("confidence", d),
         // The anchor token, its position, and the first position of the context rows.
         word("anchor", 1),
         word("position", 1),

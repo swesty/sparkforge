@@ -54,12 +54,12 @@ fn gcd(a: usize, b: usize) -> usize {
 }
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
-pub use block_round::{block_round, compare_runs, record_scores, recorded_drafts_are_the_rounds, Models, Recorded, Scored};
+pub use block_round::{block_round, changing_rounds, compare_runs, record_scores, recorded_drafts_are_the_rounds, time_counts, Models, Replay, Timed};
 pub use mtp_layer::mtp_layer;
 pub use mtp_prefill::mtp_prefill;
 pub use round_graph::round_graph;
 pub use shared_drafts::shared_drafts;
-pub use speculate::speculate;
+pub use speculate::{speculate, speculate_chunked};
 pub use verify_pass::verify_pass;
 
 pub struct Opts {
@@ -2039,8 +2039,9 @@ impl Ctx<'_> {
     /// output. With `--bench`, TFLOP/s at the planned M.
     fn gemms(&mut self) -> Result<()> {
         let s = self.e.stream().clone();
-        let largest = self.p.gemm.iter().filter(|t| kernel(self.g, self.e, &format!("gemm_{}", t.linear)).is_some()).max_by_key(|t| t.n as u64 * t.k as u64).map(|t| t.linear.clone());
-        for t in self.p.gemm.clone() {
+        let tiles: Vec<_> = self.p.bf16_gemms().cloned().collect();
+        let largest = tiles.iter().filter(|t| kernel(self.g, self.e, &format!("gemm_{}", t.linear)).is_some()).max_by_key(|t| t.n as u64 * t.k as u64).map(|t| t.linear.clone());
+        for t in tiles {
             let entry = format!("gemm_{}", t.linear);
             // A planned GEMM missing from the manifest already failed in `run`.
             let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };

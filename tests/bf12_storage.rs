@@ -60,14 +60,16 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// pointers and loads (both models' sources, the plans unchanged); and by `fold-prefill-quantizers` (SHA-1457), which adds
 /// the forms of `gdn_prefill`, `hc_prefill_up` and `qsa_prefill_attention` that write MXFP8, and has the MoE layer's
 /// quantizer write the routed experts' NVFP4 rows too; and by SHA-1458, which adds `ple_prefill_rows` to Flash Next's source
-/// (the plans unchanged); and by SHA-1588, which gives the grouped `gate_up` two gate/up pairs a 512-thread block at BM 128 (its source,
-/// and the plan's `gate_up_pairs`, stages and shared memory). With the option for the exact mixer, Flash Next's source is still
-/// the one from before SHA-1430, apart from the changes of SHA-775, SHA-1455, SHA-1315, SHA-1466, SHA-1457, SHA-1458 and SHA-1588.
+/// (the plans unchanged); and by `tile-hc-prefill-streams` (SHA-1597), whose prefill mixers take streams in tiles and down
+/// weights in the order of their steps (Flash Next's source only); and by SHA-1588, which gives the grouped `gate_up` two gate/up
+/// pairs a 512-thread block at BM 128 (its source, and the plan's `gate_up_pairs`, stages and shared memory). With the option for
+/// the exact mixer, Flash Next's source is still the one from before SHA-1430, apart from the changes of SHA-775, SHA-1455,
+/// SHA-1315, SHA-1466, SHA-1457, SHA-1458, SHA-1597 and SHA-1588.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "e5194a6bd86ff81a", "38846b4bedf30c72"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "771d38a0ffb450ae", "38846b4bedf30c72"),
         ("configs/llama-3.1-8b.json", "49adf2582b2c7199", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
@@ -78,7 +80,7 @@ fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
         assert_eq!(digest, plan_digest, "{config}: plan.json");
     }
     let exact = plan::build(&flash_next(), &GB10, &OPTS).with_hc_exact().unwrap();
-    assert_eq!(codegen::generate(&exact).cache_key, "cb984a432fa2bf36", "the exact mixer's source (before SHA-1430, with SHA-775, SHA-1455, SHA-1315, SHA-1466, SHA-1457, SHA-1458 and SHA-1588)"); // a source digest, gitleaks:allow
+    assert_eq!(codegen::generate(&exact).cache_key, "78139daf168913a9", "the exact mixer's source (before SHA-1430, with SHA-775, SHA-1455, SHA-1315, SHA-1466, SHA-1457, SHA-1458, SHA-1597 and SHA-1588)"); // a source digest, gitleaks:allow
 }
 
 #[test]
@@ -279,11 +281,12 @@ fn a_packed_head_gets_the_12_bit_gemv_and_no_bf16_gemv() {
     assert!(src12.contains("constexpr int N = 248320, K = 2560, WARPS = 8, RPW = 4;\n// A row is STEPS steps"));
     // It waits for its predecessor like the kernel it replaces, so the graph keeps its PDL edge.
     assert_eq!(g12.pdl, g16.pdl);
-    // Every manifest entry but the packed linears' is the same; the mixers at prefill add the kernel
-    // that unpacks their down weights.
-    let unpacks = |g: &codegen::Generated| g.kernels.iter().any(|k| k.entry == codegen::HC_PREFILL_UNPACK_KERNEL);
-    assert!(unpacks(&g12) && !unpacks(&g16));
-    let others = |g: &codegen::Generated| serde_json::to_value(g.kernels.iter().filter(|k| k.entry != codegen::HC_PREFILL_UNPACK_KERNEL && !PACKED.iter().any(|p| k.entry == format!("gemv_{p}"))).collect::<Vec<_>>()).unwrap();
+    // Every manifest entry but the packed linears' is the same; the mixers at prefill rebuild their
+    // packed down weights with one kernel and reorder their BF16 ones with another.
+    let prepares = [codegen::HC_PREFILL_UNPACK_KERNEL, codegen::HC_PREFILL_REPACK_KERNEL];
+    let has = |g: &codegen::Generated| prepares.map(|name| g.kernels.iter().any(|k| k.entry == name));
+    assert_eq!((has(&g12), has(&g16)), ([true, false], [false, true]));
+    let others = |g: &codegen::Generated| serde_json::to_value(g.kernels.iter().filter(|k| !prepares.contains(&k.entry.as_str()) && !PACKED.iter().any(|p| k.entry == format!("gemv_{p}"))).collect::<Vec<_>>()).unwrap();
     assert_eq!(others(&g12), others(&g16));
     codegen::require_generated_for(&bf12, &g12).unwrap();
     assert!(codegen::require_generated_for(&bf16, &g12).is_err(), "a packed manifest is not the BF16 plan's");

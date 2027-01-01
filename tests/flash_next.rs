@@ -184,8 +184,8 @@ fn with_input_prefill(mut kernels: Vec<&'static str>) -> Vec<&'static str> {
     kernels
 }
 
-/// The mixers' prefill kernels in a default plan; the last only where an MXFP8 GEMM reads a mixer's output.
-const HC_PREFILL: [&str; 3] = [codegen::HC_PREFILL_ONE_PASS_KERNEL, "hc_prefill_up", codegen::HC_PREFILL_UP_MX8_KERNEL];
+/// The mixers' prefill kernels in a default plan with BF16 weights; the third only where an MXFP8 GEMM reads a mixer's output.
+const HC_PREFILL: [&str; 4] = [codegen::HC_PREFILL_ONE_PASS_KERNEL, "hc_prefill_up", codegen::HC_PREFILL_UP_MX8_KERNEL, codegen::HC_PREFILL_REPACK_KERNEL];
 /// QSA's and Gated DeltaNet's.
 const QSA_PREFILL: [&str; 4] = [codegen::QSA_PREFILL_KERNELS[0], codegen::QSA_PREFILL_KERNELS[1], codegen::QSA_PREFILL_KERNELS[2], codegen::QSA_PREFILL_ATTENTION_MX8_KERNEL];
 const GDN_PREFILL: [&str; 2] = [codegen::GDN_PREFILL_KERNEL, codegen::GDN_PREFILL_MX8_KERNEL];
@@ -464,7 +464,7 @@ fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_mixers_and
     assert!(g.kernels.iter().any(|k| k.entry == "moe_route_topk" && k.status == "planned"), "moe_route_topk is listed as planned");
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
-    assert_eq!(generated(&codegen::generate(&p)), (with_hc_prefill(with_decode_runtime(HC_KERNELS.to_vec(), false, false), &HC_PREFILL[..2]), 10 + 2));
+    assert_eq!(generated(&codegen::generate(&p)), (with_hc_prefill(with_decode_runtime(HC_KERNELS.to_vec(), false, false), &[HC_PREFILL[0], HC_PREFILL[1], HC_PREFILL[3]]), 10 + 3));
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, gemv_hc_up are generated"), "{note}");
 }
@@ -1620,13 +1620,12 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     }
     // A mixer holds the state, block and injection it reads and the three it writes.
     assert_eq!(peak, 2 * (wide + narrow + down));
-    // Its own scratch: a factor per stream, and 328 f32 partial sums per stream of each token.
+    // Its own scratch: a factor per stream, 328 f32 partial sums per stream of each token, and its reordered down weights.
     let mixer = Stage::MixMoe { layer: 7 };
-    let own = [("factors", 16_384 * 4 * 4), ("partials", 16_384 * 4 * 328 * 4)];
+    let own = [("factors", 16_384 * 4 * 4), ("partials", 16_384 * 4 * 328 * 4), ("weights", 324 * 2560 * 4 * 2)];
     for (name, size) in own {
         assert_eq!(bytes(Buffer::Output(mixer, name)), size, "{name}");
     }
-    assert!(chunk.values().range(Buffer::Output(mixer, "weights")).is_err(), "BF16 down weights are read in place");
     assert!(chunk.values().range(Buffer::Output(Stage::MixFinal, "partials")).is_err());
     // A QSA stage's own: the projections' values, the index queries, the rotary table and the group lists.
     let qsa = program.stages.iter().map(|s| s.stage).find(|s| matches!(s, Stage::Qsa { .. })).unwrap();
@@ -1696,7 +1695,9 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
 
     // A shorter prompt sizes the values for its own length.
     let short = ChunkPlan::new(&program, &bound, 100).unwrap();
-    assert_eq!((short.tokens(), short.values().range(Buffer::Output(Stage::Embed, "wide")).unwrap()), (100, 0..100 * 2560 * 4 * 2));
+    let held = |stage| { let r = short.values().range(Buffer::Output(stage, "wide")).unwrap(); r.end - r.start };
+    // Streams that only mixers read are in whole tiles of 128 tokens.
+    assert_eq!((short.tokens(), held(Stage::Embed), held(attention)), (100, 100 * 2560 * 4 * 2, 128 * 2560 * 4 * 2));
     assert!(ChunkPlan::new(&program, &bound, 0).is_err());
 }
 

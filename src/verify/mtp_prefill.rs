@@ -5,8 +5,9 @@
 //! Each run zeroes the arena, widens the MTP norms, writes the round's tables, then takes the
 //! prompt one target step per position, each followed by the MTP prefill's work for that position;
 //! then it sets up the first round (B = P - 1, j = 0) and runs one greedy round.
-//! - **grouped**: whole groups of 8 at 8 rows, the remainder at one row;
-//! - **per token**: every position at one row, the reference.
+//! - **grouped**: whole groups of 8 at 8 rows, the remainder at one row, each through the MTP layer's
+//!   cache writes only (SHA-1433);
+//! - **per token**: the whole MTP layer at one row for every position, the reference.
 //!
 //! After the prompt the MTP layer's caches (its K/V, the indexer's raw ring and compressed keys)
 //! must hold the same bytes in both runs, with every position 0..P - 2 written and nothing past
@@ -51,7 +52,10 @@ pub fn mtp_prefill(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let load = program.bind_mtp_load(g)?;
     let [group, single] = program.bind_mtp_prefill(g)?;
     let round_launches = program.bind_round(g, false, true)?;
-    let all = program.bind_speculation(g, false, true)?;
+    // The reference runs the whole layer, which the prefill's own lists leave after the K/V append.
+    let full = program.bind_mtp(g, 1)?;
+    let mut all = program.bind_speculation(g, false, true)?;
+    all.extend(program.bind_mtp(g, 1)?);
     let covers: Vec<String> = {
         let mut v: Vec<String> = group.launches.iter().map(|l| l.kernel.entry.clone()).collect();
         v.sort();
@@ -67,6 +71,7 @@ pub fn mtp_prefill(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let li = unsafe { graph.capture_also(e, &load, true) }.context("capturing the MTP load")?;
     let gi = unsafe { graph.capture_also(e, &group, true) }.context("capturing the MTP prefill at 8 rows")?;
     let si = unsafe { graph.capture_also(e, &single, true) }.context("capturing the MTP prefill at one row")?;
+    let fi = unsafe { graph.capture_also(e, &full, true) }.context("capturing the whole MTP layer at one row")?;
     let ri = unsafe { graph.capture_also(e, &round_launches, true) }.context("capturing the round")?;
     let table = &memory.weights().ple_table;
     let hash = PleHash::new(m, ck, table)?;
@@ -76,7 +81,7 @@ pub fn mtp_prefill(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
 
     // `skip`: prompt positions whose MTP prefill work is left out (the control).
     let mut run = |grouped: bool, skip: std::ops::Range<usize>| -> Result<Run> {
-        let prefill = MtpPrefill::new(&program, gi, si, prompt, grouped)?;
+        let prefill = MtpPrefill::new(&program, gi, if grouped { si } else { fi }, prompt, grouped)?;
         graph.zero_arena()?;
         unsafe { graph.replay_also(li) }.context("widening the MTP norms")?;
         round::write_round_tables(&mut graph, &program, &memory, ck, &[])?;
@@ -150,7 +155,7 @@ pub fn mtp_prefill(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let tail = n - 1 - grouped_positions(n);
     Ok(vec![Row {
         kernel: "mtp_prefill".into(),
-        case: format!("{n}-token prompt: MTP positions 0..{} as {} groups of {rows} and {tail} single rows, against {} per-token passes: \
+        case: format!("{n}-token prompt: MTP positions 0..{} as {} groups of {rows} and {tail} single rows through the cache writes, against {} per-token passes of the whole layer: \
             {} caches {}; first round (B {}, j 0) {}, {emitted} tokens, drafts {:?}; control without group 1: {control_differ} cache bytes differ{}",
             n - 2, grouped_positions(n) / rows, n - 1, CACHES.join(", "),
             if notes.iter().any(|x| x.contains("differ from the per-token")) { "differ" } else { "equal bit for bit" },

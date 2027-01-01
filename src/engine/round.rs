@@ -111,9 +111,11 @@ impl DecodeProgram<'_> {
 
     /// Accept over the verify pass's `rows` rows (design D4), greedy or sampled. `next` takes the committed
     /// tokens after the round's first position, `rows` of them.
-    pub(super) fn bind_accept<'a>(&self, generated: &'a Generated, rows: u32, sample: bool, next: Buffer) -> Result<BoundDecode<'a>> {
+    pub(crate) fn bind_accept<'a>(&self, generated: &'a Generated, rows: u32, sample: bool, next: Buffer) -> Result<BoundDecode<'a>> {
         use Buffer::{Header, Scratch, Wide};
-        let drafts = Wide(Stage::Embed, "drafts", rows);
+        let held = self.plan.buffer_rows(rows);
+        let drafts = Wide(Stage::Embed, "drafts", held);
+        let [greedy, sampled] = crate::codegen::accept_entries(self.plan, rows - 1);
         let state = [
             ("stop_tokens", Scratch("stop_tokens")),
             ("token", Header("token")),
@@ -131,18 +133,18 @@ impl DecodeProgram<'_> {
         let mut b = Binder::new(generated, self.plan.target.arch)?;
         if sample {
             let sampler = [("temperature", Header("temperature")), ("seed", Header("seed")), ("rng_offset", Header("rng_offset"))];
-            b.add(Stage::Head, "sample_rows_partials", &[
-                &[("logits", Wide(Stage::Head, "logits", rows))][..],
+            b.add_grid(Stage::Head, "sample_rows_partials", &[
+                &[("logits", Wide(Stage::Head, "logits", held))][..],
                 &sampler,
                 &[("drafts", drafts), ("partials", Scratch("row_partials"))],
-            ].concat())?;
-            b.add(Stage::Head, "accept_sampled", &[
+            ].concat(), |[blocks, _, z]| [blocks, rows, z])?;
+            b.add(Stage::Head, &sampled, &[
                 &[("drafts", drafts), ("partials", Scratch("row_partials"))][..],
                 &sampler,
                 &state,
             ].concat())?;
         } else {
-            b.add(Stage::Head, "accept_greedy", &[&[("drafts", drafts), ("argmax", Wide(Stage::Head, "argmax", rows))][..], &state].concat())?;
+            b.add(Stage::Head, &greedy, &[&[("drafts", drafts), ("argmax", Wide(Stage::Head, "argmax", held))][..], &state].concat())?;
         }
         Ok(b.bound)
     }

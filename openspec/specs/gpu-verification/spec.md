@@ -1292,11 +1292,11 @@ Every output and scratch buffer SHALL hold a poison value before a check and ext
 
 ### Requirement: Mixer prefill kernels are timed alone and as a mixer
 
-With `--bench`, `verify` SHALL time each mixer prefill kernel and the whole mixer at the planned tokens, each on an idle stream after an L2 eviction, and report the median, the spread, the products' TFLOP/s and the time of all the model's per-layer mixers together.
+With `--bench`, `verify` SHALL time each mixer prefill kernel and the whole mixer at the planned tokens, each on an idle stream after an L2 eviction, and report the median, the spread, the products' TFLOP/s and the time of all the model's per-layer mixers together. With the one pass it SHALL time the kernels and the mixer with tiled streams, and the whole mixer with rows beside them.
 
 #### Scenario: Flash Next at 16,384 tokens
 - **WHEN** `verify --bench --prefill-tokens 16384` runs for Flash Next
-- **THEN** it prints a time for each kernel, for one mixer and for 96 mixers
+- **THEN** it prints a time for each kernel, for one mixer and for 96 mixers, and one for a mixer in rows
 
 ### Requirement: QSA prefill kernels are checked against f64
 
@@ -1822,6 +1822,55 @@ width, every row bitwise against the M = 1 layer on the same row, as it checks t
 - **WHEN** `verify` runs the BF16-shared F9 layer at width 5 on random experts and five rows
 - **THEN** each row's output and activations equal the M = 1 layer's on that row bit for bit
 
+### Requirement: The MTP prefill in groups is checked against the whole layer
+
+The GPU checks SHALL compare the MTP layer's keys, values, raw index keys and compressed index keys after the MTP
+prefill in groups with those of the whole layer run one position at a time, bit for bit, and the first round after them.
+A control that skips a group SHALL differ.
+
+#### Scenario: Prompt with a remainder
+- **WHEN** the check runs over a prompt whose MTP positions are not a multiple of 8
+- **THEN** all four caches and the first round's tokens are equal, and the control's caches are not
+
+### Requirement: The MTP prefill in blocks and in groups is checked against one position at a time
+
+The GPU checks SHALL compare the four caches after blocks, and after groups, with those after one position at a time
+from the same target streams. The groups' SHALL be equal bit for bit. After blocks, no 128 BF16 values in a row SHALL
+differ by 0.01 of the rms or more, and no FP8 value by more than one code step and 0.01 of the rms. A control that
+moves the written rows by one position SHALL fail. `verify` SHALL check both new GEMMs against the f64 reference.
+
+#### Scenario: A prompt in chunks
+- **WHEN** the check runs over a prompt that went in as chunks
+- **THEN** it reports each cache's largest difference and the first round's drafts from both prefills
+
+#### Scenario: A row of mostly zeros
+- **WHEN** the reference's written rows hold zeros
+- **THEN** the rms counts them, and leaves out only the room past the rows
+
+### Requirement: The caches compared after an MTP prefill hold exactly the rows its prompt writes
+
+A P-token prompt writes P - 1 rows of keys and of values, min(P - 1, ring slots) raw index keys and floor((P - 1) /
+compress ratio) compressed keys. In both caches compared, each of these rows SHALL hold a value that is not zero, every
+value SHALL be finite, and every byte past the rows SHALL be zero.
+
+#### Scenario: The same row missing from both
+- **WHEN** a row the prompt must write is all zeros both in the reference and in the cache compared with it
+- **THEN** the check fails
+
+#### Scenario: A prompt of two tokens
+- **WHEN** the check runs over a 2-token prompt
+- **THEN** no compressed key is due, and that cache passes only if it is all zeros after both prefills
+
+### Requirement: Acceptance after each MTP prefill is compared over the same text
+
+The GPU checks SHALL decode greedily from one copy of the arena after each MTP prefill (blocks, groups, one position at a
+time) and SHALL require the same tokens. They SHALL report the acceptance by draft position of each, and the groups' SHALL
+equal that of one position at a time.
+
+#### Scenario: Blocks move a cache value by a code
+- **WHEN** the blocks' caches differ from one position at a time within the limits
+- **THEN** the tokens are equal and the report shows both acceptances over them
+
 ### Requirement: The width-M GDN recurrence is checked for every accepted count
 
 For each generated `gdn_recurrence_m<M>`, `verify` SHALL compare every output row bitwise with M chained `gdn_recurrence` launches. For every accepted count from 0 to M it
@@ -1931,8 +1980,8 @@ that starts after earlier positions, one token, and a whole planned chunk from a
 ### Requirement: A drafter's scores are recorded at every output position
 
 A recording run SHALL decode a prompt greedily with plain decode and, before each output token after the first, run the drafter's block from the pending
-token. For each such position it SHALL save the drafts, how many of them in a row equal the tokens plain decode goes on to emit, and every candidate's
-selector score at each draft position, highest first. A count that the output's end cut short SHALL be marked as cut off.
+token. For each such position it SHALL save the drafts, how many of them in a row equal the tokens plain decode goes on to emit, every candidate's
+selector score at each draft position, highest first, and which of those scores is the draft's. A count that the output's end cut short SHALL be marked as cut off.
 
 #### Scenario: The fleet prompts
 - **WHEN** the run records the 8 short fleet prompts at 7 drafts from a block of 8, with 384 output tokens each
@@ -1940,11 +1989,19 @@ selector score at each draft position, highest first. A count that the output's 
 
 #### Scenario: The records are a round's drafts
 - **WHEN** rounds with the same drafts and block start at positions that were recorded
-- **THEN** the drafts of each round equal the recorded ones, for the small checkpoint on a GB10
+- **THEN** the drafts of each round equal the recorded ones and the tokens it emits equal the recorded output's, for the small checkpoint on a GB10
+
+#### Scenario: A last round with a wrong token
+- **WHEN** one token of the budget is left and the round emits another token than the recorded output's
+- **THEN** the comparison fails and names the position
 
 #### Scenario: The end of the output
 - **WHEN** a position is 3 tokens before the end of the output and its first 3 drafts all agree
 - **THEN** its record says 3 and that it is cut off
+
+#### Scenario: A near tie
+- **WHEN** the drafter drafts the candidate whose reference score is second by 0.00008
+- **THEN** the record says that the draft's score is the second one
 
 ### Requirement: Recorded scores are the drafter's own
 
@@ -1979,3 +2036,55 @@ The quantizer stores scale byte 0 only for a block whose scale, amax / 6 / `inpu
 #### Scenario: Blocks of scale zero
 - **WHEN** at `input_scale` 1 a block of [0.012, 0, ...] is stored with scale byte 0 and code 7, and a block of [0.003, 0, ...] with scale byte 0 and zero codes, as the quantizer stores it
 - **THEN** the first fails, whatever columns are checked, even when code 7 is in a column that is not checked, and the second passes
+
+### Requirement: Draft confidences are checked against f64
+
+`verify --drafter` SHALL compare every confidence the selector writes with an f64 reference, within 1/64, including rows with tied scores and rows whose best
+score is far above the rest. Entries past the drafts asked for SHALL be checked to be unwritten.
+
+#### Scenario: A sum that includes the draft
+- **WHEN** the kernel's sum over the other candidates also counts the draft itself
+- **THEN** the check fails
+
+### Requirement: Rounds of changing counts are checked against plain decode
+
+A check on a checkpoint's weights SHALL run rounds of 2, 4, 6 and 7 drafts in every order of two, each after a round that accepted none, some and all of its drafts.
+Before each pass the rows past its width SHALL hold NaN or an invalid token in every per-row buffer it shares with the other counts. Output, tapped
+rows and the drafter's cache SHALL equal plain decode's as in a round of one count.
+
+#### Scenario: A wide round after a narrow one
+- **WHEN** the small checkpoint is checked on a GB10 and a 7-draft round follows a 2-draft round that accepted 1
+- **THEN** its output, taps and cache match plain decode's
+
+#### Scenario: A stale row is read
+- **WHEN** a pass reads a row past its width
+- **THEN** the check fails
+
+### Requirement: The cost of choosing a count each round is measured
+
+A run on the real checkpoints SHALL time rounds of 7 drafts replayed in batches against rounds of 7 drafts with the host's read after each, alternating on the same
+prompts, and rounds held at each of 2, 4, 6 and 7 drafts with the read. All SHALL emit plain decode's tokens. The added time a round SHALL be reported.
+
+#### Scenario: The first measurement
+- **WHEN** the run finishes on spark-5 with neither the GPU nor the CPU shared
+- **THEN** its record holds the added ms a round and the mean round time at each of the four counts
+
+### Requirement: A recording names the head that scored it
+
+Each prompt's record SHALL name the head that scored the drafts, the 4-bit copy or the full head.
+
+#### Scenario: The full head
+- **WHEN** the same prompt is recorded with the 4-bit copy and with the full head
+- **THEN** the two records differ in the head they name
+
+### Requirement: Tiled mixers equal the row mixer bit for bit
+
+For a plan with the one pass, `verify` SHALL run the mixer with tiled input, tiled output and both, at every length of the mixer checks, as a first, a combining and a final mixer. It SHALL compare every output with the row mixer's, which the f64 checks cover. Any bit that differs, and any changed value outside the chunk's own tokens, SHALL fail the row. `hc_prefill_repack`, and the step order of `hc_prefill_unpack`, SHALL be compared with the original weights bitwise.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** `verify --prefill-tokens 16384` runs for Flash Next on a GB10
+- **THEN** the tiled rows pass at every length with 0 values different
+
+#### Scenario: A padded row written
+- **WHEN** a kernel also writes the tile's rows past a 100-token chunk
+- **THEN** its row fails

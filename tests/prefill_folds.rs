@@ -1,5 +1,5 @@
 //! The prefill kernels that write MXFP8 themselves (OpenSpec change `fold-prefill-quantizers`), host side:
-//! each is its BF16 form with another way of storing the output, and the BF16 forms did not change.
+//! each is its BF16 form with another way of storing the output, and the BF16 forms did not change then.
 use sha2::Digest;
 use sparkforge::codegen::{self, GDN_PREFILL_KERNEL, GDN_PREFILL_MX8_KERNEL, HC_PREFILL_UP_MX8_KERNEL, QSA_PREFILL_ATTENTION_MX8_KERNEL};
 use sparkforge::config::ModelSpec;
@@ -19,8 +19,9 @@ const FORMS: [(&str, &str); 3] =
 #[test]
 fn the_bf16_forms_are_the_kernels_from_before_the_mxfp8_ones() {
     let src = source();
-    // The digests are of the bodies at `f9eb3e1`, before their templates took an output format.
-    for ((name, _), digest) in FORMS.into_iter().zip(["20a02575b574d415", "c30c2411a1c9f213", "9297501f8094eba7"]) {
+    // The digests are of the bodies at `f9eb3e1`, before their templates took an output format, and for `hc_prefill_up` of the
+    // body from SHA-1597, which takes streams in tiles too.
+    for ((name, _), digest) in FORMS.into_iter().zip(["20a02575b574d415", "3a2a8a53c104c004", "9297501f8094eba7"]) {
         let got: String = sha2::Sha256::digest(codegen::kernel_body(&src, name).unwrap()).iter().take(8).map(|b| format!("{b:02x}")).collect();
         assert_eq!(got, digest, "{name}");
     }
