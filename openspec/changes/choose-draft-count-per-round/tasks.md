@@ -24,13 +24,13 @@
 
 ## 5. Verification on a GB10
 
-- [ ] 5.1 Run `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --verify-rows 3,5,7,8 --bench` and the same with `--drafter configs/qwen3.8-flash-next-dflash2.json --bench` on spark-5 (one run takes only one of the two options); verify that every row passes, and record host, CUDA version and numbers in the PR
-- [ ] 5.2 Ask the user for the final lane stop. Then run `auto` against a fixed 5, alternating, on the 8 short prompts, the 6 long ones, and the same seed twice at temperature 0.8; verify that greedy output equals plain decode's with `--token-by-token` on all 8 and that the seeded runs match
+- [x] 5.1 Run `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --verify-rows 3,5,7,8 --bench` and the same with `--drafter configs/qwen3.8-flash-next-dflash2.json --bench` on spark-5 (one run takes only one of the two options); verify that every row passes, and record host, CUDA version and numbers in the PR
+- [x] 5.2 Ask the user for the final lane stop. Then run `auto` against a fixed 5, alternating, on the 8 short prompts, the 6 long ones, and the same seed twice at temperature 0.8; verify that greedy output equals plain decode's with `--token-by-token` on all 8 and that the seeded runs match
 - [ ] 5.3 Decide the default: `auto` if its 8-prompt mean beats a fixed 5 by more than 2% in unshared runs. Otherwise change the spec, the option's default and its help text back to 5; verify that spec, help text and behaviour agree
 
 ## 6. Documentation
 
-- [ ] 6.1 Update `README.md`, `docs/performance.md`, `docs/kernels.md` and `knowledge/playbooks/dflash2-drafter.md` with the results and their runs; verify with `cargo test --test knowledge`
+- [x] 6.1 Update `README.md`, `docs/performance.md`, `docs/kernels.md` and `knowledge/playbooks/dflash2-drafter.md` with the results and their runs; verify with `cargo test --test knowledge`
 
 ## Workflow follow-up
 
