@@ -598,7 +598,7 @@ impl Ctx<'_> {
         let state = s.memcpy_stod(&shape.tiled(&x.state, tile, longest.next_multiple_of(tile.0) * shape.wide()))?;
         let mut all = 0f64;
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
-            let (mut differ, mut mx8) = (0, 0);
+            let (mut differ, mut mx8, mut clean) = (0, 0, true);
             for kind in [Kind::First, Kind::Combining, Kind::Final] {
                 let mut rows: Option<Outputs> = None;
                 for (state_tiled, out_tiled) in [(false, false), (true, true), (true, false), (false, true)] {
@@ -607,7 +607,9 @@ impl Ctx<'_> {
                     let c = MixerChunk { state: if state_tiled { span(&s, &state) } else { c.state }, state_tiled, out_tiled, ..c };
                     // SAFETY: the ranges are live allocations.
                     unsafe { run.mixer(&dev.weights(&s, kind), &c, tokens as u32)? };
-                    let (mut o, _) = dev.read(&s, run.plan, shape, tokens, tokens, kind)?;
+                    let (mut o, [state_clean, down_clean, up_clean]) = dev.read(&s, run.plan, shape, tokens, tokens, kind)?;
+                    // Tiles pad the state's rows, so the comparison below guards those. Nothing else compares the partial sums.
+                    clean &= down_clean && up_clean && (out_tiled || state_clean);
                     if let Some(out) = &dev.out_mx8 {
                         // SAFETY: as above; the call left every input of the up kernel.
                         unsafe { run.up(&dev.weights(&s, kind), &MixerChunk { out: out.from(&s, 0), ..c }, tokens as u32)? };
@@ -621,8 +623,9 @@ impl Ctx<'_> {
                         + o.factors.iter().zip(&rows.factors).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
                 }
             }
-            let err = exact(differ + mx8);
-            self.push_covering(ROW, &covers, format!("{tokens} tok, first, combining and final mixer, streams in tiles in, out and both, against rows: {differ} values and {mx8} MXFP8 bytes differ"), err, None, 0.0);
+            let err = past(exact(differ + mx8), clean);
+            self.push_covering(ROW, &covers, format!("{tokens} tok, first, combining and final mixer, streams in tiles in, out and both, against rows: {differ} values and {mx8} MXFP8 bytes differ{}",
+                if clean { "" } else { ", WRITES PAST ITS BUFFERS" }), err, None, 0.0);
             all = all.max(err);
         }
         Ok(all)
