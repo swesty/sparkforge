@@ -403,7 +403,8 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         let dir = common::write_hybrid("round_memory_chunks", &config, &ts, &common::TINY_VOCAB_SIZES);
         let resolved = resolve_checkpoint_dir(&dir).unwrap();
         let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
-        let round_plan = plan::build(&spec, &GB10, &opts(Some(4)));
+        // The exact mixer's chunk is the smaller one (streams in rows, no reordered weights), so the blocks need more than it holds.
+        let round_plan = plan::build(&spec, &GB10, &opts(Some(4))).with_hc_exact().unwrap();
         let gr = codegen::generate(&round_plan);
         let pr = DecodeProgram::from_resolved_plan(&round_plan).unwrap();
         let round = DecodeMemory::prepare_round(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity).unwrap();

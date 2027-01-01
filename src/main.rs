@@ -1203,7 +1203,7 @@ fn print_moe_prefill(p: &plan::Plan) {
     }
     if let Some(x) = &p.hc_prefill {
         println!("\nHyperConnection mixers at prefill (combine and norm factors, down, up with the gated mean; chunks of up to {} tokens{}):", x.tokens,
-            if x.unpack { "; 12-bit down weights unpacked once per mixer" } else { "" });
+            if x.unpack { "; 12-bit down weights unpacked once per mixer" } else if x.repack() { "; down weights reordered once per mixer" } else { "" });
         for (name, t, n, k) in [(if x.one_pass { codegen::HC_PREFILL_ONE_PASS_KERNEL } else { "hc_prefill_down" }, &x.down, x.lowrank + x.streams, x.streams * x.hidden), ("hc_prefill_up", &x.up, x.streams * x.hidden, x.lowrank)] {
             println!("  {name:<24} M={:<5} N={n:<6} K={k:<6} {} tokens a block, K {} stages {} smem {:>6} blocks/SM {}", x.tokens, t.tokens, t.k, t.stages, t.smem_bytes, t.blocks_per_sm);
         }

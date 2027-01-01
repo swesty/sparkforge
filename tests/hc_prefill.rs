@@ -1,7 +1,7 @@
 //! The HyperConnection mixers at prefill (OpenSpec change `add-hc-prefill`), host side: the plan, the
 //! generated kernels and the checks before a launch.
 use serde_json::{json, Value};
-use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
+use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
 use sparkforge::config::ModelSpec;
 use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
 use sparkforge::hc_prefill::{check_mixer, DownWeights, MixerChunk, MixerWeights, PackedRows, Pending};
@@ -48,7 +48,7 @@ fn the_kernels_are_generated_with_the_plans_launches() {
     let exact = [HC_PREFILL_KERNELS.as_slice(), &[HC_PREFILL_UP_MX8_KERNEL]].concat();
     for (storage, one, names) in [
         (Bf16Storage::Checkpoint, false, exact.clone()), (Bf16Storage::Bf12, false, [exact.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
-        (Bf16Storage::Checkpoint, true, one_pass.to_vec()), (Bf16Storage::Bf12, true, [one_pass.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
+        (Bf16Storage::Checkpoint, true, [one_pass.as_slice(), &[HC_PREFILL_REPACK_KERNEL]].concat()), (Bf16Storage::Bf12, true, [one_pass.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
     ] {
         let p = plan_on(&raw(), &GB10, storage);
         let p = if one { p } else { p.with_hc_exact().unwrap() };
@@ -56,7 +56,7 @@ fn the_kernels_are_generated_with_the_plans_launches() {
         let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
         let made: Vec<&str> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|k| k.starts_with("hc_prefill")).collect();
         assert_eq!(made, names);
-        for name in HC_PREFILL_KERNELS.into_iter().chain([HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL]).filter(|n| !names.contains(n)) {
+        for name in HC_PREFILL_KERNELS.into_iter().chain([HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL]).filter(|n| !names.contains(n)) {
             assert!(codegen::kernel_body(src, name).is_none(), "{name} is not launched, so it has no source");
         }
         for name in names {
@@ -153,8 +153,8 @@ fn spans() -> impl FnMut(u64) -> Span {
 /// The buffers of a combining mixer over `t` tokens in a buffer set of exactly that size.
 fn operands(x: &HcPrefillPlan, t: u64) -> (MixerWeights, MixerChunk) {
     let mut span = spans();
-    let w = MixerWeights { norm: span(R * 4), down: DownWeights::Bf16 { down: span(320 * R * 2), inject: Some(span(4 * R * 2)) }, up: span(R * 320 * 2) };
-    let c = MixerChunk { state: span(t * R * 2), pending: Some(Pending { block: span(t * 5120), injection: span(t * 8) }), state_out: span(t * R * 2),
+    let w = MixerWeights { norm: span(R * 4), down: DownWeights::Bf16 { down: span(320 * R * 2), inject: Some(span(4 * R * 2)), weights: Some(span(324 * R * 2)) }, up: span(R * 320 * 2) };
+    let c = MixerChunk { state: span(t * R * 2), state_tiled: false, out_tiled: false, pending: Some(Pending { block: span(t * 5120), injection: span(t * 8) }), state_out: span(t * R * 2),
         factors: span(t * 16), partials: span(x.partial_bytes(t as u32)), activated: span(t * 640), injection_out: Some(span(t * 8)), out: Rows::Bf16(span(t * 5120)) };
     (w, c)
 }
@@ -164,10 +164,10 @@ fn a_mixer_call_with_a_short_misaligned_or_shared_buffer_is_refused() {
     let x = mixer(Bf16Storage::Checkpoint);
     for t in [1, 100, 129, 16_384] {
         let (w, c) = operands(&x, t);
-        check_mixer(&x, &w, &c, t as u32).unwrap();
+        check_mixer(&x, x.one_pass, &w, &c, t as u32).unwrap();
     }
     let (w, c) = operands(&x, 128);
-    let refused = |w: &MixerWeights, c: &MixerChunk, tokens: u32| check_mixer(&x, w, c, tokens).unwrap_err().to_string();
+    let refused = |w: &MixerWeights, c: &MixerChunk, tokens: u32| check_mixer(&x, x.one_pass, w, c, tokens).unwrap_err().to_string();
     assert_eq!(refused(&w, &c, 0), "a chunk of 0 tokens is not in 1..=16384");
     assert_eq!(refused(&w, &c, 16_385), "a chunk of 16385 tokens is not in 1..=16384");
     assert_eq!(refused(&w, &c, u32::MAX), "a chunk of 4294967295 tokens is not in 1..=16384");
@@ -196,8 +196,8 @@ fn a_mixer_writes_mxfp8_only_where_a_gemm_reads_it() {
     let x = mixer(Bf16Storage::Checkpoint);
     assert!(x.quantize);
     let (w, c) = operands(&x, 128);
-    check_mixer(&x, &w, &MixerChunk { out: out(128 * 2560, 128 * 80), ..c }, 128).unwrap();
-    let short = check_mixer(&x, &w, &MixerChunk { out: out(128 * 2560, 128 * 80 - 1), ..c }, 128).unwrap_err().to_string();
+    check_mixer(&x, x.one_pass, &w, &MixerChunk { out: out(128 * 2560, 128 * 80), ..c }, 128).unwrap();
+    let short = check_mixer(&x, x.one_pass, &w, &MixerChunk { out: out(128 * 2560, 128 * 80 - 1), ..c }, 128).unwrap_err().to_string();
     assert_eq!(short, "the output's scales holds 10239 bytes; 128 tokens need 10240");
 
     let mut v = raw();
@@ -206,8 +206,8 @@ fn a_mixer_writes_mxfp8_only_where_a_gemm_reads_it() {
     let x = p.hc_prefill.as_ref().unwrap();
     assert!(!x.quantize);
     assert!(!codegen::generate(&p).kernels.iter().any(|k| k.entry == HC_PREFILL_UP_MX8_KERNEL));
-    check_mixer(x, &w, &c, 128).unwrap();
-    let refused = check_mixer(x, &w, &MixerChunk { out: out(128 * 2560, 128 * 80), ..c }, 128).unwrap_err().to_string();
+    check_mixer(x, x.one_pass, &w, &c, 128).unwrap();
+    let refused = check_mixer(x, x.one_pass, &w, &MixerChunk { out: out(128 * 2560, 128 * 80), ..c }, 128).unwrap_err().to_string();
     assert_eq!(refused, "the plan has no kernel that writes a mixer's output in MXFP8");
 }
 
@@ -215,13 +215,13 @@ fn a_mixer_writes_mxfp8_only_where_a_gemm_reads_it() {
 fn an_injection_matrix_and_output_come_together() {
     let x = mixer(Bf16Storage::Checkpoint);
     let (w, c) = operands(&x, 5);
-    let DownWeights::Bf16 { down, .. } = w.down else { unreachable!() };
-    let last = MixerWeights { down: DownWeights::Bf16 { down, inject: None }, ..w };
-    let refused = |w: &MixerWeights, c: &MixerChunk| check_mixer(&x, w, c, 5).unwrap_err().to_string();
+    let DownWeights::Bf16 { down, weights, .. } = w.down else { unreachable!() };
+    let last = MixerWeights { down: DownWeights::Bf16 { down, inject: None, weights }, ..w };
+    let refused = |w: &MixerWeights, c: &MixerChunk| check_mixer(&x, x.one_pass, w, c, 5).unwrap_err().to_string();
     assert_eq!(refused(&last, &c), "a mixer needs both an injection matrix and an injection output, or neither");
     let end = MixerChunk { injection_out: None, ..c };
     assert_eq!(refused(&w, &end), "a mixer needs both an injection matrix and an injection output, or neither");
-    check_mixer(&x, &last, &end, 5).unwrap();
+    check_mixer(&x, x.one_pass, &last, &end, 5).unwrap();
 }
 
 #[test]
@@ -234,22 +234,78 @@ fn packed_down_weights_need_the_unpack_kernel_and_room_for_the_rebuilt_rows() {
     let (down, inject) = (rows(320), rows(4));
     let packed = |inject: Option<PackedRows>, bytes: u64| MixerWeights { down: DownWeights::Packed { down, inject, weights: Span { ptr: 1 << 50, bytes } }, ..w };
     assert_eq!(x.down_weight_bytes(), 324 * R * 2);
-    check_mixer(&x, &packed(Some(inject), x.down_weight_bytes()), &c, 100).unwrap();
-    // The final mixer rebuilds its down rows only.
-    check_mixer(&x, &packed(None, 320 * R * 2), &MixerChunk { injection_out: None, ..c }, 100).unwrap();
-    assert!(check_mixer(&x, &packed(Some(inject), 320 * R * 2), &c, 100).unwrap_err().to_string().starts_with("the unpacked weights holds"));
+    check_mixer(&x, x.one_pass, &packed(Some(inject), x.down_weight_bytes()), &c, 100).unwrap();
+    // For the exact kernels the final mixer rebuilds its down rows only. In the one pass's order they are spread over the whole buffer.
+    let last = MixerChunk { injection_out: None, ..c };
+    check_mixer(&x, false, &packed(None, 320 * R * 2), &last, 100).unwrap();
+    check_mixer(&x, true, &packed(None, 324 * R * 2), &last, 100).unwrap();
+    assert!(check_mixer(&x, true, &packed(None, 320 * R * 2), &last, 100).unwrap_err().to_string().starts_with("the unpacked weights holds"));
+    assert!(check_mixer(&x, x.one_pass, &packed(Some(inject), 320 * R * 2), &c, 100).unwrap_err().to_string().starts_with("the unpacked weights holds"));
     let plain = mixer(Bf16Storage::Checkpoint);
-    assert_eq!(check_mixer(&plain, &packed(Some(inject), x.down_weight_bytes()), &c, 100).unwrap_err().to_string(), "the plan has no kernel that unpacks 12-bit down weights");
+    assert_eq!(check_mixer(&plain, true, &packed(Some(inject), x.down_weight_bytes()), &c, 100).unwrap_err().to_string(), "the plan has no kernel that unpacks 12-bit down weights");
+}
+
+/// Streams in tiles need room for whole tiles of 128 tokens, and only the one pass takes them.
+#[test]
+fn streams_in_tiles_are_checked_for_whole_tiles_and_the_one_pass() {
+    let x = mixer(Bf16Storage::Checkpoint);
+    let (w, c) = operands(&x, 100);
+    let refused = |one_pass: bool, c: &MixerChunk| check_mixer(&x, one_pass, &w, c, 100).unwrap_err().to_string();
+    let tiled = [MixerChunk { state_tiled: true, ..c }, MixerChunk { out_tiled: true, ..c }];
+    assert_eq!(refused(true, &tiled[0]), "the state holds 2048000 bytes; 100 tokens need 2621440");
+    assert_eq!(refused(true, &tiled[1]), "the combined state holds 2048000 bytes; 100 tokens need 2621440");
+    let (_, whole) = operands(&x, 128);
+    let whole = MixerChunk { state_tiled: true, out_tiled: true, ..whole };
+    check_mixer(&x, true, &w, &whole, 100).unwrap();
+    for c in [MixerChunk { out_tiled: false, ..whole }, MixerChunk { state_tiled: false, ..whole }] {
+        assert_eq!(refused(false, &c), "the exact mixer kernels take streams in rows, not in tiles");
+    }
+    // The one pass reads reordered weights; the exact kernels read the checkpoint's rows where they are.
+    let DownWeights::Bf16 { down, inject, .. } = w.down else { unreachable!() };
+    let bare = MixerWeights { down: DownWeights::Bf16 { down, inject, weights: None }, ..w };
+    assert_eq!(check_mixer(&x, true, &bare, &c, 100).unwrap_err().to_string(), "the one pass needs a buffer for the reordered weights");
+    check_mixer(&x, false, &bare, &c, 100).unwrap();
+}
+
+/// What reads each stream buffer decides its layout: mixers read tiles, everything else rows.
+#[test]
+fn a_chunk_keeps_streams_in_tiles_where_only_mixers_read_them() {
+    for (exact, tokens) in [(false, 16_384), (false, 100), (true, 100)] {
+        let plan = plan_on(&raw(), &GB10, Bf16Storage::Auto);
+        let plan = if exact { plan.with_hc_exact().unwrap() } else { plan };
+        let generated = codegen::generate(&plan);
+        let program = DecodeProgram::build(&plan, 1).unwrap();
+        let chunk = ChunkPlan::new(&program, &program.bind(&generated).unwrap(), tokens).unwrap();
+        let stages: Vec<Stage> = program.stages.iter().map(|s| s.stage).collect();
+        let mixers = || stages.iter().copied().enumerate().filter(|(_, s)| matches!(s, Stage::MixAttention { .. } | Stage::MixMoe { .. }));
+        // The stage after the next block output reads the streams.
+        let rows: Vec<Stage> = mixers().filter(|&(_, s)| !chunk.tiled(s)).map(|(_, s)| s).collect();
+        let want: Vec<Stage> = mixers().filter(|&(i, _)| exact || matches!(stages[i + 2], Stage::Ple { .. } | Stage::MixFinal)).map(|(_, s)| s).collect();
+        assert_eq!(rows, want);
+        assert_eq!(rows.len(), if exact { 96 } else { 2 });
+        assert!(!chunk.tiled(Stage::Embed) && !chunk.tiled(Stage::MixFinal));
+        for (_, stage) in mixers() {
+            let r = chunk.values().range(Buffer::Output(stage, "wide")).unwrap();
+            let held = if chunk.tiled(stage) { u64::from(tokens).next_multiple_of(128) } else { u64::from(tokens) };
+            assert_eq!(r.end - r.start, held * R * 2, "{stage:?}");
+        }
+        let tap = Stage::MixAttention { layer: 6 };
+        assert_eq!(chunk.tiled(tap), !exact);
+        let chunk = chunk.keep_rows(&[tap]);
+        assert!(!chunk.tiled(tap) && chunk.tiled(Stage::MixMoe { layer: 6 }) != exact);
+    }
 }
 
 #[test]
-fn a_chunk_with_12_bit_down_weights_holds_one_mixers_unpacked_rows() {
-    let plan = plan_on(&raw(), &GB10, Bf16Storage::Bf12);
-    let generated = codegen::generate(&plan);
-    let program = DecodeProgram::build(&plan, 1).unwrap();
-    let chunk = ChunkPlan::new(&program, &program.bind(&generated).unwrap(), 16_384).unwrap();
-    for stage in [Stage::MixAttention { layer: 0 }, Stage::MixMoe { layer: 47 }] {
-        let r = chunk.values().range(Buffer::Output(stage, "weights")).unwrap();
-        assert_eq!(r.end - r.start, 324 * R * 2);
+fn a_chunk_holds_one_mixers_rebuilt_or_reordered_weights() {
+    for storage in [Bf16Storage::Bf12, Bf16Storage::Checkpoint] {
+        let plan = plan_on(&raw(), &GB10, storage);
+        let generated = codegen::generate(&plan);
+        let program = DecodeProgram::build(&plan, 1).unwrap();
+        let chunk = ChunkPlan::new(&program, &program.bind(&generated).unwrap(), 16_384).unwrap();
+        for stage in [Stage::MixAttention { layer: 0 }, Stage::MixMoe { layer: 47 }] {
+            let r = chunk.values().range(Buffer::Output(stage, "weights")).unwrap();
+            assert_eq!(r.end - r.start, 324 * R * 2);
+        }
     }
 }

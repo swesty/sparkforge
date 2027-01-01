@@ -180,6 +180,9 @@ impl DecodeMemory {
     ) -> Result<Self> {
         anyhow::ensure!(capacity.checked_add(block).is_some_and(|end| end <= plan.max_pos),
             "{capacity} positions and a block of {block} rows exceed the {} positions both models have", plan.max_pos);
+        // The drafter reads the tapped layers' streams by row.
+        let taps = program.drafter_places(plan)?.taps;
+        let chunk = chunk.map(|c| c.keep_rows(&taps));
         let (room, drafts) = round_room(program, capacity)?;
         let mut memory = Self::prepare(program, bound, checkpoint, PleMode::Resident, room, drafts + 2, chunk)?;
         memory.overhead = [drafter.copy_bytes(), drafter.overhead_bytes(plan)]

@@ -159,8 +159,9 @@ impl<'a> ChunkBuffers<'a> {
         const DOWN: &str = "gemv_hc_down_inject";
         let arg = |name: &'static str| self.span(self.bound_as(stage, DOWN, name)?);
         let own = |name| self.span(Buffer::Output(stage, name));
+        let one_pass = self.program.plan.hc_prefill.as_ref().context("a prompt chunk needs a mixer prefill plan")?.one_pass;
         let down = if self.bound_as(stage, DOWN, "W_down").is_ok() {
-            DownWeights::Bf16 { down: arg("W_down")?, inject: Some(arg("W_inject")?) }
+            DownWeights::Bf16 { down: arg("W_down")?, inject: Some(arg("W_inject")?), weights: one_pass.then(|| own("weights")).transpose()? }
         } else {
             let packed = |[rows, table, escapes]: [&'static str; 3]| anyhow::Ok(PackedRows { rows: arg(rows)?, table: arg(table)?, escapes: arg(escapes)? });
             DownWeights::Packed {
@@ -176,8 +177,9 @@ impl<'a> ChunkBuffers<'a> {
         };
         let (rows, injection) = (own("down")?, self.span(Buffer::View(stage, "down", 0))?);
         let out = self.span(self.bound_as(stage, "gemv_hc_up", "out")?)?;
+        let state_tiled = matches!(self.bound_as(stage, DOWN, "state")?, Buffer::Output(from, _) if self.chunk.tiled(from));
         Ok((weights, MixerChunk {
-            state: arg("state")?, pending, state_out: arg("state_out")?, factors: own("factors")?, partials: own("partials")?,
+            state: arg("state")?, state_tiled, pending, state_out: arg("state_out")?, out_tiled: self.chunk.tiled(stage), factors: own("factors")?, partials: own("partials")?,
             activated: Span { ptr: rows.ptr, bytes: injection.ptr - rows.ptr }, injection_out: Some(injection),
             out: if matches!(stage, Stage::MixAttention { .. }) { Rows::Mx8(quantized(out)) } else { Rows::Bf16(out) },
         }))
