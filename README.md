@@ -42,7 +42,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
   merged as `c5b9214`; `main` has not been timed since.
 - **Time to first token:** a cold 16K prompt takes 2.58 s, 1.82× faster than vLLM without speculation and 1.72 times the
-  1.5 s target. Timed at `e5de448`, which keeps the HyperConnection mixers' streams in tiles (SHA-1597); 2.62 s on `main` before it, in the same session. Both have the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
+  1.5 s target. Timed at `e5de448`, which keeps the HyperConnection mixers' streams in tiles (SHA-1597); 2.62 s on `main` before it, in the same session. SHA-1588's grouped `gate_up` (two gate/up pairs in one 512-thread block) took another 20 ms off in its own
+  pairs on `main` before SHA-1597, 2.61 against 2.63 s (medians of 4); the two together are not yet timed. Both have the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
   because more of the PLE table is read from the SSD. `--ple resident` keeps the table in GPU memory and copies the rows there:
   the prose prompt then took 2.61 and 2.69 s against 2.81 s on disk at `7d9d957`, for 26.8 GiB more memory (SHA-1458). `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
   are from when it fed the decode graph one token at a time. The GPU is never idle in a chunk, so only faster kernels can

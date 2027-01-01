@@ -7,7 +7,9 @@ Author: swesty
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
 MTP rows added 2026-12-30 from SHA-1433's runs (sparkforge `a3f66e7` and `2f4c448`; no new search of published work).
-Last checked: 2026-12-30 (the activation quantizers folded into the kernels before them, SHA-1457 at `c3390aa`, and nothing newer published; before that, the MoE layer's shared expert on the MXFP8 GEMMs, SHA-1349, and folded into three kernels, SHA-1429 at `2be2a63`; the MXFP8 GEMM built in SHA-776, changed and timed in SHA-1352, at `d6e46a2`, and that change re-timed in SHA-1353 on 2026-12-27; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
+Last checked: 2027-01-01 (the grouped `gate_up` with two gate/up pairs a 512-thread block at BM 128, SHA-1588 at `4d939f6`, profiled with Nsight Compute and
+timed against `d6eb91f`; published work searched 2026-12-30 to 2026-12-31 in SHA-1588's planning check, nothing newer found;
+before that, 2026-12-30: the activation quantizers folded into the kernels before them, SHA-1457 at `c3390aa`, and nothing newer published; before that, the MoE layer's shared expert on the MXFP8 GEMMs, SHA-1349, and folded into three kernels, SHA-1429 at `2be2a63`; the MXFP8 GEMM built in SHA-776, changed and timed in SHA-1352, at `d6e46a2`, and that change re-timed in SHA-1353 on 2026-12-27; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
 `0aec3f1`, before that change, in SHA-1314; the BF16 GEMM at M = 16,384 measured in SHA-777 at `ee43c07`, run
 probes:runs/2026-12-25-SHA-777-moe-prefill-layer-cycle5; published work searched for 2025-01-01 to 2026-12-20 in the
 SHA-759 planning check, to 2026-12-24 in SHA-1314's, to 2026-12-25 in SHA-1323's and, for MXFP8, to 2026-12-26 in SHA-776's and SHA-1352's and to 2026-12-28 in SHA-1349's (nothing newer than FlashInfer PR 11292) and SHA-1429's (two ideas, below); FlashInfer 0.7.7 measured on
@@ -159,8 +161,10 @@ spread, launches rotated over expert-table copies so the weights come from DRAM.
   uses 18% of their rounding bound: the running sum can reach about 27, where a BF16 step is 0.125, and ends near 14.7
   (measured: probes:SHA-1346-atomic-bound). Since SHA-1346 `verify` holds the atomic path to that bound at every token
   and column. The old limit also passed a `down` that skips one row's add, at 2,048 and 4,096 tokens.
-- Design: 8 warps, BN = BK = 128, two blocks per SM. `gate_up` has 2 stages at BM = 128 (43,008 B of shared memory) and 3 at
-  BM = 64 (46,592 B). `down` keeps 64 rows' whole activations in shared memory beside 2 weight stages (43,776 B) and walks
+- Design: 8 warps, BN = BK = 128, two blocks per SM. `gate_up` had 2 stages at BM = 128 (43,008 B of shared memory) until SHA-1588,
+  and has 3 at BM = 64 (46,592 B). Since SHA-1588, at BM = 128 one 16-warp block an SM takes two adjacent gate/up pairs over the
+  same rows, 3 stages, 93,184 B: `gate_up` 7.54 ms [7.53–7.70] against 7.86 [7.70–7.87] over five pairs, and a cold 16K prompt
+  20 ms faster ("Tried", SHA-1588). `down` keeps 64 rows' whole activations in shared memory beside 2 weight stages (43,776 B) and walks
   its N group, at most 5 tiles. At most 128 registers a thread. cp.async, the decode GEMV's packed experts read directly, each token
   quantized once per layer. In `gate_up`'s epilogue the gate warps write their values to shared memory and the up warps
   replace them with SiLU(gate) × up (BM × 68 f32). `down` reads its rows' token indices once and adds with `red`. Every
@@ -289,49 +293,41 @@ layout is 10–22% faster on `gate_up` (1,280 × 2,560) and 3–10% slower on `d
 `down` (unverified). That untuned tile reaches 201–226 TFLOPS at M = 16,384, 40–45% of peak. Neither a second copy of
 the experts nor a change to the decode GEMV (SHA-916) is needed.
 
-### Where the 16K layer's time goes (SHA-1314, before SHA-1323)
+### Where the 16K layer's time goes (SHA-1588, the kernels SHA-1323 and SHA-1455 shipped)
 
-These counters are from the kernels before SHA-1323 gave them two blocks per SM and `down` its single index read. The
-shipped kernels have not been profiled.
+**A third of each grouped kernel's samples wait for the next K step's copies, and nothing is saturated.** Measured on
+spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, Nsight Compute 2025.3.1, clocks not locked, vLLM lane resident and idle,
+2026-12-31), sparkforge `d6eb91f` (the kernels before SHA-1588's `gate_up`), layer 47's replayed routes, the first 16K
+launch of each kernel with a cold L2, and all ten `down` launches back to back with the cache as the last launch left it:
+probes:SHA-1588-moe-prefill-ncu/README.md. ncu times run about 1.2x the bench: use the bench for times and these for
+shares and bytes. SHA-1314's counters for the kernels before SHA-1323 are in probes:SHA-1314-prefill-ncu/README.md.
 
-**Neither grouped kernel saturates DRAM bandwidth or the tensor cores.** `down` spends its time in its output stage and
-`gate_up` in its loads. The counters do not say how much of a load's wait is DRAM latency and how much is L2 or the SM's
-own queues. Measured on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, Nsight Compute 2025.3.1, clocks not
-locked, vLLM lane resident and idle, 2026-12-24), sparkforge `0aec3f1`, layer 47's replayed routes, cold L2:
-probes:SHA-1314-prefill-ncu/README.md.
+| 16K launch | `gate_up` | `down` (1 of 10) | `down`, all ten | `gate_up`, SHA-1588 (512 threads) |
+|---|---|---|---|---|
+| ncu time | 7.81 ms | 0.86 ms | 9.23 ms | 7.39 ms |
+| registers, blocks per SM, warps active | 128, 2, 31% | 112, 2, 32% | | 128, 1, 33% |
+| tensor pipe (instructions x 4 / active SM cycles) | 33% | 14% | | 36% |
+| DRAM read (`lts__d_sectors_fill_sysmem` x 32 B) | 1,008 MB, 129 GB/s | 113 MB, 131 GB/s | **1,134 MB** | 1,009 MB, 136 GB/s |
+| L2 reads, hit rate | 7,395 MB, 86% | 353 MB, 78% | 3,530 MB | **4,988 MB**, 80% |
+| ncu speed of light: L2 / SM | 54% / 40% | 46% / 27% | | |
+| warp samples: prologue / K-loop loads / K-loop math / epilogue | 4 / **61** / 25 / 10% | 17 / **52** / 31 / 0.1% | | 6 / 43 / 37 / 14% |
+| samples on the K step's `wait_group` and barrier | **31%** | **35%** | | 16% |
+| K-loop stalls: long scoreboard / MIO / math pipe | 21.4 / 11.7 / 7.5% | 20.2 / 8.8 / 2.3% | | 6.8 / 15.5 / **20.7%** |
 
-| first 16K launch | `gate_up` | `down` (1 of 10) |
-|---|---|---|
-| time | 9.12 ms | 1.35 ms |
-| tensor pipe active | 28% | 10% |
-| DRAM read | 1,010 MB, 111 GB/s | 114 MB, 84 GB/s |
-| L2 reads, hit rate | 775 GB/s, 86% | 286 GB/s, 80% |
-| registers per thread, blocks per SM | 152, 1 | 148, 1 |
-| warp samples: prologue / K-loop loads / K-loop math / epilogue | 9 / **44** / 33 / 14% | 14 / 12 / 12 / **63%** |
-
-The three causes SHA-759 listed, and the two SHA-1314 added:
-
-- **`down`'s short K loop: half right.** The epilogue dominates (63% of samples). Filling the pipeline does not: the
-  prologue that contains the fill is 14%.
-- **Each N group re-reading the 59 MB intermediate: real, but it does not saturate DRAM.** A launch reads 114 MB from DRAM, and 59 MB
-  of intermediate, 40 MB of weights and 8 MB of accumulator predict 107. It does so at 84 GB/s, a third of the 262.6 peak.
-- **The atomics' L2 traffic: does not saturate L2.** L2 is a third busy (`lts__throughput` 33% of peak; the atomics' sectors
-  are 11%). What costs time is waiting on each one. `mp_down` reads `row_token[first + lr]` inside the output loop, so a
-  thread reads the token index from global memory again before each of its 32 atomics, and 43% of the kernel's samples
-  wait for that value. The atomics also return a value ([../gb10.md](../gb10.md#measuring-on-gb10)).
-- **`gate_up` bound by its epilogue: no** (14%). **By gathering token rows: partly.** The K loop's loads are 44% of
-  samples: rows and their scales 11%, weight tiles and their scales 12%, waiting for the copies and the barrier 9%,
-  address work the rest. With no loads in the loop (wrong results, a bound) `gate_up` takes 5.90 ms, so they cost at most
-  3.4 ms.
-- **One block per SM, a cause nobody had listed.** 148–152 registers and 84,992 B of shared memory allow one 8-warp block,
-  so an SM's tensor cores idle while that block loads or writes.
-
-**The weight floor leaves out half the traffic.** With a cold L2 before every launch a layer moves about 2.36 GB:
-`gate_up` 1,010 MB in and 131 MB out, `down`'s ten launches 1,134 MB in (all ten counted) and 84 MB out (computed). That
-is 9.0 ms at 262.6 GB/s, against 4.59 ms for the weights alone. It is an estimate for cold launches, not a floor for the
-real sequence (unverified arithmetic): back to back, a launch may find part of the intermediate or the accumulator still
-in L2, and nobody has counted that. If little is retained, getting well under 9.0 ms needs less traffic as well as a
-faster kernel.
+- **Both kernels are bound by load latency at their tile shapes (inference from the stall reasons).** DRAM runs at half
+  the 262.6 GB/s peak, L2 at about half its peak, the tensor pipe at a third and a seventh. With 2 stages only one
+  stage's copies overlap the math, and a third stage does not fit two blocks on an SM.
+- **`down`'s output stage is solved.** 0.1% of its samples, against 63% before SHA-1323's single index read and `red`.
+- **The ten `down` launches keep nothing for each other in L2 (measured).** Back to back, each still fills 113 MB from
+  DRAM, as a cold one does; about 59 MB of it is the intermediate, read again by each of the ten N groups (590 MB of
+  1,134). SHA-1314's estimate of 2.36 GB a layer, 9.0 ms at 262.6 GB/s, is therefore what the real sequence moves too.
+- **Global loads use 11.8 (`gate_up`) and 13.9 (`down`) of each 32-byte sector they fetch from L2** (ncu's memory
+  table). The 8-byte scale copies are one cause; the rest was not split.
+- **One 16-warp `gate_up` block an SM (shipped at BM 128 in SHA-1588) removes most of the wait for global data** (long
+  scoreboard 21.4 to 6.8% of samples, L2 reads down a third) **and moves the stall to the tensor pipe and the copy
+  queue**: math-pipe throttle 7.5 to 20.7% with the pipe 36% busy on average, MIO 11.7 to 15.5%. That the block's
+  16 warps reach the copies and the `mma` in step, where two blocks had staggered them, is an inference; issuing the copies
+  between the two `mma` steps (v2 in "Tried") made it slower.
 
 ## Tried, and what happened
 
@@ -375,6 +371,33 @@ one prefill kernel". Less time, with the 1/64-a-side interval:
 - **The prototype's 8–12% overstated it.** Its 4-byte copies multiplied by a run-time K. With N and K compiled in, as the
   shipped kernels have them, its 4-byte form is about 4% faster at M = 4,096 and its 16-byte form is unchanged (three
   rounds on `gdn_in_proj`, `compiled-shape.txt`).
+
+In SHA-1588 (measured on spark-5, GB10, driver 580.178.04, CUDA 13.0.88, 2027-01-01; `verify --bench --moe-routes
+--prefill-tokens 16384` in alternating pairs against `main` at `d6eb91f`, lane resident and idle, runs with `gpu_shared: no` and
+`cpu_shared: no`; patches, `series.sh` and `table.py` in probes:SHA-1588-moe-prefill-ncu/variants, runs
+probes:runs/2026-12-31-SHA-1588-v1-* to 2027-01-01-SHA-1588-v4r-*; ms, median [range] of the clean runs). `gate_up` with more
+warps over the same rows, from the counters in "Where the 16K layer's time goes":
+
+| variant | clean pairs | 4K layer | 16K `gate_up` | 16K `down` | 16K layer |
+|---|---|---|---|---|---|
+| v1: two gate/up pairs a 512-thread block, one block an SM, at BM 64 and 128 | 2–3 | 6.95 → 7.07 | 7.82 → 7.58 | 8.12 → 8.16 | 16.32 → 16.31 |
+| v2: v1, each stage's copies issued between the two `mma` steps | 3–4 | 6.97 → 7.08 | 7.81 → **8.00** | 8.24 → 7.95 | 16.67 → 16.46 |
+| v3: v1 at BM 128 only, and `down` as one 16-warp block, 4 stages (87,552 B) | 4 | 7.23 → 7.21 | 7.99 → 7.71 | 8.25 → 8.22 | 16.71 → 16.51 |
+| **v4, shipped: v1 at BM 128 only** (BM 64 keeps one pair) | 5 | 7.08 → 7.08 | 7.86 [7.70–7.87] → **7.54** [7.53–7.70] | 8.17 → 8.02 | 16.35 → 16.40 |
+
+- **The wide `gate_up` is faster in every clean pair at 16K (11 of 11 over v1, v3 and v4), by 0.09 to 0.47 ms.** At 4K (BM 64)
+  it gained nothing and the layer read 0.1 ms slower, so the planner takes two pairs only at BM 128.
+- **Issuing the copies between the `mma` steps made it slower** (v2). **A 16-warp `down` gained nothing** (v3): 8.25 against
+  8.22 ms.
+- **The layer bench does not show the gain, and the prompt does.** Its layer times drift by about 0.2 ms from run to run, as
+  much as the gain: with the lane stopped, `gate_up` read 7.86 and 7.80 ms against 8.06 and 8.09, and the layer 16.85 and 16.72
+  against 16.90 and 16.67 (runs `-alone-*`). A cold 16K prompt (`generate`, the harness prompt, page cache dropped, one stop of
+  the lane, probes:SHA-1588-moe-prefill-ncu/ttft.sh) took 2,602 to 2,611 ms against 2,622 to 2,629 on `main` in four
+  alternating pairs, 16 to 22 ms less in each, and 2,559 to 2,569 warm against 2,573 to 2,589; 48 layers × 0.25 ms predicts 12.
+  Six of those eight runs saw 1.3 to 2.1 cores of kernel and monitoring work in one or two readings during the checkpoint load,
+  none during the prompt (runs `-ttft-*`).
+- **The shipped kernel's counters** (v1's, at BM 128) are in "Where the 16K layer's time goes": the copies wait less, and the
+  tensor pipe and the copy queue now stall it. Lowering that is open.
 
 In SHA-1455 (measured on spark-5, 2026-12-29, `verify --bench --moe-routes`, lane resident and idle, runs with
 `gpu_shared: no` and `cpu_shared: no`; prototype patch, variants and `table.py` in probes:SHA-1455-down-tiles, runs
@@ -444,7 +467,8 @@ token and no other sparkforge ran during it:
 - **32K chunks cost more per token than 16K, in `down`.** It takes 24.9 ms for 32,768 tokens against 8.56 for 16,384, and
   BM = 64 is faster there (23.3). See "Open questions".
 
-In SHA-1314 (measured on spark-5 as in "Where the 16K layer's time goes"; patches over `0aec3f1`;
+In SHA-1314 (measured on spark-5, GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-24, vLLM lane resident and idle; its
+counters in probes:SHA-1314-prefill-ncu/README.md; patches over `0aec3f1`;
 SHA-1323 built on v2 and v6; runs probes:runs/2026-12-24-SHA-1314-variant-*, `verify --bench --moe-routes`, ms at 16K):
 
 | variant | runs | `gate_up` | `down` | layer | layer at 4K |
@@ -507,7 +531,7 @@ MXFP8, 2026-12-26 (SHA-776, SHA-1352), for sm_120 and sm_121 block-scaled FP4 GE
 | Grouped W4A4 GEMM sized so that two blocks fit on an SM: 256 threads, BM 64 or 128, 2 `cp.async` stages, `__launch_bounds__(256, 2)`. Optionally one block runs several N tiles in a row through one pipeline, so a short-K `down` pays its prologue once | HawkBearPig/dgpp PR #50 (`src/kernels/moe_w4a4.cu`), Apache-2.0, merged 2026-09-25, read 2026-12-24 | GB10, the authors' own: 8,192 tokens × top 10 over 256 experts, gate/up 3.27 ms W4A4 against 5.28 ms W4A16; time to first token 5.4–6.3% lower on two GB10s with Flash Next | The two-block half is shipped (SHA-1323). The N-tile chaining is untried: v6's `down` still spent 29% of its samples in the prologue |
 | Grouped W4A4 prefill MoE with two blocks per SM: BM 128 or 64, 2 or 3 stages, `__launch_bounds__(256, 2)`, and `red` adds in `down` | [ZenCompute/ZenMoE](https://github.com/ZenCompute/ZenMoE), Apache-2.0, `ac33ba984`, 2026-12-17, read 2026-12-25 | RTX 5090, the authors' own: one layer at 8,192 tokens 597.4 µs. No GB10 number | Nothing new: SHA-1323 reached the same shape from GB10's own limits, with no code taken |
 | `gate_up` epilogue where the up warps hand their sums to the gate warps through shared memory | [zephel01/abyss](https://github.com/zephel01/abyss) `src/prefill/moe_fp4.cuh`, MIT, `f7eaf9d9`, 2026-11-23, read 2026-12-25; sm_120 only | no number copied | The same halving of the epilogue's buffer as SHA-1323's, in the other direction; shipped here, with no code taken |
-| Grouped W4A4 MoE with one 512-thread block per SM over 64 rows × 256 weight columns | [niko1221/strata](https://github.com/niko1221/strata) `engine/src/prefill/moe_fp4_tc.cu`, MIT, `464a7bde`, 2026-12-25, read the same day; builds for sm_120 and sm_121 | no number copied | One wide block against two narrow ones: whether sharing one expert's token rows over 256 columns lowers `gate_up`'s load cost |
+| Tried in SHA-1588, shipped at BM 128 ("Tried"): grouped W4A4 MoE with one 512-thread block per SM over 64 rows × 256 weight columns | [niko1221/strata](https://github.com/niko1221/strata) `engine/src/prefill/moe_fp4_tc.cu`, MIT, `464a7bde`, 2026-12-25, read the same day; builds for sm_120 and sm_121 | no number copied | One wide block against two narrow ones: whether sharing one expert's token rows over 256 columns lowers `gate_up`'s load cost |
 | 128-token blocks for short dense NVFP4 chunks on sm_121 | jesdga95/basalt PR #4117, MIT, opened 2026-12-22, still open | see the PR; no number copied | Tile height for short chunks, not 16K |
 | Slicing the HyperConnection prefill into 256–320-token pieces that stay in L2, with 64 × 64 TMA tiles for medium widths | jesdga95/basalt PR #4022, MIT, opened 2026-12-22, still open | GB10, the authors' own: 16,384-token prefill 1.37% faster | Keeping an intermediate in L2 instead of DRAM, the idea `down`'s 59 MB intermediate would need |
 | cuDNN in place of b12x for dense MXFP8 above M = 1,024 on SM12x | FlashInfer PR #11292, Apache-2.0, open, read 2026-12-26 | 1.07–1.22× | Agrees with the table above: cuDNN is the bar at M = 4,096 on three of the four shapes |
@@ -536,8 +560,9 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
 - **Closed (SHA-759, again in SHA-1323): BM = 64 or 128?** The 256-rows-per-expert threshold holds on replayed routes,
   with one block per SM and with two; timings under "Tried".
 - **Closed (SHA-1314): why is the grouped layer 4.5× its weight floor at 16K?** `down` re-reads a token index before every
-  atomic, `gate_up` is held up by its loads, and only one block fits on an SM. Counters under "Where the 16K layer's time
-  goes", the fix (SHA-1323) under "Tried". The layer was then 3.8× its floor.
+  atomic, `gate_up` is held up by its loads, and only one block fits on an SM. Counters in
+  probes:SHA-1314-prefill-ncu/README.md, the fix (SHA-1323) under "Tried". The layer was then 3.8× its floor; the
+  shipped kernels' counters (SHA-1588) are under "Where the 16K layer's time goes".
 - **Why does `down` cost 2.9 times as much for twice the tokens at 32K?** (Measured before SHA-1455; not timed since.) It
   launches one N group at a time, sized so the accumulator slice stays in half the L2 (a third since SHA-1455), so at 32K it makes twice the launches and each reads the whole intermediate,
   now 118 MB (code, and arithmetic; that this is the cause is unverified). Decision experiment, only if 32K chunks are
@@ -545,9 +570,10 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
   of each.
 - **How much of `gate_up`'s load cost can go?** Partly answered (SHA-1455, "Tried"): at 16K the weight loads are worth at
   most 2.0 ms and the row loads 1.7, of 7.9. A warp that copies weights in bulk, and L2 prefetches, did not recover the
-  weight half. Untried: one 512-thread block over 256 columns, which would gather each token row half as often (strata's
-  shape, "Published" below; an idea, no gain estimated). Decision experiment: that block at 4K and 16K, `verify --bench
-  --moe-routes`, lane up.
+  weight half. One 512-thread block over 256 columns (strata's shape) shipped in SHA-1588 at BM 128: 0.3 ms off `gate_up` at
+  16K, nothing at 4K ("Tried"). Its samples now stall on the tensor pipe (20.7%) and the copy queue (15.5%) with the pipe 36%
+  busy; what would lower those is open. Decision experiment: ncu on the shipped kernel with the epilogue's quantize moved to a
+  second pass, to see whether its 14% of samples is the next cost.
 - **Closed (SHA-1455): does chaining N tiles in one block help `down`?** Not at 16K by itself. A block that also keeps its
   rows' activations in shared memory does; timings under "Tried".
 - **What does the 70% kernel on `out` look like?** (Still open after SHA-1352, whose kernel is at 66% there at M = 4,096 and 70% at 16,384.) FlashInfer's cuDNN backend reaches 70–71% of peak on `out` at
