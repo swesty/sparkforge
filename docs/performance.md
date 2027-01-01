@@ -13,7 +13,8 @@ speculation (31.5–31.8 tok/s against 28.33), and 26–27% slower than vLLM's p
 decoding (43.0). On another workload, the fleet's 8 A/B prompts, sparkforge's speculative decoding is ahead of vLLM's: 63.8 tok/s with the DFlash2
 drafter at a fixed 5 drafts (SHA-884) against 60.9, and 55.8 with the MTP layer (SHA-775) against 51.6. Choosing the draft count every round, now the default,
 is 7.8% faster than 5 on the six of those prompts that could be compared (SHA-1545). vLLM's rates include HTTP streaming. A cold 16K prompt reaches its first token in 2.58 s against vLLM's 4.70 s, 1.82× faster and 1.72 times
-the project's 1.5 s target.
+the project's 1.5 s target. SHA-1588's grouped `gate_up` took 20 ms off the same prompt in pairs before SHA-1597 merged; the two
+together are not yet timed.
 
 The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
 `Qwen3.8-Flash-Next-NVFP4`, greedy decoding, 256 output tokens, and the same pre-tokenized prompts for
@@ -77,6 +78,8 @@ the default without `--mtp` or `--drafter`) except the one marked resident (`--p
 |---|---|---|---|---|
 | the harness's, one repeated passage: vLLM's 4.70 s | `e5de448`, the mixers' streams in tiles and their down weights in step order (SHA-1597) | **2,571, 2,582 and 2,578 ms** | 49 to 54 ms | 2027-01-01, SHA-1597, `ttft-change-1`, `-2`, `-3` |
 | the same | `3c060e5`, `main` before it | 2,625, 2,620 and 2,635 ms | 51 to 54 ms | 2027-01-01, SHA-1597, `ttft-main-1`, `-2`, `-3` |
+| the same | `4d939f6`, the grouped `gate_up` with two gate/up pairs a 512-thread block at BM 128 (SHA-1588), before SHA-1597 | 2,606, 2,605, **2,602** and 2,611 ms | 51 to 53 ms | 2027-01-01, SHA-1588, `ttft-change-1` to `-4` |
+| the same | `d6eb91f`, `main` before it | 2,622, 2,627, 2,623 and **2,629** ms | 50 to 54 ms | 2027-01-01, SHA-1588, `ttft-main-1` to `-4` |
 | the same | `c3390aa`, activation quantizers folded into the kernels before them (SHA-1457) | 2,629 ms | 52 ms | 2026-12-31, SHA-1457, `ttft-change-2` |
 | the same | `7fc8566`, `main` before it | 2,730 and 2,729 ms | 51 and 50 ms | 2026-12-31, SHA-1457, `ttft-main-1`, `-3` |
 | the same | `777fcc3`, one-pass mixer by default (SHA-1430) | 2,763 and 2,753 ms | 52 and 50 ms | 2026-12-30, SHA-1430, `ttft-one-2`, `-3` |
@@ -88,8 +91,8 @@ the default without `--mtp` or `--drafter`) except the one marked resident (`--p
 | the same | `7d9d957`, the table on disk | 2,811, 2,813 and 2,815 ms | 216 to 218 ms | 2026-12-31, SHA-1458, `prose-disk-1`, `-2`, `-3` |
 | the same | `f0842da` | 3,209 to 3,216 ms | 216 to 222 ms | 2026-12-28, SHA-1361, `ckpt-16k-prose-4`, `-5`, `-6` |
 
-vLLM's figure is one run, from another session. The harness prompt warm takes 2,533 to 2,541 ms at `e5de448` against 2,572 to 2,591 at `3c060e5`, and 2,584 ms at `c3390aa` against 2,687 and 2,694 at `7fc8566`. It took 2,720 and 2,716 ms at `777fcc3`, 2,856 with `--hc-exact` (means of 3); 2,048 tokens
-took 624 ms at `f0842da`. The SHA-1458 rows come from three pairs of one binary in ABBA order, in one session. The resident table saved 128 to 208 ms
+vLLM's figure is one run, from another session. The harness prompt warm takes 2,533 to 2,541 ms at `e5de448` against 2,572 to 2,591 at `3c060e5`, 2,559 to 2,569 at `4d939f6` against 2,573 to 2,589 at `d6eb91f`, and 2,584 ms at `c3390aa` against 2,687 and 2,694 at `7fc8566`. It took 2,720 and 2,716 ms at `777fcc3`, 2,856 with `--hc-exact` (means of 3); 2,048 tokens
+took 624 ms at `f0842da`. The SHA-1588 rows come from four pairs in alternating order in one stop of the lane; the change was faster in each, by 16 to 22 ms cold and 4 to 24 warm. Only the bold two read `cpu_shared: no`: in the other six, other processes (the kernel's `rcu_preempt`, `node_exporter`, a short `python3`) used 1.3 to 2.1 cores in one or two 5-second readings, all 5 to 10 s into the checkpoint load and none during the timed prompt. The SHA-1458 rows come from three pairs of one binary in ABBA order, in one session. The resident table saved 128 to 208 ms
 of the 216 to 218 ms read. The third resident run (`prose-resident-1`, 2,711 ms) had a CPU reading of 1.1 cores from other
 processes, so it is not cited. Why the two cited resident runs differ by 80 ms is not known. Resident, the load copied
 26.8 GiB more, took 24 to 31 s longer to copy and 5 s longer to read back, and left 14.9 to 15.7 GiB of `MemAvailable`

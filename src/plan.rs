@@ -697,6 +697,9 @@ pub struct MoePrefillPlan {
     pub warps: u32,
     pub gate_up_stages: u32,
     pub gate_up_smem: u32,
+    /// 64-column gate/up pairs one `gate_up` block computes ([`MOE_PREFILL_GU_PAIRS`]): 8 warps a pair, the pairs sharing
+    /// each stage's gathered rows.
+    pub gate_up_pairs: u32,
     pub down_stages: u32,
     pub down_smem: u32,
     /// The grid's M-tile bound: floor(T k / BM) + min(E, T k). Blocks past the route table's tile
@@ -715,6 +718,22 @@ impl MoePrefillPlan {
     /// [`MOE_PREFILL_DOWN_ROWS`] rows of each with stationary activations, else one per N-tile of the group.
     pub fn down_grid(&self, tiles: u32) -> [u32; 3] {
         [if self.down_stationary { self.bm / MOE_PREFILL_DOWN_ROWS } else { self.down_group }, tiles, 1]
+    }
+
+    /// The grid of one `gemm_moe_gate_up_fp4` launch over `tiles` M-tiles: a block per [`MoePrefillPlan::gate_up_pairs`]
+    /// 64-column gate/up pairs of each.
+    pub fn gate_up_grid(&self, tiles: u32) -> [u32; 3] {
+        [self.inter / 64 / self.gate_up_pairs, tiles, 1]
+    }
+
+    /// Threads of one `gemm_moe_gate_up_fp4` block: 8 warps a gate/up pair.
+    pub fn gate_up_threads(&self) -> u32 {
+        256 * self.gate_up_pairs
+    }
+
+    /// `gate_up` blocks resident on an SM: a block with two pairs takes the room of two.
+    pub fn gate_up_blocks_per_sm(&self) -> u32 {
+        MOE_PREFILL_BLOCKS_PER_SM / self.gate_up_pairs
     }
 
     /// The `down` stage's launches: one per N group of [`MoePrefillPlan::down_group`] 128-column N-tiles.
@@ -788,6 +807,20 @@ pub const MOE_PREFILL_BLOCKS_PER_SM: u32 = 2;
 /// start in different banks.
 pub const MOE_PREFILL_EPI_ROW: u32 = MOE_PREFILL_BN / 2 + 4;
 
+/// 64-column gate/up pairs one `gemm_moe_gate_up_fp4` block computes at BM = 128. Two pairs make a 16-warp block, one
+/// on an SM, whose pairs share each stage's gathered rows (half the row loads of two 8-warp blocks) and whose shared
+/// memory holds a deeper pipeline: 0.24-0.28 ms of 7.8 at 16,384 tokens on GB10 (SHA-1588). At BM = 64 two pairs
+/// gained nothing at 4,096 tokens, so a block there takes one.
+pub const MOE_PREFILL_GU_PAIRS: u32 = 2;
+
+/// Shared memory of `gemm_moe_gate_up_fp4` with `stages` stages at `bm` rows and `pairs` gate/up pairs a block: each
+/// stage holds the gathered rows once and each pair's weights, the epilogue (reusing the stages) a staging buffer a
+/// pair, then the tile's row tokens.
+pub fn moe_prefill_gate_up_smem(bm: u32, stages: u32, pairs: u32) -> u32 {
+    let stage = bm * MOE_PREFILL_A_ROW + bm * (MOE_PREFILL_BK / 16) + pairs * moe_prefill_weight_bytes();
+    (stages * stage).max(pairs * bm * MOE_PREFILL_EPI_ROW * 4) + bm * 8
+}
+
 /// Shared memory of a grouped prefill GEMM with `stages` stages at `bm` rows: the stages (for
 /// `gate_up`, at least the epilogue's staging buffer, which reuses them once the K loop is done),
 /// then the tile's row tokens and routing weights (8 bytes per row). The `gate_up` epilogue stages
@@ -832,7 +865,15 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
     let limit = smem_for_blocks_per_sm(MOE_PREFILL_BLOCKS_PER_SM, t);
     // The most stages of 2, 3 and 4 that fit, and no more than the K loop has blocks.
     let stages = |kdim: u32, gate_up: bool| (2..=4u32).rev().filter(|&s| s <= (kdim / MOE_PREFILL_BK).max(2)).find(|&s| moe_prefill_smem(bm, s, gate_up) <= limit);
-    let (Some(gu), Some(dn)) = (stages(m.hidden, true), stages(e.expert_intermediate, false)) else {
+    // `gate_up` takes MOE_PREFILL_GU_PAIRS pairs a block at BM = 128 where the expert width divides into them and one
+    // block's share of the SM holds 2 stages of them, else one pair; as many stages as fit.
+    let gu_stages = |pairs: u32| {
+        let limit = smem_for_blocks_per_sm(MOE_PREFILL_BLOCKS_PER_SM / pairs, t);
+        (2..=4u32).rev().filter(|&s| s <= (m.hidden / MOE_PREFILL_BK).max(2)).find(|&s| moe_prefill_gate_up_smem(bm, s, pairs) <= limit).map(|s| (pairs, s))
+    };
+    let wide = bm == 128 && (e.expert_intermediate / 64).is_multiple_of(MOE_PREFILL_GU_PAIRS) && MOE_PREFILL_BLOCKS_PER_SM.is_multiple_of(MOE_PREFILL_GU_PAIRS);
+    let gate_up = wide.then(|| gu_stages(MOE_PREFILL_GU_PAIRS)).flatten().or_else(|| gu_stages(1));
+    let (Some((pairs, gu)), Some(dn)) = (gate_up, stages(e.expert_intermediate, false)) else {
         notes.push(format!("the grouped W4A4 prefill GEMMs need {} B of shared memory per block for 2 stages at BM = {bm} (gemm_moe_gate_up_fp4 with its epilogue), above the {limit} B a block may take with {MOE_PREFILL_BLOCKS_PER_SM} on an SM; they are not planned",
             moe_prefill_smem(bm, 2, true)));
         return None;
@@ -855,7 +896,7 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
     Some(MoePrefillPlan {
         experts: e.num_experts, topk: e.experts_per_tok, hidden: m.hidden, inter: e.expert_intermediate, tokens,
         bm, bn: MOE_PREFILL_BN, bk: MOE_PREFILL_BK, warps: 8,
-        gate_up_stages: gu, gate_up_smem: moe_prefill_smem(bm, gu, true),
+        gate_up_stages: gu, gate_up_smem: moe_prefill_gate_up_smem(bm, gu, pairs), gate_up_pairs: pairs,
         down_stages: if down_stationary { 2 } else { dn }, down_smem: if down_stationary { stationary } else { moe_prefill_smem(bm, dn, false) },
         max_tiles: u32::try_from(max_tiles).ok()?, down_group, down_stationary,
     })

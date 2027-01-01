@@ -1223,13 +1223,14 @@ fn print_moe_prefill(p: &plan::Plan) {
             d.ctas, d.state_warps, d.prep_warps, d.block_tokens, d.smem_bytes, d.conv_state_bytes);
     }
     let Some(g) = &p.moe_prefill else { return };
-    println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, {} blocks per SM, smem <= {} B):", g.tokens,
-        plan::MOE_PREFILL_BLOCKS_PER_SM, plan::smem_for_blocks_per_sm(plan::MOE_PREFILL_BLOCKS_PER_SM, &p.target));
-    println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}", "gemm_moe_gate_up_fp4",
-        2 * g.inter, g.hidden, g.bm, g.bn, g.bk, g.gate_up_stages, g.warps, g.gate_up_smem, g.max_tiles);
-    println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}  N group G={} ({} of {} N-tiles), activations {}", "gemm_moe_down_fp4",
-        g.hidden, g.inter, g.down_rows(), g.bn, g.bk, g.down_stages, g.warps, g.down_smem, g.max_tiles, g.down_group, g.down_group, g.hidden / g.bn,
-        if g.down_stationary { "stationary" } else { "streamed" });
+    println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens):", g.tokens);
+    let fits = |blocks: u32| format!("blocks/SM {blocks} (smem <= {})", plan::smem_for_blocks_per_sm(blocks, &p.target));
+    println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6} {}  M-tiles <= {}", "gemm_moe_gate_up_fp4",
+        2 * g.inter, g.hidden, g.bm, g.bn * g.gate_up_pairs, g.bk, g.gate_up_stages, g.warps * g.gate_up_pairs, g.gate_up_smem,
+        fits(g.gate_up_blocks_per_sm()), g.max_tiles);
+    println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6} {}  M-tiles <= {}  N group G={} ({} of {} N-tiles), activations {}", "gemm_moe_down_fp4",
+        g.hidden, g.inter, g.down_rows(), g.bn, g.bk, g.down_stages, g.warps, g.down_smem, fits(plan::MOE_PREFILL_BLOCKS_PER_SM), g.max_tiles, g.down_group,
+        g.down_group, g.hidden / g.bn, if g.down_stationary { "stationary" } else { "streamed" });
     let Some(l) = &p.moe_layer_prefill else { return };
     let s = &l.scratch;
     println!("\nMoE layer at prefill (router, top-k, device route table, MXFP8 shared expert; scratch {} B for {} tokens):", s.total(), l.tokens);

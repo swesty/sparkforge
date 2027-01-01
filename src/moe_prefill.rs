@@ -577,7 +577,7 @@ pub fn layer_launches(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) 
         Launch { kernel: "moe_route_count", grid: [blocks, 1, 1], block: 256 },
         Launch { kernel: "moe_route_scan", grid: [1, 1, 1], block: et },
         Launch { kernel: "moe_route_scatter", grid: [blocks, 1, 1], block: et },
-        Launch { kernel: "gemm_moe_gate_up_fp4", grid: [g.inter / 64, tiles, 1], block: 256 },
+        Launch { kernel: "gemm_moe_gate_up_fp4", grid: g.gate_up_grid(tiles), block: g.gate_up_threads() },
         Launch { kernel: "gemm_moe_down_fp4", grid: g.down_grid(tiles), block: 256 },
         Launch { kernel: "quant_mx8_fp4_rows_gate", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
         shared("gemm_shared_act", &l.shared_gate_up),
@@ -1623,7 +1623,11 @@ mod device {
     }
 
     fn cfg(grid: [u32; 3], smem: u32) -> LaunchConfig {
-        LaunchConfig { grid_dim: (grid[0], grid[1], grid[2]), block_dim: (256, 1, 1), shared_mem_bytes: smem }
+        cfg_block(grid, 256, smem)
+    }
+
+    fn cfg_block(grid: [u32; 3], block: u32, smem: u32) -> LaunchConfig {
+        LaunchConfig { grid_dim: (grid[0], grid[1], grid[2]), block_dim: (block, 1, 1), shared_mem_bytes: smem }
     }
 
     /// One layer's grouped launch, bound to its buffers after [`check_launch`] passed on them. It
@@ -1693,7 +1697,7 @@ mod device {
             unsafe {
                 s.launch_builder(f).arg(&*a.q).arg(&r.row_token).arg(&r.tiles).arg(&r.tile_count)
                     .arg(w.gate_up_weight).arg(w.gate_up_scale).arg(w.weight_scale_2).arg(w.input_scale).arg(&mut *a.inter)
-                    .launch(cfg([p.inter / 64, self.tiles, 1], p.gate_up_smem))?
+                    .launch(cfg_block(p.gate_up_grid(self.tiles), p.gate_up_threads(), p.gate_up_smem))?
             };
             Ok(())
         }
