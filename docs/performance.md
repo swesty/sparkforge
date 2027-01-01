@@ -12,7 +12,7 @@ to each table. Nothing here was re-measured when this page was written.
 speculation (31.5–31.8 tok/s against 28.33), and 26–27% slower than vLLM's production recipe, which uses speculative
 decoding (43.0). On another workload, the fleet's 8 A/B prompts, sparkforge's speculative decoding is ahead of vLLM's: 63.8 tok/s with the DFlash2
 drafter at a fixed 5 drafts (SHA-884) against 60.9, and 55.8 with the MTP layer (SHA-775) against 51.6. Choosing the draft count every round, now the default,
-is 7.8% faster than 5 on the six of those prompts that could be compared (SHA-1545). vLLM's rates include HTTP streaming. A cold 16K prompt reaches its first token in 2.63 s against vLLM's 4.70 s, 1.79× faster and 1.75 times
+is 7.8% faster than 5 on the six of those prompts that could be compared (SHA-1545). vLLM's rates include HTTP streaming. A cold 16K prompt reaches its first token in 2.58 s against vLLM's 4.70 s, 1.82× faster and 1.72 times
 the project's 1.5 s target.
 
 The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
@@ -56,7 +56,7 @@ How to read the table:
 | prompt | vLLM, MTP off | vLLM, MTP on | sparkforge | source |
 |---|---|---|---|---|
 | 4K | 1.22 s | 1.38 s | 140 s | probes §2, §3, §5 |
-| 16K | 4.70 s | 4.98 s | **2.63 s** at `c3390aa` | probes §6 (SHA-914), `runs/2026-12-31-SHA-1457-ttft-change-2` |
+| 16K | 4.70 s | 4.98 s | **2.58 s** at `e5de448` | probes §6 (SHA-914), `runs/2027-01-01-SHA-1597-ttft-change-1` to `-3` |
 | 32K | 9.62 s | 10.1 s | 1,129 s | probes §2, §3, §5 |
 | 128K | not measured cold | not measured cold | about 2 h (7,585 s at `d73117e`) | probes §2, §3 |
 
@@ -75,7 +75,9 @@ the default without `--mtp` or `--drafter`) except the one marked resident (`--p
 
 | prompt | sparkforge | to the first token | of it reading PLE rows from the SSD | runs |
 |---|---|---|---|---|
-| the harness's, one repeated passage: vLLM's 4.70 s | `c3390aa`, activation quantizers folded into the kernels before them (SHA-1457) | **2,629 ms** | 52 ms | 2026-12-31, SHA-1457, `ttft-change-2` |
+| the harness's, one repeated passage: vLLM's 4.70 s | `e5de448`, the mixers' streams in tiles and their down weights in step order (SHA-1597) | **2,571, 2,582 and 2,578 ms** | 49 to 54 ms | 2027-01-01, SHA-1597, `ttft-change-1`, `-2`, `-3` |
+| the same | `3c060e5`, `main` before it | 2,625, 2,620 and 2,635 ms | 51 to 54 ms | 2027-01-01, SHA-1597, `ttft-main-1`, `-2`, `-3` |
+| the same | `c3390aa`, activation quantizers folded into the kernels before them (SHA-1457) | 2,629 ms | 52 ms | 2026-12-31, SHA-1457, `ttft-change-2` |
 | the same | `7fc8566`, `main` before it | 2,730 and 2,729 ms | 51 and 50 ms | 2026-12-31, SHA-1457, `ttft-main-1`, `-3` |
 | the same | `777fcc3`, one-pass mixer by default (SHA-1430) | 2,763 and 2,753 ms | 52 and 50 ms | 2026-12-30, SHA-1430, `ttft-one-2`, `-3` |
 | the same | `777fcc3` with `--hc-exact` | 2,893 ms | 49 ms | 2026-12-30, SHA-1430, `ttft-exact-1` |
@@ -86,7 +88,7 @@ the default without `--mtp` or `--drafter`) except the one marked resident (`--p
 | the same | `7d9d957`, the table on disk | 2,811, 2,813 and 2,815 ms | 216 to 218 ms | 2026-12-31, SHA-1458, `prose-disk-1`, `-2`, `-3` |
 | the same | `f0842da` | 3,209 to 3,216 ms | 216 to 222 ms | 2026-12-28, SHA-1361, `ckpt-16k-prose-4`, `-5`, `-6` |
 
-vLLM's figure is one run, from another session. The harness prompt warm takes 2,584 ms at `c3390aa` against 2,687 and 2,694 at `7fc8566`. It took 2,720 and 2,716 ms at `777fcc3`, 2,856 with `--hc-exact` (means of 3); 2,048 tokens
+vLLM's figure is one run, from another session. The harness prompt warm takes 2,533 to 2,541 ms at `e5de448` against 2,572 to 2,591 at `3c060e5`, and 2,584 ms at `c3390aa` against 2,687 and 2,694 at `7fc8566`. It took 2,720 and 2,716 ms at `777fcc3`, 2,856 with `--hc-exact` (means of 3); 2,048 tokens
 took 624 ms at `f0842da`. The SHA-1458 rows come from three pairs of one binary in ABBA order, in one session. The resident table saved 128 to 208 ms
 of the 216 to 218 ms read. The third resident run (`prose-resident-1`, 2,711 ms) had a CPU reading of 1.1 cores from other
 processes, so it is not cited. Why the two cited resident runs differ by 80 ms is not known. Resident, the load copied
@@ -566,12 +568,12 @@ over the layers that use them; section 1 has the measured prompt.
 | MXFP8 waves | SHA-943 | open | |
 | Prompt: MoE layer, 945 ms at 16K (routed experts 800, shared expert with the quantizer for both 91) | SHA-759, SHA-777, SHA-1323, SHA-1349, SHA-1429, SHA-1455, SHA-1457 | merged | PRs #155, #163, #170, #214; shared expert in three kernels, SHA-1429; `down` with stationary activations, SHA-1455 |
 | Prompt: MXFP8 projections, 163–179 TFLOP/s at 16K (`shared_down` 112) | SHA-776, SHA-1352 | merged | PRs #173, #178 |
-| Prompt: HyperConnection mixers, 0.67–0.70 s at 16K in one pass (exact kernels 0.80–0.85) | SHA-1360, SHA-1380, SHA-1430 | merged; one pass the default after a full accuracy benchmark | PRs #194, #217, #220; SHA-1430 |
+| Prompt: HyperConnection mixers, 0.63–0.64 s at 16K in one pass with the streams in tiles (exact kernels 0.80–0.85) | SHA-1360, SHA-1380, SHA-1430, SHA-1597 | merged; one pass the default after a full accuracy benchmark | PRs #194, #217, #220; SHA-1430; SHA-1597 |
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |
 | Prompt: activation quantizers folded into the kernels before them, about 100 ms less at 16K | SHA-1457 | merged with this change | [`prefill-gemm.md`](../knowledge/playbooks/prefill-gemm.md), sparkforge-probes `SHA-1457-quantizer-folds` |
 | Prompt: QSA sparse attention, 187 ms at 16K | SHA-757 | merged | PR #200 (`14d9722`) |
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
-| Prompt: chunk runner, 2.63 s to the first token at 16K | SHA-1361, SHA-1430 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`); checks: #219 (`d15b600`), #222 (`1b7307a`) |
+| Prompt: chunk runner, 2.58 s to the first token at 16K | SHA-1361, SHA-1430 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`); checks: #219 (`d15b600`), #222 (`1b7307a`) |
 | Correctness gate and logprob harness against the fleet stack | SHA-773 | `sparkforge gate` merged; ticket still open | PR #133 |
 | Flash Next decode against Hugging Face's own model code (step pipe, float32 reference) | SHA-1225 | merged; `sparkforge gate` PASS on both prompt sets: top-1 agreement 94.4% / 95.0% (Hugging Face's own BF16 run: 94.3% / 94.9%), error after layer 48 0.138 / 0.124 against a limit of 0.198. Decode only, up to position 2,560 | PRs #239, #243; run of `660cca7`: sparkforge-probes `SHA-1225-flash-next-golden/engine-2` |
 
