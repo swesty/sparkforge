@@ -1191,9 +1191,9 @@ mod device {
     }
 
     /// The most that a whole prompt's logits may be from a reference with the same rounding, as [`Agreement::within`] takes
-    /// it, with the routed experts on and zeroed. Measured on the checkpoint at 1 to 16,385 tokens: 0.241 and 0.102, always
-    /// the same token. On a small random model at the same lengths but 4,096: 0.393 and 0.089, and once each another token, at
-    /// a gap of 0.469 and 0.094.
+    /// it, with the routed experts on and zeroed. The most measured on the checkpoint at 1 to 16,385 tokens: 0.250 and 0.140,
+    /// once another token, at a gap of 0.5 with the experts on; after up to 7 more tokens 0.440 and 0.110. On a small random
+    /// model at the same lengths but 4,096: 0.393 and 0.089, and once each another token, at a gap of 0.469 and 0.094.
     const MAX_PROMPT: [[f64; 2]; 2] = [[0.5, 2.0], [0.25, 0.5]];
 
     /// Two errors that the limits must catch, one each: the pick's score swapped with the median token's, which hardly
