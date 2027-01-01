@@ -193,6 +193,18 @@ fn a_rounds_drafts_follow_the_confidence_and_the_budget() {
     assert!(AUTO_DRAFTS.is_sorted() && AUTO_ROUND_MS.is_sorted());
 }
 
+/// A plan without one of the rule's counts has no graph for it, and a shorter block fewer confidences than the rule reads.
+#[test]
+fn the_rule_needs_every_count_it_picks_from() {
+    for counts in [&[2, 4][..], &[2, 4, 6], &[4, 6, 7], &[]] {
+        let error = CountRule::for_counts(counts).err().unwrap().to_string();
+        assert!(error.contains("picks from [2, 4, 6, 7] drafts") && error.contains(&format!("{counts:?}")), "{error}");
+    }
+    for counts in [&AUTO_DRAFTS[..], &[2, 3, 4, 5, 6, 7]] {
+        assert_eq!(CountRule::for_counts(counts).unwrap().pick(&[10.0; 7], 300), 7);
+    }
+}
+
 /// On recorded scores the rule picks the counts that the offline replay of the design picks with the same numbers
 /// (sparkforge-probes `SHA-1545-draft-scores/rule-fixture.py`): each round's confidences, budget left, count and tokens emitted.
 #[test]

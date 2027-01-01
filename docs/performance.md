@@ -245,7 +245,8 @@ confidences after each round and replays the graph of the count with the best ex
   attempts at one prompt and one at the other left no clean pair. So these means are of six prompts and do not compare with the 63.8 above, which is of eight.
 - **Direct observation:** every output equals plain decode's, at each of the five counts and with the rule, on the 8 short prompts and the 6 long ones, all started from one
   copied prompt state. `generate` gives the same ids with auto and with 5 on all 8. Two sampled runs (temperature 0.8) with one seed give the same ids.
-- **Reading the result after every round costs 0.07 ms a round** on the long prompts, 7 drafts with the read against 7 replayed in batches.
+- **Running rounds one by one costs 0.07 ms a round more than in batches** on the long prompts, at 7 drafts both ways. That covers the host's read after every round and one
+  more drafted block a run. Inference: the block is about 0.06 ms of it (6.22 ms a block, 6 blocks, 621 rounds), so the read itself is too small to tell.
 - **Limits:** the rule's two numbers and its table of round times were set on the 8 short prompts. The long prompts were not used to set them.
 
 Sources: sparkforge-probes `SHA-1545-draft-scores` (README, `logs/rounds-long.log`, `logs/final-summary.txt`) and `runs/2027-01-01-SHA-1545-gen-*`.

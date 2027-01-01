@@ -128,6 +128,13 @@ impl CountRule {
         let ms = Self::PRIOR_ROUNDS * AUTO_ROUND_MS.iter().sum::<f64>() / AUTO_ROUND_MS.len() as f64;
         Self { tokens: Self::PRIOR_RATE * ms, ms }
     }
+
+    /// The rule for a plan whose rounds verify any of `counts`. Refuses one without every count it picks from: its blocks may also
+    /// have fewer drafts than the rule reads confidences of.
+    pub fn for_counts(counts: &[u32]) -> Result<Self> {
+        anyhow::ensure!(AUTO_DRAFTS.iter().all(|k| counts.contains(k)), "the rule picks from {AUTO_DRAFTS:?} drafts, and the plan has rounds of {counts:?}");
+        Ok(Self::new())
+    }
 }
 
 impl Default for CountRule {

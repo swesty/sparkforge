@@ -82,7 +82,8 @@ A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-
   69.08 tok/s), and 10.3% on six long ones (69.69 against 63.19; the best fixed count there, 6, gives 64.05). On the long ones the fixed counts ran through auto's
   graphs, 7 drafts made and a host read every round, which `--drafts 5` does not pay. It is faster on each of the twelve, and the output is plain decode's (measured: probes:SHA-1545-draft-scores/README.md, spark-5, sparkforge `5227b5e`, 2027-01-01). The replay of recorded scores had predicted 8.4%. In the same kind of replay
   a rule on recent acceptance gains 1.5%, and knowing every count beforehand 20.8%.
-- **The host read this needs after each round costs 0.07 ms** (measured: probes:SHA-1545-draft-scores/logs/rounds-long.log, 7 drafts with the read against 7 in batches).
+- **Running rounds one by one, which this needs, adds 0.07 ms a round to batches** (measured: probes:SHA-1545-draft-scores/logs/rounds-long.log, 7 drafts both ways). It is the
+  host's read after each round and one more drafted block a run. About 0.06 ms is the block (unverified inference: 6 blocks of 6.22 ms over 621 rounds), so the read's own cost is not known, only that it is small.
 - **The output is plain decode's.** All 14 prompts at 5 and 7 drafts, up to 16,000 tokens, and the 8 short ones at the other shapes (measured, same logs).
 - **The drafter accepts what it does in vLLM.** With 7 drafts and the full `lm_head` for them, as in vLLM, the 8 prompts take 869 rounds, inside the 826 to 876 of vLLM's
   four passes (measured: probes:SHA-884-generate/logs-2, probes:SHA-884-dflash2-acceptance runs 4 and 6). Compare whole passes: vLLM's text changes from pass to

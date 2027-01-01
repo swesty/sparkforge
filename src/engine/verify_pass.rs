@@ -123,6 +123,7 @@ impl DecodeProgram<'_> {
         let mut b = Binder::new(generated, plan.target.arch)?;
         let width = |base: &str| format!("{base}_m{rows}");
         let held = plan.buffer_rows(rows);
+        ensure!(rows <= held, "the plan's rounds share buffers of {held} rows, too few for a pass of {rows}");
         let wide = |stage, name| Wide(stage, name, held);
         let row_view = |stage: Stage, name: &'static str, i: u32| -> Result<Buffer> {
             Ok(RowView(stage, name, held, u64::from(i) * self.verify_row_bytes(stage, name)?))

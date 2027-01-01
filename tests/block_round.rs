@@ -213,6 +213,22 @@ fn counts_to_choose_from_rise_and_have_their_widths() {
     assert!(refused(vec![3, 8], &[2, 4, 7]).contains("needs the verify width 5"));
 }
 
+/// A pass wider than the buffers that the plan's rounds share is refused, though its kernels are there.
+#[test]
+fn a_pass_wider_than_the_shared_buffers_is_refused() {
+    let spec = ModelSpec::from_json(&read(FLASH_NEXT), None).unwrap();
+    let opts = PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![3, 4, 5, 8], mtp: None };
+    let plan = plan::build_stored(&spec, &GB10, &opts, Bf16Storage::Auto).unwrap().with_draft_counts(&[2, 4]).unwrap();
+    let (g, program) = (codegen::generate(&plan), DecodeProgram::build(&plan, 1).unwrap());
+    for device_ple in [false, true] {
+        let error = program.bind_verify_with(&g, 8, device_ple).err().unwrap().to_string();
+        assert!(error.contains("share buffers of 5 rows, too few for a pass of 8"), "{error}");
+        for rows in [3, 5] {
+            program.bind_verify_with(&g, rows, device_ple).unwrap();
+        }
+    }
+}
+
 /// Every ordered pair of counts, after a round that accepted none, some and all of its drafts, exactly once.
 #[test]
 fn the_check_changes_from_every_count_to_every_count() {
@@ -471,7 +487,7 @@ fn the_checkpoints_rounds_match_plain_decode_on_gb10() {
     });
 }
 
-/// The rule against 5 drafts, what reading each round's result costs, and the mean round of each count, on the real models with
+/// The rule against 5 drafts, what rounds chosen one by one cost over batches (a read a round and one more drafted block a run), and the mean round of each count, on the real models with
 /// `SPARKFORGE_BLOCK_SHAPE=counts` ([`on_the_checkpoints`]): 5 drafts and the rule's before and after 7 drafts in batches, then 7, 2, 4 and 6
 /// with the read, all from the same state after each prompt. One JSON line a run. Run it with `--ignored --exact --nocapture`.
 #[cfg(feature = "cuda")]

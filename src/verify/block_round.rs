@@ -28,7 +28,7 @@ use crate::engine::program::{DecodeProgram, Stage};
 use crate::input_prefill::Span;
 use crate::plan::Plan;
 use crate::runtime::Engine;
-use crate::speculation::{Chooser, CountRule, AUTO_DRAFTS};
+use crate::speculation::{Chooser, CountRule};
 use crate::weights::Checkpoint;
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::{result, sys, CudaSlice, CudaStream, DevicePtr};
@@ -471,6 +471,8 @@ impl Chooser for Always {
 /// several counts. Each starts from a copy of the state the prompt left, the drafter's cache included, and is compared with plain decode
 /// from it. A prompt longer than `chunks_from` goes in as chunks.
 pub fn time_counts(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, kinds: &[Replay], mut each: impl FnMut(usize, Vec<Timed>) -> Result<()>) -> Result<()> {
+    // Before the minutes a load takes.
+    if kinds.contains(&Replay::Rule) { CountRule::for_counts(&m.plan.draft_counts)?; }
     let cache: u64 = m.drafter_plan.buffers.iter().filter(|b| ["k_cache", "v_cache"].contains(&b.name)).map(|b| b.bytes).sum();
     each_prompt(m, prompts, steps, chunks_from, |memory| memory.arena().bytes() + cache, |i, graph, l, prompted| {
         let (state, s) = (graph.read_arena()?, graph.stream().clone());
@@ -558,9 +560,8 @@ pub fn compare_runs(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_f
     // Beside what a run needs, the host's copy of the arena that both decodes start from.
     each_prompt(m, prompts, steps, chunks_from, |memory| memory.arena().bytes(), |i, graph, l, prompted| {
         let prompt = &prompts[i];
-        let (mut rule, mut turns) = (CountRule::new(), InTurn { counts: &m.plan.draft_counts, round: 0 });
-        let ruled = AUTO_DRAFTS.iter().all(|k| m.plan.draft_counts.contains(k));
-        let chooser = l.programs.chosen.map(|_| if ruled { &mut rule as &mut dyn Chooser } else { &mut turns });
+        let (mut rule, mut turns) = (CountRule::for_counts(&m.plan.draft_counts).ok(), InTurn { counts: &m.plan.draft_counts, round: 0 });
+        let chooser = l.programs.chosen.map(|_| rule.as_mut().map_or(&mut turns as &mut dyn Chooser, |r| r));
         let rounds = |graph: &mut DecodeGraph<'_>| unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[], chooser) }.with_context(|| format!("the rounds after prompt {i}"));
         if prompt.len() > chunks_from {
             let state = graph.read_arena()?;
