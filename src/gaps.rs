@@ -516,7 +516,7 @@ pub fn facets(entry: &str) -> Option<Facets> {
         // The MoE layer at prefill: the router GEMM and the shared combine (it reads the gate's weight row).
         "gemm_moe_router" | "moe_prefill_shared_combine" => Weights::Matrix,
         // The mixers at prefill: the down (and its 12-bit unpack) and up products.
-        "hc_prefill_unpack" | "hc_prefill_down" | "hc_prefill_combine_down" | "hc_prefill_up" | "hc_prefill_up_mx8" => Weights::Matrix,
+        "hc_prefill_unpack" | "hc_prefill_repack" | "hc_prefill_down" | "hc_prefill_combine_down" | "hc_prefill_up" | "hc_prefill_up_mx8" => Weights::Matrix,
         "embed_gather" | "ple_ngram_gather" | "embed_prefill" | "ple_prefill_gather" | "ple_prefill_rows" => Weights::Table,
         "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "qsa_prefill_prep" | "qsa_prefill_attention" | "qsa_prefill_attention_mx8" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
         "gdn_conv1d" | "gdn_prefill" | "gdn_prefill_mx8" | "ple_conv_norm_apply" | "ple_prefill_apply" => Weights::Filter,

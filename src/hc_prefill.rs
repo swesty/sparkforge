@@ -5,7 +5,7 @@
 use crate::bf12;
 use crate::input_prefill::{check, Rows, Span, Use};
 use crate::plan::HcPrefillPlan;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 
 /// A mixer matrix stored in 12 bits by thread (`crate::bf12`), as the loader leaves it.
 #[derive(Debug, Clone, Copy)]
@@ -18,9 +18,10 @@ pub struct PackedRows {
 /// The down matrix and, in every mixer but the final one, the injection matrix.
 #[derive(Debug, Clone, Copy)]
 pub enum DownWeights {
-    /// BF16 `[lowrank][S x H]` and `[S][S x H]`.
-    Bf16 { down: Span, inject: Option<Span> },
-    /// 12-bit rows, rebuilt into `weights` before the mixer runs: scratch that mixers may share.
+    /// BF16 `[lowrank][S x H]` and `[S][S x H]`. The one pass copies them into `weights` first, in the order it reads; the
+    /// exact kernels read them where they are. `weights` is scratch that mixers may share, as below.
+    Bf16 { down: Span, inject: Option<Span>, weights: Option<Span> },
+    /// 12-bit rows, rebuilt into `weights` before the mixer runs.
     Packed { down: PackedRows, inject: Option<PackedRows>, weights: Span },
 }
 
@@ -46,11 +47,14 @@ pub struct Pending {
 /// One mixer's buffers for a chunk. `factors` and `partials` are scratch.
 #[derive(Debug, Clone, Copy)]
 pub struct MixerChunk {
-    /// BF16 `[tokens][S][H]`.
+    /// BF16, `[tokens][S][H]` or, if `state_tiled`, `[token / 128][S][column / 32][token % 128][column % 32]` in whole tiles of
+    /// 128 tokens ([`HcPrefillPlan::stream_tokens`]).
     pub state: Span,
+    pub state_tiled: bool,
     pub pending: Option<Pending>,
-    /// BF16 `[tokens][S][H]`, written: the streams after the pending output is added.
+    /// BF16, written: the streams after the pending output is added, in tiles if `out_tiled`.
     pub state_out: Span,
+    pub out_tiled: bool,
     /// F32 `[tokens][S]`, written: each stream's norm factor.
     pub factors: Span,
     /// F32, [`HcPrefillPlan::partial_bytes`].
@@ -64,16 +68,19 @@ pub struct MixerChunk {
 }
 
 /// Fails unless every buffer holds `tokens` tokens and is aligned for the kernels, no written buffer
-/// overlaps another, and the injection matrix and its output are both given or both absent.
-pub fn check_mixer(plan: &HcPrefillPlan, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
+/// overlaps another, and the injection matrix and its output are both given or both absent. `one_pass` says
+/// which version runs: only that one takes tiled streams, and it needs room for the weights in its order.
+pub fn check_mixer(plan: &HcPrefillPlan, one_pass: bool, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
     let u = u64::from;
     let (t, s, h, l) = (u(tokens), u(plan.streams), u(plan.hidden), u(plan.lowrank));
     let wide = s * h;
+    ensure!(one_pass || !(x.state_tiled || x.out_tiled), "the exact mixer kernels take streams in rows, not in tiles");
+    let streams = |tiled| plan.stream_tokens(tokens, tiled) * wide * 2;
     let mut uses = vec![
         Use("the norm weights", w.norm, wide * 4, 16, false),
         Use("the up matrix", w.up, wide * l * 2, 16, false),
-        Use("the state", x.state, t * wide * 2, 16, false),
-        Use("the combined state", x.state_out, t * wide * 2, 16, true),
+        Use("the state", x.state, streams(x.state_tiled), 16, false),
+        Use("the combined state", x.state_out, streams(x.out_tiled), 16, true),
         Use("the norm factors", x.factors, t * s * 4, 4, true),
         Use("the partial sums", x.partials, plan.partial_bytes(tokens), 16, true),
         Use("the activated rows", x.activated, t * l * 2, 16, true),
@@ -81,8 +88,12 @@ pub fn check_mixer(plan: &HcPrefillPlan, w: &MixerWeights, x: &MixerChunk, token
     uses.extend(x.out.uses(t * h));
     ensure!(plan.quantize || matches!(x.out, Rows::Bf16(_)), "the plan has no kernel that writes a mixer's output in MXFP8");
     let inject = match &w.down {
-        DownWeights::Bf16 { down, inject } => {
+        DownWeights::Bf16 { down, inject, weights } => {
             uses.push(Use("the down matrix", *down, l * wide * 2, 16, false));
+            if one_pass {
+                ensure!(plan.repack(), "the plan has no kernel that reorders BF16 down weights");
+                uses.push(Use("the reordered weights", weights.context("the one pass needs a buffer for the reordered weights")?, plan.down_weight_bytes(), 16, true));
+            }
             uses.extend(inject.map(|i| Use("the injection matrix", i, s * wide * 2, 16, false)));
             inject.is_some()
         }
@@ -98,7 +109,7 @@ pub fn check_mixer(plan: &HcPrefillPlan, w: &MixerWeights, x: &MixerChunk, token
             if let Some(i) = inject {
                 packed(["the packed injection rows", "the injection row table", "the injection escapes"], i, plan.streams);
             }
-            uses.push(Use("the unpacked weights", *weights, (l + if inject.is_some() { s } else { 0 }) * wide * 2, 16, true));
+            uses.push(Use("the unpacked weights", *weights, (l + if one_pass || inject.is_some() { s } else { 0 }) * wide * 2, 16, true));
             inject.is_some()
         }
     };
@@ -117,10 +128,9 @@ pub use device::HcPrefill;
 #[cfg(feature = "cuda")]
 mod device {
     use super::*;
-    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
+    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
     use crate::plan::{Plan, HC_PREFILL_UP_COLUMNS};
     use crate::runtime::Engine;
-    use anyhow::Context;
     use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
 
     type Kernel<'a> = (&'a KernelEntry, &'a CudaFunction);
@@ -132,7 +142,7 @@ mod device {
         engine: &'a Engine,
         /// Whether a mixer runs `hc_prefill_combine_down`, else the exact combine and down.
         pub(crate) one_pass: bool,
-        /// That mixer's, in launch order, then the MXFP8 form of its up and any unpack.
+        /// That mixer's, in launch order, then the MXFP8 form of its up and any unpack or repack.
         kernels: Vec<Kernel<'a>>,
     }
 
@@ -155,7 +165,8 @@ mod device {
                 anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
             };
             let mixer = if one_pass { hc_prefill_launches(plan) } else { HC_PREFILL_KERNELS.to_vec() };
-            let kernels = mixer.into_iter().chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).map(find).collect::<Result<_>>()?;
+            let kernels = mixer.into_iter().chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL))
+                .chain((one_pass && plan.repack()).then_some(HC_PREFILL_REPACK_KERNEL)).map(find).collect::<Result<_>>()?;
             Ok(Self { plan, engine: e, one_pass, kernels })
         }
 
@@ -175,9 +186,9 @@ mod device {
         /// Every range must be live device memory of the engine's context until the launches have
         /// finished, and packed weights must be what `crate::bf12` packs by thread.
         pub unsafe fn mixer(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
-            check_mixer(self.plan, w, x, tokens)?;
+            check_mixer(self.plan, self.one_pass, w, x, tokens)?;
             unsafe {
-                self.unpack(w)?;
+                self.prepare(w)?;
                 if self.one_pass {
                     self.combine_down(w, x, tokens)?;
                 } else {
@@ -194,17 +205,28 @@ mod device {
             LaunchConfig { grid_dim: grid.into(), block_dim: (k.block, 1, 1), shared_mem_bytes: k.dyn_smem }
         }
 
-        /// Rebuilds the down weights if they are packed.
-        pub(crate) unsafe fn unpack(&self, w: &MixerWeights) -> Result<()> {
-            let DownWeights::Packed { down, inject, weights } = &w.down else { return Ok(()) };
+        /// Puts the down weights where this version's kernels read them: packed ones are rebuilt, and BF16 ones are copied into
+        /// the one pass's order.
+        pub(crate) unsafe fn prepare(&self, w: &MixerWeights) -> Result<()> {
+            let (down, inject, weights) = match &w.down {
+                DownWeights::Packed { down, inject, weights } => (down, inject, weights),
+                DownWeights::Bf16 { .. } if !self.one_pass => return Ok(()),
+                DownWeights::Bf16 { down, inject, weights } => {
+                    let (k, f) = self.kernel(HC_PREFILL_REPACK_KERNEL)?;
+                    let (inject, to) = (inject.map_or(0, |i| i.ptr), weights.context("the one pass needs a buffer for the reordered weights")?.ptr);
+                    unsafe { self.engine.stream().launch_builder(f).arg(&down.ptr).arg(&inject).arg(&to).launch(Self::config(k, k.grid))? };
+                    return Ok(());
+                }
+            };
             let (k, f) = self.kernel(HC_PREFILL_UNPACK_KERNEL)?;
             let (rows, i) = match inject {
                 Some(i) => (k.grid[0], [i.rows.ptr, i.table.ptr, i.escapes.ptr]),
                 None => (self.plan.lowrank, [0; 3]),
             };
+            let stepped = i32::from(self.one_pass);
             unsafe {
                 self.engine.stream().launch_builder(f).arg(&down.rows.ptr).arg(&down.table.ptr).arg(&down.escapes.ptr).arg(&i[0]).arg(&i[1]).arg(&i[2])
-                    .arg(&weights.ptr).launch(Self::config(k, [rows, 1, 1]))?
+                    .arg(&weights.ptr).arg(&stepped).launch(Self::config(k, [rows, 1, 1]))?
             };
             Ok(())
         }
@@ -220,10 +242,10 @@ mod device {
             Ok(())
         }
 
-        /// The BF16 down and injection rows, the latter null in the final mixer.
+        /// The exact kernels' BF16 down and injection rows, the latter null in the final mixer.
         fn down_rows(&self, w: &MixerWeights) -> (u64, u64) {
             match &w.down {
-                DownWeights::Bf16 { down, inject } => (down.ptr, inject.map_or(0, |i| i.ptr)),
+                DownWeights::Bf16 { down, inject, .. } => (down.ptr, inject.map_or(0, |i| i.ptr)),
                 DownWeights::Packed { inject, weights, .. } => {
                     let rows = u64::from(self.plan.lowrank) * u64::from(self.plan.streams * self.plan.hidden) * 2;
                     (weights.ptr, if inject.is_some() { weights.ptr + rows } else { 0 })
@@ -233,14 +255,19 @@ mod device {
 
         pub(crate) unsafe fn combine_down(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
             let (k, f) = self.kernel(HC_PREFILL_ONE_PASS_KERNEL)?;
-            let (down, inject) = self.down_rows(w);
+            let weights = match &w.down {
+                DownWeights::Bf16 { weights, .. } => weights.context("the one pass needs a buffer for the reordered weights")?,
+                DownWeights::Packed { weights, .. } => *weights,
+            };
+            let [state_tiled, out_tiled] = [x.state_tiled, x.out_tiled].map(i32::from);
             let (block, pending) = x.pending.map_or((0, 0), |p| (p.block.ptr, p.injection.ptr));
             let injection = x.injection_out.map_or(0, |i| i.ptr);
             let grid = [tokens.div_ceil(self.plan.down.tokens) * self.plan.streams, 1, 1];
             let count = tokens as i32;
             unsafe {
-                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&block).arg(&pending).arg(&w.norm.ptr).arg(&down).arg(&inject)
-                    .arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&x.partials.ptr).arg(&x.activated.ptr).arg(&injection).arg(&count).launch(Self::config(k, grid))?
+                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&block).arg(&pending).arg(&w.norm.ptr).arg(&weights.ptr)
+                    .arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&x.partials.ptr).arg(&x.activated.ptr).arg(&injection).arg(&count).arg(&state_tiled).arg(&out_tiled)
+                    .launch(Self::config(k, grid))?
             };
             Ok(())
         }
@@ -261,14 +288,14 @@ mod device {
         pub(crate) unsafe fn up(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
             let (k, f) = self.kernel(if matches!(x.out, Rows::Mx8(_)) { HC_PREFILL_UP_MX8_KERNEL } else { HC_PREFILL_KERNELS[2] })?;
             let grid = [self.plan.hidden / HC_PREFILL_UP_COLUMNS, tokens.div_ceil(self.plan.up.tokens), 1];
-            let count = tokens as i32;
+            let (count, tiled) = (tokens as i32, i32::from(x.out_tiled));
             let mut b = self.engine.stream().launch_builder(f);
             b.arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&w.up.ptr).arg(&x.activated.ptr);
             match &x.out {
                 Rows::Bf16(out) => b.arg(&out.ptr),
                 Rows::Mx8([values, scales]) => b.arg(&values.ptr).arg(&scales.ptr),
             };
-            unsafe { b.arg(&count).launch(Self::config(k, grid))? };
+            unsafe { b.arg(&count).arg(&tiled).launch(Self::config(k, grid))? };
             Ok(())
         }
     }

@@ -1173,7 +1173,17 @@ impl HcPrefillPlan {
         u64::from(tokens).next_multiple_of(u64::from(self.down.tokens)) * u64::from(self.streams) * u64::from(self.partial_width()) * 4
     }
 
-    /// Bytes of one mixer's BF16 down and injection rows.
+    /// Whether `hc_prefill_repack` puts BF16 down weights in the order the one pass reads.
+    pub fn repack(&self) -> bool {
+        self.one_pass && !self.unpack
+    }
+
+    /// Tokens of a stream buffer for `tokens` tokens: whole token tiles if it is tiled.
+    pub fn stream_tokens(&self, tokens: u32, tiled: bool) -> u64 {
+        if tiled { u64::from(tokens).next_multiple_of(u64::from(self.down.tokens)) } else { u64::from(tokens) }
+    }
+
+    /// Bytes of one mixer's BF16 down and injection rows, in either order.
     pub fn down_weight_bytes(&self) -> u64 {
         u64::from(self.lowrank + self.streams) * u64::from(self.streams * self.hidden) * 2
     }

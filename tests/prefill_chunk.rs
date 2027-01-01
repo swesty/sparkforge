@@ -163,6 +163,7 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
         let mut pending: Option<(u64, u64)> = None;
         let mut injection = 0;
         let mut mixed = None;
+        let mut tiled = false;
         for stage in program.stages.iter().map(|item| item.stage) {
             match stage {
                 Stage::Embed => {
@@ -181,20 +182,22 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                     let from = p.pending.unwrap();
                     assert_eq!((Some((from.block.ptr, from.injection.ptr)), from.stride), (pending.take(), 4));
                     assert!((ARENA..VALUES).contains(&p.history.ptr), "the history ring is decode's");
+                    assert!(!std::mem::take(&mut tiled), "PLE reads and writes rows");
                     state = p.out.ptr;
                 }
                 Stage::MixAttention { layer } | Stage::MixMoe { layer } => {
                     let (w, m) = x.mixer(stage).unwrap();
-                    check_mixer(mixers, &w, &m, CHUNK).unwrap();
+                    check_mixer(mixers, mixers.one_pass, &w, &m, CHUNK).unwrap();
                     let module = format!("layers.{layer}.{}_hyper_connection", if matches!(stage, Stage::MixMoe { .. }) { "mlp" } else { "attn" });
                     assert_eq!((w.norm, w.up), (named(&format!("{module}.hc_norm.weight")), named(&format!("{module}.input_mix_weight_up.weight"))));
                     let (down, inject) = (format!("{module}.input_mix_weight_down.weight"), format!("{module}.block_inject_weight.weight"));
                     match w.down {
-                        DownWeights::Bf16 { down: d, inject: i } => assert_eq!((d, i), (named(&down), Some(named(&inject)))),
+                        DownWeights::Bf16 { down: d, inject: i, .. } => assert_eq!((d, i), (named(&down), Some(named(&inject)))),
                         DownWeights::Packed { down: d, inject: i, .. } => for (p, name) in [(d, down), (i.unwrap(), inject)] {
                             assert_eq!([p.rows, p.table, p.escapes], ["by_thread", "table", "escapes"].map(|part| named(&format!("{name}.bf12_{part}"))));
                         },
                     }
+                    assert_eq!((m.state_tiled, m.out_tiled), (std::mem::replace(&mut tiled, chunk.tiled(stage)), chunk.tiled(stage)), "{stage:?}");
                     assert_eq!((m.state.ptr, m.pending.map(|p| (p.block.ptr, p.injection.ptr))), (state, pending.take()), "{stage:?}");
                     (state, injection, mixed) = (m.state_out.ptr, m.injection_out.unwrap().ptr, Some(m.out));
                 }
@@ -232,6 +235,7 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                     pending = Some((to.ptr, injection));
                 }
                 Stage::MixFinal => {
+                    assert!(!tiled, "the final mixer reads rows");
                     let launch = bound.launches.iter().find(|l| l.stage == stage).unwrap();
                     let at = |row: u32, name: &str| x.decode_args(launch, row).unwrap()[launch.kernel.args.iter().position(|&a| a == name).unwrap()];
                     let (block, injection) = pending.take().unwrap();

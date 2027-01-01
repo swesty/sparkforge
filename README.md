@@ -30,7 +30,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 | vLLM + b12x, production recipe (MTP k=4) | 43.0 / 42.9 tok/s | 1.38 s / 4.98 s / 10.1 s |
 | vLLM + b12x, MTP off | 28.3 / 28.2 tok/s | 1.22 s / 4.70 s / 9.6 s |
 | sparkforge, QSA attention rewritten (SHA-915) | 28.8 / 28.7 tok/s | 140 s / – / 1,129 s |
-| sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | – / **2.63 s** / – (prompt chunks, SHA-1361) |
+| sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | – / **2.58 s** / – (prompt chunks, SHA-1361) |
 
 - **Answers can differ from run to run, even at temperature 0.** The default prompt path trades exact repeatability for speed. Pass
   `--repeatable` to `generate` for the same output every time from the same build, machine, prompt and options (above temperature 0, also the same `--seed`). It adds
@@ -41,8 +41,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   HyperConnection down matrices in a lossless 12-bit form: same output tokens, and 6,861 MB read per token in place
   of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
   merged as `c5b9214`; `main` has not been timed since.
-- **Time to first token:** a cold 16K prompt takes 2.63 s, 1.79× faster than vLLM without speculation and 1.75 times the
-  1.5 s target. Timed at `c3390aa`, where the prompt kernels round their own outputs to MXFP8 (SHA-1457); 2.73 s on `main` before it, in the same session. Both have the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
+- **Time to first token:** a cold 16K prompt takes 2.58 s, 1.82× faster than vLLM without speculation and 1.72 times the
+  1.5 s target. Timed at `e5de448`, which keeps the HyperConnection mixers' streams in tiles (SHA-1597); 2.62 s on `main` before it, in the same session. Both have the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
   because more of the PLE table is read from the SSD. `--ple resident` keeps the table in GPU memory and copies the rows there:
   the prose prompt then took 2.61 and 2.69 s against 2.81 s on disk at `7d9d957`, for 26.8 GiB more memory (SHA-1458). `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
   are from when it fed the decode graph one token at a time. The GPU is never idle in a chunk, so only faster kernels can
@@ -50,7 +50,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   ([docs/performance.md](docs/performance.md), section 1).
 - **Prompt kernels timed alone** at 16K: the MoE layers 945 ms
   over 48 layers (their routed experts 800 ms, without the quantizer they now share with the shared expert, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.4× less per
-  token), the HyperConnection mixers 0.67–0.70 s, QSA attention about 0.19 s, Gated DeltaNet 126 ms, the embedding and PLE
+  token), the HyperConnection mixers 0.63–0.64 s, QSA attention about 0.19 s, Gated DeltaNet 126 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
@@ -339,7 +339,7 @@ decode and time to first token). In order of tokens/s at stake:
    `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
 3. **Speculative decoding:** the MTP layer (SHA-775) and DFlash2 (SHA-884) are in. Next: choosing the number of drafts while generating (SHA-1545).
 4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364) and
-   `generate` runs them: a cold 16K prompt takes 2.63 s (SHA-1361, SHA-1430, SHA-1457; vLLM: 4.70 s). Left: kernels 1.75 times as fast. Target: under 1.5 s.
+   `generate` runs them: a cold 16K prompt takes 2.58 s (SHA-1361, SHA-1430, SHA-1457, SHA-1597; vLLM: 4.70 s). Left: kernels 1.72 times as fast. Target: under 1.5 s.
 5. **Serving:** tokenizer, chat template and parsers (SHA-779), an OpenAI-compatible server (SHA-780).
 6. **Autotune** (SHA-752), **paged KV and small batches** (SHA-753), **multi-Spark tensor parallel** over ConnectX-7 (SHA-754).
 7. **Model onboarding harness** (SHA-921 and its children): point sparkforge at a new model and let agents bring it in against a fixed judge.

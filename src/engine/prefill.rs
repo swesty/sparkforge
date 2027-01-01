@@ -4,7 +4,7 @@
 //! one stage hands to another holds one decode buffer per token, token-major, so the last token's
 //! row is exactly what the one-token final mixer and head read. The mixers' `down` value is the one
 //! exception: all tokens' activated low-rank rows come first, then all tokens' injections
-//! ([`ChunkPlan::injection`]).
+//! ([`ChunkPlan::injection`]). Streams that only mixers read are in tiles ([`ChunkPlan::tiled`]).
 use super::{
     arena::{Arena, Lifetime},
     binding::{BoundDecode, Buffer},
@@ -37,6 +37,8 @@ pub struct ChunkPlan {
     moe_scratch: [u64; 2],
     combine: Combine,
     missing: BTreeMap<&'static str, BTreeSet<&'static str>>,
+    /// The mixers whose combined streams are in tiles.
+    tiled: BTreeSet<Stage>,
 }
 
 impl ChunkPlan {
@@ -89,6 +91,24 @@ impl ChunkPlan {
                 }
             }
         }
+        let is_mixer = |stage| matches!(stage, Stage::MixAttention { .. } | Stage::MixMoe { .. });
+        let mut tiled = BTreeSet::new();
+        if let Some(mixer) = plan.hc_prefill.as_ref().filter(|m| m.one_pass) {
+            tiled.extend(program.stages.iter().map(|item| item.stage).filter(|&s| is_mixer(s)));
+            for launch in &bound.launches {
+                for &arg in &launch.args {
+                    if let Buffer::Output(stage, "wide") | Buffer::View(stage, "wide", _) = arg {
+                        if !is_mixer(launch.stage) {
+                            tiled.remove(&stage);
+                        }
+                    }
+                }
+            }
+            for &stage in &tiled {
+                let value = lifetimes.get_mut(&Buffer::Output(stage, "wide")).with_context(|| format!("nothing reads the streams of {stage:?}"))?;
+                value.bytes = value.bytes / u64::from(tokens) * mixer.stream_tokens(tokens, true);
+            }
+        }
         if let Some(input) = &plan.input_prefill {
             // The host writes the ids before the first stage reads them.
             lifetimes.insert(Buffer::Output(Stage::Embed, "token_ids"), Lifetime { bytes: u64::from(tokens) * 4, first: 0, last: 0 });
@@ -99,7 +119,7 @@ impl ChunkPlan {
         }
         if let Some(mixer) = &plan.hc_prefill {
             let mut scratch = vec![("factors", u64::from(tokens) * u64::from(mixer.streams) * 4), ("partials", mixer.partial_bytes(tokens))];
-            if mixer.unpack {
+            if mixer.unpack || mixer.one_pass {
                 scratch.push(("weights", mixer.down_weight_bytes()));
             }
             for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::MixAttention { .. } | Stage::MixMoe { .. })) {
@@ -133,7 +153,20 @@ impl ChunkPlan {
             moe_scratch: [Combine::Atomic, Combine::Ordered].map(|mode| moe_prefill::scratch_bytes(layer, grouped, mode)),
             combine: Combine::Atomic,
             missing,
+            tiled,
         })
+    }
+
+    /// The same chunks with the combined streams of the mixers `stages` in rows, for a reader outside the target's stages.
+    pub fn keep_rows(mut self, stages: &[Stage]) -> Self {
+        self.tiled.retain(|stage| !stages.contains(stage));
+        self
+    }
+
+    /// Whether the combined streams that `stage` writes are in tiles ([`crate::hc_prefill::MixerChunk`]): with the one pass, those
+    /// that only mixers read. Every other value of the chunk is in rows.
+    pub fn tiled(&self, stage: Stage) -> bool {
+        self.tiled.contains(&stage)
     }
 
     /// The same chunks with the routed experts' rows added as `mode` says ([`Combine::Atomic`] unless this is called).
@@ -155,7 +188,7 @@ impl ChunkPlan {
 
     /// The values that stages hand to each other and those inside the PLE stage, `tokens` rows each,
     /// the embedding's I32 `token_ids`, the PLE stage's `tail`, each mixer's `factors`, `partials` and,
-    /// with 12-bit down weights, `weights`, and each GDN and QSA stage's own buffers. What an MXFP8 GEMM
+    /// with the one pass or 12-bit down weights, `weights`, and each GDN and QSA stage's own buffers. What an MXFP8 GEMM
     /// reads, an attention mixer's `mixed` and a GDN or QSA stage's `attention`, is in MXFP8: every token's
     /// values, then every token's scales. Two values share bytes only when no stage needs both.
     pub fn values(&self) -> &Arena {

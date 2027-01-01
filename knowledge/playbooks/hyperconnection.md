@@ -5,6 +5,8 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
+Prefill counters and the tiled-stream rows added 2027-01-01 from SHA-1597's runs (sparkforge `96f5b1f` to `e5de448`; no new search of published
+work).
 The MTP blocks' mixer added 2026-12-30 from SHA-1433's runs (sparkforge `9eb1738` to `2f4c448`; no new search of published work).
 MTP row added 2026-12-29 from SHA-775 and SHA-1433's runs (sparkforge `aa5fe9b`; no new search of published work).
 Last checked: 2026-12-29 (the width kernels at M = 2..8, SHA-1432, at sparkforge `48e8646`; the same day the one pass became the
@@ -281,13 +283,54 @@ spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
   and both fail; the other 15 planted bugs failed before (measured: probes:SHA-1380-hc-one-pass/mutants.txt and
   `mutants-factor-tolerance.txt`).
 
+### Streams in tiles, weights in step order (SHA-1597, the default)
+
+**Storing the streams and the down weights in the order the kernels read them takes a mixer from 6.99 to 6.51 ms and a cold 16K prompt's first
+token from 2.62 to 2.58 s, with the same output bits.** Streams that only mixers read lie in tiles,
+`[token / 128][stream][column / 32][token % 128][column % 32]`. `combine_down` reads its weights from a scratch copy, `[stream][step][324 rows][32]`, made
+before each mixer: by `hc_prefill_unpack` with 12-bit storage, by `hc_prefill_repack` with BF16 (code: `src/hc_prefill.rs`, `src/codegen.rs`).
+
+| 16,384 tokens, `main` `3c060e5` against `e5de448` | `main` | change | how known |
+|---|---:|---:|---|
+| one mixer, median of 5 alternating pairs, faster in all 5 | 6.99 ms | 6.51 ms | measured: probes:runs/2027-01-01-SHA-1597-pair1-auto-main to `-pair5-auto-change` |
+| combine and down | 4.69 ms | 4.38 ms | measured: the same runs |
+| up, BF16 and MXFP8 | 2.19 and 2.00 ms | 2.07 and 1.90 ms | measured: the same runs |
+| cold prompt to the first token, 3 alternating pairs, faster in all 3 | 2,625, 2,620 and 2,635 ms | 2,571, 2,582 and 2,578 ms | measured: probes:runs/2027-01-01-SHA-1597-ttft-main-1 to `-ttft-change-3` |
+
+- **The saving in a prompt matches the mixer's.** 96 mixers times the median pair's 0.47 ms is 45 ms (arithmetic); the cold pairs saved 53, 38 and 57 ms.
+- **Mixers beside another stage keep rows.** The PLE stage, the final mixer and the drafter's taps read rows, so those buffers do; a mixer with both
+  sides in rows takes 6.86 ms (measured: the same pairs).
+- **Why it is faster is an inference.** A step read 64 bytes from each of 128 stream rows and 324 weight rows lying 20 KB apart. Fewer pages and
+  contiguous L2 lines are the likely reasons; neither was measured on its own.
+
+### Where the one pass loses time in rows (SHA-1597)
+
+Nsight Compute on the kernels before the tiles, launches of the 16,384-token combining mixer, cold L2, at sparkforge `96f5b1f` (measured:
+probes:SHA-1597-hc-prefill-ncu, `ncu/main/summary.txt`). The rate and loss columns are arithmetic from the measured bytes and time: the
+rate is the DRAM fills over the time, and the floor is the fills at 262.6 GB/s. Writes are left out of both.
+
+| kernel | time | DRAM to L2 | fill rate | over the floor | writes reaching L2 | most stall samples |
+|---|---:|---:|---:|---:|---:|---|
+| `hc_prefill_combine_down` | 4.87 ms | 493 MB | 101 GB/s | 2.99 ms | 434 MB | 54% in the step's loads (39% waiting for global loads) |
+| `hc_prefill_up` | 2.24 ms | 353 MB | 158 GB/s | 0.90 ms | 169 MB | 47% in the products, 28% in the epilogue |
+| `hc_prefill_up_mx8` | 2.07 ms | 353 MB | 171 GB/s | 0.73 ms | 84 MB | 49% in the products, 26% in the epilogue |
+
+- **The largest loss is in `combine_down`, and writes explain about half of it.** It stores 336 MB of streams and 86 MB of FP32 partial
+  sums (arithmetic from the source). If all 434 MB of its writes go on to DRAM, they take 1.65 of the 2.99 ms at 262.6 GB/s (inference: the
+  counters stop at L2).
+- **A stall sample is not a saving.** In the prototype, skipping the matrix products saved nothing, and skipping the down weights' loads
+  saved about 0.7 ms (measured, wrong results: probes:SHA-1597-hc-tiled-streams, `run-5.txt`). The weights are 6.6 MB and sit in L2, so their cost
+  is how scattered the 64-byte reads are (inference; address translation and L2 lines were not separated).
+- **262.6 GB/s is out of reach for this access pattern.** A plain copy of the streams that also reads a block output reached 239 to 249 GB/s
+  (measured: the same directory, `run-1.txt`, `run-2.txt`).
+
 Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, median of 7 cold launches):
 
 | design | whole mixer | how known |
 |---|---:|---|
 | Combine and norm, down, up, first version | 12.7 ms | measured: `run-1.txt` |
 | Combine and norm factor, one-stream down blocks, up (`--hc-exact`) | 8.67 ms | measured: `chain-1.txt` |
-| **One pass: combine inside down, each stream's sum scaled by its factor at the end (the default)** | 7.06 ms. The factor lands after the BF16 rounding | measured: `round2-4.txt` |
+| **One pass: combine inside down, each stream's sum scaled by its factor at the end (the default, in rows)** | 7.06 ms. The factor lands after the BF16 rounding | measured: `round2-4.txt` |
 | One pass that reads its rows twice to keep decode's rounding | 9.57 ms; L2 loses the rows between the walks | measured: `twice-1.txt` |
 | Token tiles of 512 and 1,024 tokens, to keep the streams in L2 between kernels | 10.39 and 8.04 ms, against 7.06 to 7.68 for the whole chunk. `up` still reads 318 MB from DRAM with 512-token tiles, against 356 MB | measured: `round2-5.txt`, `fills-1.txt` |
 | Row prefetch, up to 256 B a row and stream | 5 to 7% faster; longer runs slow `down` | measured: `round2-3.txt` |
@@ -315,6 +358,9 @@ Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, media
 | The up kernels reading `down` and `normed` through `const bf16* __restrict__` with every load after the wait (`HC_UP`, `HC_UP_ROWS`; SHA-775's MTP prefill at 8 rows, SHA-1433's check) | **Wrong output with the load in place.** At SHA-1433's tiny chunk shape (hidden 512, low rank 32), `gemv_mtp_hc_up_m8` in a group of 8 differed from one row at a time (keys about 0.39 of the rms) in 3 of 3 runs with `__restrict__` and PDL on, and was bit-equal in 3 of 3 for each of `__restrict__` with PDL off, plain pointers with PDL on and plain pointers with PDL off (one source tree, spark-5 job #486). The engine's own build (NVRTC, then driver 580.178.04's JIT) reads `down` after `ACQBULK` at L 32 and L 320, as `LDG.E.U16.CONSTANT` with `__restrict__` and `LDG.E.U16` without, so no load moved. That the `.nc` path returns data the still-running predecessor is writing is an inference (unverified). On the real checkpoint the fix changed no output id and no acceptance figure over 8 prompts, token by token. Since SHA-775 `aa5fe9b` both up kernels take plain pointers; SHA-1466 then gave every other waiting kernel plain step inputs, and replaced `__ldg` on step data, which the parameter audit had missed (`knowledge/gb10.md`, "Measuring on GB10") | measured: probes:SHA-1433-mtp-prefill/logs/up-pdl-matrix-2.log, probes:SHA-775-mtp/jit-hc-up.sh and logs/jit-hc-up.log, probes:runs/2026-12-29-SHA-775-fixed-tbt-* against runs/*-SHA-775-tbt-*; code: probes:SHA-775-mtp/pdl-restrict-audit.txt |
 | 12-bit up weights (SHA-1426 prototype, not built): the 4 rows of an output packed together, 1,920 B, same chunk per lane and `fmaf` chain as `HC_UP`. `grouped`: lanes 0–7 decode the 8 tail chunks of each row, as `HC_UP` does. `spread`: each of the 32 lanes decodes one of the 32 tail chunks, partial sums moved by shuffles | **Slower, so not built.** Bits equal to `HC_UP`'s on 96 real matrices and one with planted escapes. PDL-chained behind the 12-bit down kernel, three runs of 15 paired rounds: M = 1 mixer 46.2–48.1 µs with BF16, 50.7–51.5 with `spread`, 54.4–55.4 with `grouped`; none of 45 rounds faster. Up alone 25.1–25.2, 28.0–28.5 and 32.2–33.1 µs. At M = 5 the `spread` mixer loses 7.6–11.1 µs. Cause: see "Open questions" | measured: probes:SHA-1426-hc-up-bf12/README.md (`out2/`) |
 | Width kernels that add up all tokens and streams together (SHA-1432): recursive halving sums V values in V/2 + V/4 + .. shuffles, where `warp_sum` takes 5 for each. At M = 8 a down block also takes two output rows and halves the reads of the activations | **Adopted, same bits.** Main → change, µs, medians of three pairs on spark-5: `gemv_hc_up` 31.5 → 30.4 at M = 5 and 35.5 → 31.8 at M = 8; `gemv_hc_down_inject` 30.6 → 28.7 and 36.2 → 32.4. Faster in every pair at every width from 2 to 8, for both. Two rows a block did not pay at M = 6 (27.1 against 26.4 µs in the prototype). The up kernel's gated sum had to be written as the fused multiply-add with an approximate reciprocal that nvcc makes of it, or the bits change | measured: probes:runs/2026-12-29-SHA-1432-r{1,2,5}-{main,wide}; probes:SHA-1432-verify-width/ (`hc/`, `results/spark-5-2026-12-29/hc.txt`) |
+| Prefill, one pass: down weights copied into step order before each mixer, and streams in 128-token tiles (SHA-1597) | Prototype, two mixers in a row, 21 alternating rounds: weights alone 0.27 ms a pair (14 of 21 faster), tiles alone 0.58 (18), **both 1.12 (21)**. In sparkforge, 16,384 tokens, 12-bit weights, five alternating pairs: one mixer 6.99 → 6.51 ms, faster in 5 of 5 by 0.39 to 0.68 ms; `combine_down` 4.69 → 4.38, `up` 2.19 → 2.07, `up_mx8` 2.00 → 1.90. Same bits as the row mixer; 9 of 9 planted bugs caught. **Adopted** | measured: probes:SHA-1597-hc-tiled-streams (`all-2.txt`, `checks-2.txt`), probes:runs/2027-01-01-SHA-1597-pair1-auto-main to `-pair5-auto-change` |
+| The same with only every second mixer storing the streams (SHA-1597 prototype, not built) | 1.81 ms a pair, 21 of 21 faster: 0.69 ms more than the row above | measured: probes:SHA-1597-hc-tiled-streams (`all-2.txt`) |
+| Other prefill down variants (SHA-1597 prototypes): tiles in groups of 16; partial sums reused in a 16-tile buffer; partial sums in warp order; the next block's first rows prefetched | 0.43 to 0.47 ms slower; no gain; noise; slightly slower. None built | measured: probes:SHA-1597-hc-tiled-streams (`run-2.txt` to `run-4.txt`) |
 | PDL phase 1 (every kernel waits first) | within 0.3 ms of no PDL, opposite signs; no gain claimed | measured: probes:SHA-948-pdl/README.md |
 | PDL phase 2 (HC kernels load weight rows into registers before the wait) | HC up −1.33 ms, HC down −0.53 ms critical path; step −0.56 ms | measured: probes:SHA-948-pdl/README.md |
 

@@ -158,7 +158,7 @@ mod device {
                 // The injection is the next mixer's, which does not run.
                 mixer: MixerWeights {
                     norm: layer("attn_hc_norm")?,
-                    down: DownWeights::Bf16 { down: of(MixAttention, "input_mix_weight_down.weight")?, inject: None },
+                    down: DownWeights::Bf16 { down: of(MixAttention, "input_mix_weight_down.weight")?, inject: None, weights: None },
                     up: of(MixAttention, "input_mix_weight_up.weight")?,
                 },
                 in_proj: weight(Buffer::Packed(Stage::Mtp { part: Qsa, rows: 1 }, "in_proj.weight"))?,
@@ -217,7 +217,7 @@ mod device {
                 let (k, f) = self.add;
                 s.launch_builder(f).arg(&b.ptr).arg(&e.ptr).arg(&a.ptr).launch(grid(k))?;
                 self.mixers.mixer(&self.mixer, &MixerChunk {
-                    state: a, pending: None, state_out: b, factors: at("factors")?, partials: at("partials")?, activated: at("activated")?,
+                    state: a, state_tiled: false, pending: None, state_out: b, out_tiled: false, factors: at("factors")?, partials: at("partials")?, activated: at("activated")?,
                     injection_out: None, out: Rows::Bf16(mixed),
                 }, count)?;
                 gemm_raw(s, &self.qsa_in_proj, buf(mixed), buf(self.in_proj), buf(projection), count as usize)?;

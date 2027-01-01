@@ -402,7 +402,9 @@ mod device {
             runner.ingest_staged(prompt, gather, |range, stage, buffers| {
                 let part = window_part(range, prompt.len(), window);
                 if !part.is_empty() && drafter.places.taps.contains(&stage) {
-                    drafter.tap_chunk(s, stage, buffers.mixer(stage)?.1.state_out, range.start, &part)?;
+                    let mixer = buffers.mixer(stage)?.1;
+                    anyhow::ensure!(!mixer.out_tiled, "the drafter taps the streams of {stage:?} by row, and the chunk keeps them in tiles (ChunkPlan::keep_rows)");
+                    drafter.tap_chunk(s, stage, mixer.state_out, range.start, &part)?;
                 }
                 watch(range, stage, buffers)
             }, |_, range| {
