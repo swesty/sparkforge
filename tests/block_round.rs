@@ -30,7 +30,8 @@ fn planned(m: &ModelSpec, prefill_tokens: u32, ctx: u32, drafts: u32, draft_head
 const COUNTS: [u32; 4] = sparkforge::speculation::AUTO_DRAFTS;
 
 fn planned_counts(m: &ModelSpec, prefill_tokens: u32, ctx: u32, counts: &[u32], draft_head: bool) -> Plan {
-    let verify_rows = counts.iter().map(|k| k + 1).collect();
+    // Every count's pass, and `lm_head` over the block's drafts, as in `planned`.
+    let verify_rows = counts.iter().map(|k| k + 1).chain(counts.last().copied()).collect::<BTreeSet<_>>().into_iter().collect();
     let p = plan::build_stored(m, &GB10, &PlanOpts { prefill_tokens, ctx, verify_rows, mtp: None }, Bf16Storage::Auto).unwrap().with_draft_counts(counts).unwrap();
     if draft_head { p.with_draft_head(&(2..=MAX_DRAFTS).collect::<Vec<_>>()).unwrap() } else { p }
 }
@@ -311,6 +312,24 @@ fn both_models_are_admitted_together() {
     assert!(e.contains(&format!("a block of 8 rows exceed the {} positions", drafter_plan.max_pos)), "{e}");
 }
 
+/// The rounds [`a_round_matches_plain_decode_on_gb10`] runs: the most drafts, the block's rows, and the counts to choose from or none.
+const SHAPES: [(u32, u32, &[u32]); 6] = [(4, 8, &[]), (4, 5, &[]), (7, 8, &[]), (1, 2, &[]), (7, 8, &COUNTS), (4, 8, &[2, 4])];
+
+fn shape_plan(m: &ModelSpec, drafts: u32, counts: &[u32]) -> Plan {
+    if counts.is_empty() { planned(m, 64, 256, drafts, false) } else { planned_counts(m, 64, 256, counts, false) }
+}
+
+/// Without the 4-bit head a block of k drafts is scored by `lm_head` at k rows, so each of those plans must generate it.
+#[test]
+fn every_shape_the_gb10_check_runs_has_its_head() {
+    let spec = ModelSpec::from_json(&common::tiny_chunk_config().to_string(), None).unwrap();
+    for (drafts, _, counts) in SHAPES {
+        let g = codegen::generate(&shape_plan(&spec, drafts, counts));
+        let head = if drafts == 1 { "gemv_lm_head".into() } else { format!("gemv_lm_head_m{drafts}") };
+        assert!(generated(&g).contains(head.as_str()), "{drafts} drafts, counts {counts:?}: no {head}");
+    }
+}
+
 /// On a GB10, rounds of a tiny target and a tiny drafter with random weights against plain decode (`verify::block_round`),
 /// with 4 drafts from a block of 8 rows and from one of 5, with 7, with 1, and with the count changing between 2, 4, 6 and 7 and between 2 and 4. Run it with `--ignored`.
 #[cfg(feature = "cuda")]
@@ -328,8 +347,8 @@ fn a_round_matches_plain_decode_on_gb10() {
     let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
     let mut failed = vec![];
     // Fixed counts, then rounds that change theirs.
-    for (drafts, rows, counts) in [(4, 8, &[][..]), (4, 5, &[]), (7, 8, &[]), (1, 2, &[]), (7, 8, &COUNTS), (4, 8, &[2, 4])] {
-        let plan = if counts.is_empty() { planned(&spec, 64, 256, drafts, false) } else { planned_counts(&spec, 64, 256, counts, false) };
+    for (drafts, rows, counts) in SHAPES {
+        let plan = shape_plan(&spec, drafts, counts);
         let drafter_plan = DrafterPlan::new(&drafter.spec, &plan).unwrap();
         let (generated, drafter_generated) = (codegen::generate(&plan), drafter_codegen::generate(&drafter_plan, &GB10));
         let (engine, drafter_engine) = (Engine::load(&generated, INCLUDE).unwrap(), Engine::load(&drafter_generated, INCLUDE).unwrap());
