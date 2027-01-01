@@ -2851,10 +2851,10 @@ __device__ void finish(const int* e, int count, const int* stop_tokens, int* tok
     const int t = e[i];
     for (int s = 0; s < STOPS; ++s) stop |= stop_tokens[s] == t;
     history[p + 1 + n] = t;
-    ring[*ring_slot * (K + 2) + 1 + n] = t;
+    ring[*ring_slot * (@SLOT@) + 1 + n] = t;
     ++n;
   }
-  ring[*ring_slot * (K + 2)] = n;
+  ring[*ring_slot * (@SLOT@)] = n;
   *ring_slot += 1;
   if (n > 0) { *pos = p + n; *token = e[n - 1]; }
   *remaining = budget - n;
@@ -2995,6 +2995,12 @@ state_select(const int* accepted, const select_ns::Copy* __restrict__ copies, co
 }
 "#;
 
+/// The accept kernels, greedy and sampled, of a round of `p` that verifies `drafts` drafts.
+pub fn accept_entries(p: &Plan, drafts: u32) -> [String; 2] {
+    let suffix = if p.draft_counts.is_empty() { String::new() } else { format!("_d{drafts}") };
+    ["accept_greedy", "accept_sampled"].map(|e| format!("{e}{suffix}"))
+}
+
 /// The kernels of a speculative round of `drafts` drafts that no drafter's own layers are among: the verify
 /// rows' positions, their argmax and sampling, accept and state select.
 fn round_kernels(p: &Plan, drafts: u32, src: &mut String, kernels: &mut Vec<KernelEntry>) {
@@ -3010,11 +3016,19 @@ fn round_kernels(p: &Plan, drafts: u32, src: &mut String, kernels: &mut Vec<Kern
         status: "generated", args: ARGMAX_ROWS_ARGS.to_vec() });
     kernels.push(KernelEntry { entry: "sample_rows_partials".into(), file: "model.cu".into(), grid: [sampler_blocks, rows, 1], block: 256, dyn_smem: 0,
         status: "generated", args: SAMPLE_ROWS_PARTIALS_ARGS.to_vec() });
-    *src += &fill(ACCEPT, &[("K", drafts.to_string()), ("STOPS", STOP_TOKEN_SLOTS.to_string())]);
-    kernels.push(KernelEntry { entry: "accept_greedy".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0,
-        status: "generated", args: ACCEPT_GREEDY_ARGS.to_vec() });
-    kernels.push(KernelEntry { entry: "accept_sampled".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32 * rows, dyn_smem: 0,
-        status: "generated", args: ACCEPT_SAMPLED_ARGS.to_vec() });
+    // One pair of accept kernels, or one for each count a round is chosen from, whose ring slots all hold the most drafts.
+    let counts = if p.draft_counts.is_empty() { vec![drafts] } else { p.draft_counts.clone() };
+    for &k in &counts {
+        let source = |slot: String| fill(ACCEPT, &[("K", k.to_string()), ("STOPS", STOP_TOKEN_SLOTS.to_string()), ("SLOT", slot)]);
+        let [greedy, sampled] = accept_entries(p, k);
+        *src += &if p.draft_counts.is_empty() { source("K + 2".into()) } else {
+            source((drafts + 2).to_string()).replace("accept_ns", &format!("accept_d{k}_ns")).replace("accept_greedy(", &format!("{greedy}(")).replace("accept_sampled(", &format!("{sampled}("))
+        };
+        kernels.push(KernelEntry { entry: greedy, file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0,
+            status: "generated", args: ACCEPT_GREEDY_ARGS.to_vec() });
+        kernels.push(KernelEntry { entry: sampled, file: "model.cu".into(), grid: [1, 1, 1], block: 32 * (k + 1), dyn_smem: 0,
+            status: "generated", args: ACCEPT_SAMPLED_ARGS.to_vec() });
+    }
     *src += &fill(STATE_SELECT, &[("K", drafts.to_string()), ("THREADS", STATE_SELECT_THREADS.to_string())]);
     kernels.push(KernelEntry { entry: "state_select".into(), file: "model.cu".into(), grid: [3 * p.target.sm_count, 1, 1],
         block: STATE_SELECT_THREADS, dyn_smem: 0, status: "generated", args: STATE_SELECT_ARGS.to_vec() });

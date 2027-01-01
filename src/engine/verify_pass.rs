@@ -111,7 +111,9 @@ impl DecodeProgram<'_> {
     /// table on the device (`ple_ngram_rows`, design D5) once every row's token is in the history,
     /// in place of rows the host writes to `Wide(Embed, "ple_rows")`. Its tables (the checkpoint's
     /// multipliers, the heads' sizes and first rows, the shards' addresses) are in `Scratch` buffers
-    /// the host writes once (`round::write_round_tables`).
+    /// the host writes once (`round::write_round_tables`). In a plan with several draft counts every pass keeps its rows in the
+    /// buffers of the widest one ([`crate::plan::Plan::buffer_rows`]), at the same strides, so a pass finds what one of another
+    /// width left.
     pub fn bind_verify_with<'a>(&self, generated: &'a Generated, rows: u32, device_ple: bool) -> Result<BoundDecode<'a>> {
         use Buffer::{Header, Layer, LayerView, ModelWeight, Null, Packed, RowView, Scratch, Weight, Wide};
         ensure!((2..=8).contains(&rows), "a verify pass has 2..8 rows, not {rows}");
@@ -120,20 +122,22 @@ impl DecodeProgram<'_> {
         let lowrank = u64::from(h.hc.lowrank);
         let mut b = Binder::new(generated, plan.target.arch)?;
         let width = |base: &str| format!("{base}_m{rows}");
-        let wide = |stage, name| Wide(stage, name, rows);
+        let held = plan.buffer_rows(rows);
+        ensure!(rows <= held, "the plan's rounds share buffers of {held} rows, too few for a pass of {rows}");
+        let wide = |stage, name| Wide(stage, name, held);
         let row_view = |stage: Stage, name: &'static str, i: u32| -> Result<Buffer> {
-            Ok(RowView(stage, name, rows, u64::from(i) * self.verify_row_bytes(stage, name)?))
+            Ok(RowView(stage, name, held, u64::from(i) * self.verify_row_bytes(stage, name)?))
         };
         let whole = |v: Value| match v {
             Value::Null => Null,
             Value::Whole(stage, name) => wide(stage, name),
-            Value::Injection(stage) => RowView(stage, "down", rows, lowrank * 2),
+            Value::Injection(stage) => RowView(stage, "down", held, lowrank * 2),
         };
         let row = |v: Value, i: u32| -> Result<Buffer> {
             Ok(match v {
                 Value::Null => Null,
                 Value::Whole(stage, name) => row_view(stage, name, i)?,
-                Value::Injection(stage) => RowView(stage, "down", rows, u64::from(i) * self.verify_row_bytes(stage, "down")? + lowrank * 2),
+                Value::Injection(stage) => RowView(stage, "down", held, u64::from(i) * self.verify_row_bytes(stage, "down")? + lowrank * 2),
             })
         };
         let position = |i: u32| row_view(Stage::Embed, "positions", i);
@@ -141,7 +145,8 @@ impl DecodeProgram<'_> {
 
         // Row positions P + i, then each row's embedding (and its token in the history).
         if let Some(k) = generated.kernels.iter().find(|k| k.entry == "verify_row_positions") {
-            ensure!(k.block == rows, "the round kernels are generated for {} rows, not {rows}", k.block);
+            // It writes every slot, also those past a narrower pass of a plan with several counts.
+            ensure!(k.block == held, "the round kernels are generated for {} rows, not {held}", k.block);
         }
         b.add(Stage::Embed, "verify_row_positions", &[("pos", Header("position")), ("row_positions", wide(Stage::Embed, "positions"))])?;
         for i in 0..rows {
@@ -302,7 +307,7 @@ impl DecodeProgram<'_> {
                     let (ring, comp) = (Layer(layer, "qsa_raw_ring"), Layer(layer, "qsa_compressed_keys"));
                     for i in 0..rows {
                         b.add(stage, "qsa_index_prep", &[
-                            ("idx_qk", RowView(stage, "projection", rows, u64::from(i) * rb.projection + rb.index_offset)),
+                            ("idx_qk", RowView(stage, "projection", held, u64::from(i) * rb.projection + rb.index_offset)),
                             ("q_w", weight("indexer.q_layernorm.weight")),
                             ("k_w", weight("indexer.k_layernorm.weight")),
                             ("raw_ring", ring),
@@ -522,7 +527,9 @@ impl DecodeProgram<'_> {
             Wide(Stage::Moe { .. }, "groups", rows) => {
                 let w = p.moe_router_widths.iter().find(|w| w.rows == rows)
                     .with_context(|| format!("the MoE router has no width-{rows} plan"))?;
-                u(w.groups_len) * 4
+                // Passes of several widths share it, and a wider plan need not have the longer list.
+                let shared = p.moe_router_widths.iter().filter(|w| !p.draft_counts.is_empty() && w.rows < rows).map(|w| w.groups_len).max();
+                u(shared.unwrap_or(0).max(w.groups_len)) * 4
             }
             // A block drafter writes its drafts here (`super::block_drafter`), and its buffer holds the longest block's.
             Wide(Stage::Embed, "drafts", _) if p.block_drafts.is_some() => u(crate::plan::MAX_VERIFY_ROWS) * 4,

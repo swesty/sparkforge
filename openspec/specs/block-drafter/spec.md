@@ -148,3 +148,16 @@ position mean nothing, but SHALL be tokens of the vocabulary.
 #### Scenario: An anchor outside the vocabulary
 - **WHEN** a pass finds -1 or the vocabulary's size as its anchor
 - **THEN** no row beside either table changes any output, and every draft is a token of the vocabulary
+
+### Requirement: The selector reports its confidence in each draft
+
+With each draft the selector SHALL write its confidence: the draft's score less the logarithm of the summed exponentials of the other 15 candidates' scores
+at that position. Writing it SHALL NOT change which candidate is chosen.
+
+#### Scenario: Two candidates share the probability
+- **WHEN** two candidates score the same and the other 14 score 100 less
+- **THEN** the draft's confidence is 0 within 1/64
+
+#### Scenario: A clear choice
+- **WHEN** the best candidate scores 5 more than one other, and the other 14 score 100 less
+- **THEN** the draft's confidence is 5 within 1/64
