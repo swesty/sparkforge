@@ -15,7 +15,7 @@
 
 - [x] 3.1 Write the series into sparkforge-probes `SHA-1545-draft-scores/` with the checks before the stop, a time limit, and a comparison of the lane's command before and after; verify with `CHECK_ONLY=1`, and push it before the run
 - [ ] 3.2 Time 7 drafts in batches against 7 with the read, alternating, then 2, 4, 6 and 7 with the read, on the 8 short prompts in one load, with startup time beside today's; record the 14 prompts again with the hidden-state check as time allows; verify that every output is plain decode's and the log says `gpu_shared: no` and `cpu_shared: no`
-- [ ] 3.3 Decide: go on if the read adds at most 2 ms a round. Otherwise stop, post the result on the issue and ask the user; verify that the issue has the number and the decision
+- [x] 3.3 Decide: go on if the read adds at most 2 ms a round. Otherwise stop, post the result on the issue and ask the user; verify that the issue has the number and the decision
 
 ## 4. The rule
 
