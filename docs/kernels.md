@@ -465,7 +465,21 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   up to 7 more tokens. With the one-pass mixer as the default (`777fcc3`, SHA-1430) both checkpoint tests pass again: the same prompts are 0.026
   and 0.249 away, and at most 0.314 after up to 7 more tokens, where one of 28 steps picks another token, 1.25 less likely in log probability (limit
   2.0); each MoE layer is at least 2.42 times closer to the W4A4 reference than W4A16 is
-  (sparkforge-probes `SHA-1430-one-pass-accuracy/checkpoint-prompts.log`, `checkpoint-layers.log`). The 7 more tokens after a longer prompt have only run on the small random model.
+  (sparkforge-probes `SHA-1430-one-pass-accuracy/checkpoint-prompts.log`, `checkpoint-layers.log`).
+
+  At `3947c16` (2026-12-31, sparkforge-probes `SHA-1361-flash-next-prefill`, `checkpoint/prompts-full.log`; `cpu_shared: yes`, so it gives no
+  times) it passes with prompts of 1, 16,384 and 16,385 tokens. Distances of the logits from the reference with the same rounding:
+
+  | prompt | experts on, from W4A4 | after up to 7 more tokens | experts zeroed, from FP8 | after up to 7 more tokens |
+  |---|---|---|---|---|
+  | 1 token | 0.025 | at most 0.296 | 0.044 | at most 0.110 |
+  | 16,384 | 0.250 | at most 0.440 | 0.140 | at most 0.088 |
+  | 16,385 | 0.226 | at most 0.381 | 0.065 | at most 0.100 |
+  | limit | 0.5 | 0.5 | 0.25 | 0.25 |
+
+  After the 16,384 tokens, with the experts on, the chunk picks another token than the reference, 0.5 less likely in log probability (limit
+  2.0). The chunk is about as far from itself: a second run moved its logits by 0.237 and cutting it in two by 0.265 (see below). Four of the 84
+  steps after the prompts also pick another token, at most 0.625 less likely.
 
   **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
   the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The cause is `gemm_moe_down_fp4`,
