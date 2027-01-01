@@ -14,7 +14,9 @@
 ## 3. First measurement, in the one approved lane stop (about 30 minutes)
 
 - [x] 3.1 Write the series into sparkforge-probes `SHA-1545-draft-scores/` with the checks before the stop, a time limit, and a comparison of the lane's command before and after; verify with `CHECK_ONLY=1`, and push it before the run
-- [ ] 3.2 Time 7 drafts in batches against 7 with the read, alternating, then 2, 4, 6 and 7 with the read, on the 8 short prompts in one load, with startup time beside today's; record the 14 prompts again with the hidden-state check as time allows; verify that every output is plain decode's and the log says `gpu_shared: no` and `cpu_shared: no`
+- [x] 3.2 Time 7 drafts in batches against 7 with the read, alternating, then 2, 4, 6 and 7 with the read, on the 8 short prompts in one load, with startup time beside today's; record the 14 prompts again with the hidden-state check as time allows; verify that every output is plain decode's and the log says `gpu_shared: no` and `cpu_shared: no`
+  - **Accepted gap (owner, 2027-01-01):** both loads over the 8 short prompts say `cpu_shared: yes`, for 1 of 126 and 1 of 145 readings, so the short prompts' round times are not cited. The same
+    counts timed on the 6 long prompts are `no`/`no`, and every output is plain decode's in all of them.
 - [x] 3.3 Decide: go on if the read adds at most 2 ms a round. Otherwise stop, post the result on the issue and ask the user; verify that the issue has the number and the decision
 
 ## 4. The rule
@@ -26,7 +28,9 @@
 
 - [x] 5.1 Run `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --verify-rows 3,5,7,8 --bench` and the same with `--drafter configs/qwen3.8-flash-next-dflash2.json --bench` on spark-5 (one run takes only one of the two options); verify that every row passes, and record host, CUDA version and numbers in the PR
 - [x] 5.2 Ask the user for the final lane stop. Then run `auto` against a fixed 5, alternating, on the 8 short prompts, the 6 long ones, and the same seed twice at temperature 0.8; verify that greedy output equals plain decode's with `--token-by-token` on all 8 and that the seeded runs match
-- [ ] 5.3 Decide the default: `auto` if its 8-prompt mean beats a fixed 5 by more than 2% in unshared runs. Otherwise change the spec, the option's default and its help text back to 5; verify that spec, help text and behaviour agree
+- [x] 5.3 Decide the default: `auto` if its 8-prompt mean beats a fixed 5 by more than 2% in unshared runs. Otherwise change the spec, the option's default and its help text back to 5; verify that spec, help text and behaviour agree
+  - **Decided (owner, 2027-01-01): `auto`, on 6 of the 8 prompts.** Its mean over the 6 with an unshared pair of runs is 7.8% above a fixed 5. The two chat prompts have no unshared pair, so the 8-prompt
+    mean this task asks for does not exist. With them left out of the evidence, a fixed 5 would have to be 32% faster than it read on both for the gain over all 8 to fall to 2%.
 
 ## 6. Documentation
 

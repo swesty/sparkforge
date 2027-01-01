@@ -243,6 +243,7 @@ confidences after each round and replays the graph of the count with the best ex
   on long prompts has not been timed.
 - **The two chat prompts are not in the first table.** System processes used a CPU core for one or more 5 s readings in at least one run of each pair, and two
   attempts at one prompt and one at the other left no clean pair. So these means are of six prompts and do not compare with the 63.8 above, which is of eight.
+  Auto was made the default on those six (2027-01-01): a fixed 5 would have to be 32% faster than it read on both chat prompts for the gain over all eight to fall to 2%.
 - **Direct observation:** every output equals plain decode's, at each of the five counts and with the rule, on the 8 short prompts and the 6 long ones, all started from one
   copied prompt state. `generate` gives the same ids with auto and with 5 on all 8. Two sampled runs (temperature 0.8) with one seed give the same ids.
 - **Running rounds one by one costs 0.07 ms a round more than in batches** on the long prompts, at 7 drafts both ways. That covers the host's read after every round and one
