@@ -79,22 +79,29 @@ fn stages_are_the_most_that_fit_two_blocks_on_a_gb10_sm() {
     // Half of an SM's 102,400 B, less the 1,024 B the driver reserves for each block.
     assert_eq!(plan::smem_for_blocks_per_sm(2, &GB10), 50_176);
     assert_eq!(plan::smem_for_blocks_per_sm(1, &GB10), GB10.smem_per_block_optin);
-    // BM = 128: a stage is 128 x 80 (A) + 128 x 8 (A scales) + 16 x 544 (packed tiles) + 8 x 128
-    // (weight scales) = 20,992 B; 2 stages plus 128 x 8 B of row tokens and weights = 43,008 B, over
-    // gate_up's epilogue floor of 128 x 68 f32 (34,816 B). 3 stages (64,000 B) leave no second block.
+    // gate_up takes two 64-column gate/up pairs a block, one block an SM (SHA-1588). BM = 128: a stage is 128 x 80 (A)
+    // + 128 x 8 (A scales) + 2 x (16 x 544 (packed tiles) + 8 x 128 (weight scales)) = 30,720 B; 3 stages plus 128 x 8 B
+    // of row tokens and weights = 93,184 B, over the epilogue floor of 2 x 128 x 68 f32 (69,632 B). 4 (123,904 B) do not fit.
     let g = grouped(16_384);
-    assert_eq!((g.gate_up_stages, g.gate_up_smem), (2, 43_008));
+    assert_eq!((g.gate_up_pairs, g.gate_up_stages, g.gate_up_smem), (2, 3, 93_184));
+    assert_eq!((g.gate_up_threads(), g.gate_up_grid(1_792)), (512, [5, 1_792, 1]));
     // down keeps 64 rows' whole activations, 64 x (320 + 16 code + 40 scale bytes + a 4 B weight) = 24,320 B,
     // beside 2 weight stages of 8,704 + 1,024 = 9,728 B.
     assert_eq!((g.down_stationary, g.down_rows(), g.down_stages, g.down_smem), (true, 64, 2, 43_776));
-    // BM = 64: 5,120 + 512 + 8,704 + 1,024 = 15,360 B a stage; 3 of them plus 512 = 46,592 B.
+    // BM = 64 keeps one pair in an 8-warp block, two on an SM: 5,120 + 512 + 8,704 + 1,024 = 15,360 B a stage; 3 of
+    // them plus 512 = 46,592 B.
     let g4 = grouped(4_096);
-    assert_eq!((g4.gate_up_stages, g4.gate_up_smem), (3, 46_592));
+    assert_eq!((g4.gate_up_pairs, g4.gate_up_stages, g4.gate_up_smem), (1, 3, 46_592));
     assert_eq!((g4.down_stationary, g4.down_rows(), g4.down_stages, g4.down_smem), (true, 64, 2, 43_776));
-    // With the 128 registers a thread `__launch_bounds__` holds the kernels to, two blocks fit; with 136 one.
-    for smem in [g.gate_up_smem, g.down_smem, g4.gate_up_smem, g4.down_smem] {
+    // With the 128 registers a thread `__launch_bounds__` holds the kernels to, two 256-thread blocks fit; with 136 one.
+    // One 512-thread `gate_up` block fits at 128 registers, none at 136.
+    for smem in [g.down_smem, g4.gate_up_smem, g4.down_smem] {
         assert_eq!(plan::ctas_per_sm(256, 128, smem, &GB10), 2);
         assert_eq!(plan::ctas_per_sm(256, 136, smem, &GB10), 1);
+    }
+    for smem in [g.gate_up_smem] {
+        assert_eq!(plan::ctas_per_sm(512, 128, smem, &GB10), 1);
+        assert_eq!(plan::ctas_per_sm(512, 136, smem, &GB10), 0);
     }
 }
 
@@ -106,10 +113,11 @@ fn a_40960_byte_target_gets_no_grouped_plan_and_a_note() {
     assert!(p.moe_prefill.is_none());
     let n = note_with(&p, "grouped W4A4 prefill GEMMs need 43008 B").expect("a note names the shared memory");
     assert!(n.contains("above the 40960 B a block may take with 2 on an SM"), "{n}");
-    // At 4,096 tokens (BM = 64) 2 stages of 15,360 B plus 512 fit; 3 (46,592 B) do not, and neither do
+    // At 4,096 tokens (BM = 64) gate_up takes one pair a block: 2 stages of 15,360 B plus 512 fit, 3 (46,592 B) do not,
+    // and neither do
     // down's stationary activations (43,776 B), so it streams its rows, a block per N-tile.
     let g = plan_at(&raw(), 4_096, &small).moe_prefill.expect("BM = 64 fits 40,960 B");
-    assert_eq!((g.gate_up_stages, g.gate_up_smem, g.down_stages, g.down_smem), (2, 31_232, 2, 31_232));
+    assert_eq!((g.gate_up_pairs, g.gate_up_stages, g.gate_up_smem, g.down_stages, g.down_smem), (1, 2, 31_232, 2, 31_232));
     assert_eq!((g.down_stationary, g.down_rows(), g.down_group, g.down_grid(7)), (false, 64, 10, [10, 7, 1]));
 }
 
@@ -186,7 +194,7 @@ fn sparkforge_plan_prints_both_grouped_kernels() {
     // accumulator = 0.5 MiB per N-tile, and a block walks at most 5 of the 20 (G = 5).
     let line = |k: &str| text.lines().find(|l| l.trim_start().starts_with(k)).unwrap_or_else(|| panic!("no {k} line in:\n{text}"));
     let gu = line("gemm_moe_gate_up_fp4");
-    assert!(gu.contains("tile 64x128x128") && gu.contains("stages 3") && gu.contains("smem  46592"), "{gu}");
+    assert!(gu.contains("tile 64x128x128") && gu.contains("stages 3") && gu.contains("warps 8") && gu.contains("smem  46592"), "{gu}");
     let dn = line("gemm_moe_down_fp4");
     assert!(dn.contains("tile 64x128x128") && dn.contains("stages 2") && dn.contains("smem  43776") && dn.contains("G=5 ")
         && dn.contains("activations stationary"), "{dn}");
@@ -509,20 +517,24 @@ fn flash_next_generates_the_five_grouped_prefill_kernels_with_planned_shapes() {
         assert!(codegen::kernel_body(src, k).is_some(), "{k} has a body in model.cu");
     }
     let entry = |k: &str| g.kernels.iter().find(|e| e.entry == k).unwrap();
-    // gate_up: I/64 = 10 column blocks by the 1,792 M-tile bound, the plan's shared memory.
-    assert_eq!((entry("gemm_moe_gate_up_fp4").grid, entry("gemm_moe_gate_up_fp4").dyn_smem), ([10, 1792, 1], 43_008));
+    // gate_up: I/128 = 5 blocks of two 64-column pairs by the 1,792 M-tile bound, 512 threads, the plan's shared memory.
+    let gu = entry("gemm_moe_gate_up_fp4");
+    assert_eq!((gu.grid, gu.block, gu.dyn_smem), ([5, 1792, 1], 512, 93_184));
     // down: two 64-row blocks per M-tile, each walking one N group (G = 2) per launch.
     assert_eq!((entry("gemm_moe_down_fp4").grid, entry("gemm_moe_down_fp4_ordered").dyn_smem), ([2, 1792, 1], 43_776));
     // Every shape is a constexpr from the plan; QH = 1,280 + 160, QI = 320 + 40 padded to 368.
     for line in ["constexpr int E = 512, TOPK = 10, H = 2560, I = 640, TOKENS = 16384;",
         "constexpr int BM = 128, BN = 128, BK = 128, THREADS = 256, GROUP = 2;", "constexpr int BLOCKS_PER_SM = 2;",
-        "constexpr int GU_STAGES = 2, DN_STAGES = 2;", "constexpr int QH = 1440, QI = 368;",
-        "static_assert(GU_MAIN + BM * 8 == 43008", "constexpr int DBM = 64,", "static_assert(DN_MAIN + DBM * 4 == 43776"] {
+        "constexpr int GU_STAGES = 3, DN_STAGES = 2;", "constexpr int QH = 1440, QI = 368;", "constexpr int GU_PAIRS = 2,",
+        "static_assert(GU_MAIN + BM * 8 == 93184", "constexpr int DBM = 64,", "static_assert(DN_MAIN + DBM * 4 == 43776"] {
         assert!(src.contains(line), "model.cu lacks `{line}`");
     }
     assert!(src.contains("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64"));
-    // The three GEMM entries are compiled for two blocks on an SM, so at most 128 registers a thread.
-    for k in ["gemm_moe_gate_up_fp4", "gemm_moe_down_fp4", "gemm_moe_down_fp4_ordered"] {
+    // The three GEMM entries are compiled for at most 128 registers a thread: `down`'s two 256-thread blocks on an SM,
+    // `gate_up`'s one of 512.
+    let gu = "__global__ void __launch_bounds__(moe_prefill_ns::GU_THREADS, moe_prefill_ns::GU_BLOCKS_PER_SM)\ngemm_moe_gate_up_fp4(";
+    assert!(src.contains(gu), "gate_up has no pair launch bound");
+    for k in ["gemm_moe_down_fp4", "gemm_moe_down_fp4_ordered"] {
         let entry = format!("__global__ void __launch_bounds__(moe_prefill_ns::THREADS, moe_prefill_ns::BLOCKS_PER_SM)\n{k}(");
         assert!(src.contains(&entry), "{k} has no two-block launch bound");
     }

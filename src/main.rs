@@ -1222,7 +1222,7 @@ fn print_moe_prefill(p: &plan::Plan) {
     println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, {} blocks per SM, smem <= {} B):", g.tokens,
         plan::MOE_PREFILL_BLOCKS_PER_SM, plan::smem_for_blocks_per_sm(plan::MOE_PREFILL_BLOCKS_PER_SM, &p.target));
     println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}", "gemm_moe_gate_up_fp4",
-        2 * g.inter, g.hidden, g.bm, g.bn, g.bk, g.gate_up_stages, g.warps, g.gate_up_smem, g.max_tiles);
+        2 * g.inter, g.hidden, g.bm, g.bn * g.gate_up_pairs, g.bk, g.gate_up_stages, g.warps * g.gate_up_pairs, g.gate_up_smem, g.max_tiles);
     println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}  N group G={} ({} of {} N-tiles), activations {}", "gemm_moe_down_fp4",
         g.hidden, g.inter, g.down_rows(), g.bn, g.bk, g.down_stages, g.warps, g.down_smem, g.max_tiles, g.down_group, g.down_group, g.hidden / g.bn,
         if g.down_stationary { "stationary" } else { "streamed" });

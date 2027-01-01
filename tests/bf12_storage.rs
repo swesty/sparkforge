@@ -60,13 +60,14 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// pointers and loads (both models' sources, the plans unchanged); and by `fold-prefill-quantizers` (SHA-1457), which adds
 /// the forms of `gdn_prefill`, `hc_prefill_up` and `qsa_prefill_attention` that write MXFP8, and has the MoE layer's
 /// quantizer write the routed experts' NVFP4 rows too; and by SHA-1458, which adds `ple_prefill_rows` to Flash Next's source
-/// (the plans unchanged). With the option for the exact mixer, Flash Next's source is still
-/// the one from before SHA-1430, apart from the changes of SHA-775, SHA-1455, SHA-1315, SHA-1466, SHA-1457 and SHA-1458.
+/// (the plans unchanged); and by SHA-1588, which gives the grouped `gate_up` two gate/up pairs a 512-thread block at BM 128 (its source,
+/// and the plan's `gate_up_pairs`, stages and shared memory). With the option for the exact mixer, Flash Next's source is still
+/// the one from before SHA-1430, apart from the changes of SHA-775, SHA-1455, SHA-1315, SHA-1466, SHA-1457, SHA-1458 and SHA-1588.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "6aae05631c0675ef", "567d002cd5469132"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "e5194a6bd86ff81a", "38846b4bedf30c72"),
         ("configs/llama-3.1-8b.json", "49adf2582b2c7199", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
@@ -77,7 +78,7 @@ fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
         assert_eq!(digest, plan_digest, "{config}: plan.json");
     }
     let exact = plan::build(&flash_next(), &GB10, &OPTS).with_hc_exact().unwrap();
-    assert_eq!(codegen::generate(&exact).cache_key, "7c1c7625db39ae9a", "the exact mixer's source (before SHA-1430, with SHA-775, SHA-1455, SHA-1315, SHA-1466, SHA-1457 and SHA-1458)"); // a source digest, gitleaks:allow
+    assert_eq!(codegen::generate(&exact).cache_key, "cb984a432fa2bf36", "the exact mixer's source (before SHA-1430, with SHA-775, SHA-1455, SHA-1315, SHA-1466, SHA-1457, SHA-1458 and SHA-1588)"); // a source digest, gitleaks:allow
 }
 
 #[test]

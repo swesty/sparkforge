@@ -7302,7 +7302,12 @@ constexpr int QH = @QH@, QI = @QI@;  // bytes of a stored quantized hidden / int
 constexpr int A_BYTES = BM * ROW, SFA_BYTES = BM * 8, B_BYTES = 16 * TILE_SMEM, SFB_BYTES = 8 * BN;
 constexpr int STAGE = A_BYTES + SFA_BYTES + B_BYTES + SFB_BYTES;
 constexpr int EPI_ROW = @EPI_ROW@;  // f32 per row of the gate_up epilogue's staging buffer
-constexpr int GU_MAIN = (GU_STAGES * STAGE > BM * EPI_ROW * 4) ? GU_STAGES * STAGE : BM * EPI_ROW * 4;
+// gate_up: GU_PAIRS 64-column gate/up pairs a block, 8 warps each, sharing each stage's gathered rows.
+constexpr int GU_PAIRS = @GU_PAIRS@, GU_THREADS = THREADS * GU_PAIRS, GU_BLOCKS_PER_SM = BLOCKS_PER_SM / GU_PAIRS;
+constexpr int GU_WEIGHTS = B_BYTES + SFB_BYTES, GU_STAGE = A_BYTES + SFA_BYTES + GU_PAIRS * GU_WEIGHTS;
+constexpr int GU_EPI = BM * EPI_ROW;  // f32 of one pair's staging buffer
+constexpr int GU_MAIN = (GU_STAGES * GU_STAGE > GU_PAIRS * GU_EPI * 4) ? GU_STAGES * GU_STAGE : GU_PAIRS * GU_EPI * 4;
+static_assert(GU_BLOCKS_PER_SM * GU_PAIRS == BLOCKS_PER_SM && (I / 64) % GU_PAIRS == 0, "gate_up pairs a block");
 constexpr float INV6 = @INV6@f;
 static_assert(GU_MAIN + BM * 8 == @GU_SMEM@, "gate_up shared memory differs from the plan");
 static_assert(H % 128 == 0 && I % 128 == 0 && (BM == 64 || BM == 128), "grouped prefill shapes");
@@ -7467,6 +7472,56 @@ __device__ __forceinline__ void mp_k_loop(unsigned char* smem, float (&acc)[moe_
   __syncthreads();
 }
 
+// One gate_up pipeline stage of the block's GU_PAIRS pairs from pair j0: BM gathered rows of q (k-block kb), once, then
+// each pair's gate N-tile j0 + p and up N-tile I/64 + j0 + p with their scales (NT = 2I/64 tiles a K-tile row, NSF = 2I
+// scales a scale row).
+__device__ __forceinline__ void mp_gu_load_stage(unsigned s, const unsigned char* q, const unsigned* src, const unsigned char* w,
+                                                 const unsigned char* sf, int j0, int kb) {
+  using namespace moe_prefill_ns;
+  constexpr int NT = 2 * I / 64, NSF = 2 * I;
+  const int tid = threadIdx.x;
+  const unsigned sA = s, sSFA = sA + A_BYTES, sW = sSFA + SFA_BYTES;
+  for (int i = tid; i < BM * 4; i += GU_THREADS) {
+    const int r = i >> 2, ch = i & 3;
+    mp_cp16(sA + r * ROW + ch * 16, q + (size_t)src[r] * QH + kb * 64 + ch * 16);
+  }
+  for (int r = tid; r < BM; r += GU_THREADS) mp_cp8(sSFA + r * 8, q + (size_t)src[r] * QH + H / 2 + kb * 8);
+  for (int i = tid; i < GU_PAIRS * 16 * 32; i += GU_THREADS) {  // per pair: 8 K-tiles x 2 N-tiles, 32 chunks of 16 bytes
+    const int pr = i >> 9, t = (i >> 5) & 15, ch = i & 31, ktl = t >> 1, ntl = t & 1, jj = j0 + pr;
+    mp_cp16(sW + pr * GU_WEIGHTS + t * TILE_SMEM + ch * 16, w + ((size_t)(kb * 8 + ktl) * NT + (ntl ? I / 64 + jj : jj)) * 512 + ch * 16);
+  }
+  for (int i = tid; i < GU_PAIRS * 64; i += GU_THREADS) {  // per pair: 8 scale rows x 2 halves x 4 chunks
+    const int pr = i >> 6, r = (i >> 3) & 7, half = (i >> 2) & 1, ch = i & 3, jj = j0 + pr;
+    mp_cp16(sW + pr * GU_WEIGHTS + B_BYTES + r * BN + half * 64 + ch * 16, sf + (size_t)(kb * 8 + r) * NSF + (half ? I + jj * 64 : jj * 64) + ch * 16);
+  }
+}
+
+// gate_up's K loop: H/BK k-blocks through GU_STAGES stages; warp group pr (8 warps) multiplies pair j0 + pr.
+__device__ __forceinline__ void mp_gu_k_loop(unsigned char* smem, float (&acc)[moe_prefill_ns::MI][4][4], const unsigned char* q,
+                                             const unsigned* src, const unsigned char* w, const unsigned char* sf, int j0) {
+  using namespace moe_prefill_ns;
+  constexpr int KT = H / BK;
+  const unsigned sbase = (unsigned)__cvta_generic_to_shared(smem);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, pr = warp >> 3;
+#pragma unroll
+  for (int st = 0; st < GU_STAGES - 1; ++st) {
+    if (st < KT) mp_gu_load_stage(sbase + st * GU_STAGE, q, src, w, sf, j0, st);
+    asm volatile("cp.async.commit_group;\n");
+  }
+  for (int kb = 0; kb < KT; ++kb) {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(GU_STAGES - 2));
+    __syncthreads();
+    const int nk = kb + GU_STAGES - 1;
+    if (nk < KT) mp_gu_load_stage(sbase + (nk % GU_STAGES) * GU_STAGE, q, src, w, sf, j0, nk);
+    asm volatile("cp.async.commit_group;\n");
+    const int st = kb % GU_STAGES;
+    const unsigned char* p = smem + st * GU_STAGE;
+    mp_compute<MI>(sbase + st * GU_STAGE, ROW, p + A_BYTES, 8, p + A_BYTES + SFA_BYTES + pr * GU_WEIGHTS, acc, warp & 7, lane);
+  }
+  asm volatile("cp.async.wait_group 0;\n");
+  __syncthreads();
+}
+
 // Quantizes tokens x H BF16 rows into stored rows of QH bytes (H/2 code bytes in K_ORDER, H/16 scale
 // bytes; the pad is not written) at the layer's gate/up input_scale (input_scale[0], the same for every
 // expert of the layer).
@@ -7490,32 +7545,31 @@ quant_fp4_rows(const bf16* __restrict__ x, const float* __restrict__ input_scale
   }
 }
 
-// One block per (64 intermediate columns, M-tile): gate N-tile j and up N-tile I/64 + j of the tile's
-// expert, over the tile's gathered token rows. The epilogue scales gate and up (gate/up input_scale x
-// that projection's weight_scale_2), forms SiLU(gate) x up in shared memory, and quantizes it in
+// One block per (GU_PAIRS x 64 intermediate columns, M-tile): for each pair j, gate N-tile j and up N-tile I/64 + j of
+// the tile's expert, over the tile's gathered token rows, 8 warps a pair. The epilogue scales gate and up (gate/up
+// input_scale x that projection's weight_scale_2), forms SiLU(gate) x up in shared memory, and quantizes it in
 // 16-column blocks with the expert's own down input_scale into the tile's sorted rows.
-extern "C" __global__ void __launch_bounds__(moe_prefill_ns::THREADS, moe_prefill_ns::BLOCKS_PER_SM)
+extern "C" __global__ void __launch_bounds__(moe_prefill_ns::GU_THREADS, moe_prefill_ns::GU_BLOCKS_PER_SM)
 gemm_moe_gate_up_fp4(const unsigned char* __restrict__ q, const unsigned* __restrict__ row_token, const uint4* __restrict__ tiles,
                      const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wgu, const unsigned char* __restrict__ SF,
                      const float* __restrict__ ws2, const float* __restrict__ input_scale, unsigned char* __restrict__ inter) {
   using namespace moe_prefill_ns;
   if (blockIdx.y >= *tile_count) return;
   const uint4 tl = tiles[blockIdx.y];
-  const int e = (int)tl.x, first = (int)tl.y, rows = (int)tl.z, j = blockIdx.x;
+  const int e = (int)tl.x, first = (int)tl.y, rows = (int)tl.z, j0 = blockIdx.x * GU_PAIRS;
   extern __shared__ __align__(128) unsigned char gu_smem[];
   unsigned* src = reinterpret_cast<unsigned*>(gu_smem + GU_MAIN);
-  for (int i = threadIdx.x; i < BM; i += THREADS) src[i] = row_token[first + min(i, rows - 1)];
+  for (int i = threadIdx.x; i < BM; i += GU_THREADS) src[i] = row_token[first + min(i, rows - 1)];
   __syncthreads();
   float acc[MI][4][4] = {};
-  mp_k_loop<GU_STAGES>(gu_smem, acc, H / BK, q, QH, H / 2, src, Wgu + (size_t)e * (2 * I) * (H / 2), SF + (size_t)e * (H / 16) * (2 * I),
-                       2 * I / 64, 2 * I, j, I / 64 + j, j * 64, I + j * 64);
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = warp >> 2, wn = warp & 3, q4 = lane >> 2, c = lane & 3;
+  mp_gu_k_loop(gu_smem, acc, q, src, Wgu + (size_t)e * (2 * I) * (H / 2), SF + (size_t)e * (H / 16) * (2 * I), j0);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, pr = warp >> 3, w8 = warp & 7, wm = w8 >> 2, wn = w8 & 3, q4 = lane >> 2, c = lane & 3;
   const float gs = input_scale[0];
   const float scale = gs * ws2[e * 3 + (wn >> 1)];  // N-tile 0 is gate, 1 is up
-  float* epi = reinterpret_cast<float*>(gu_smem);
+  float* const epi0 = reinterpret_cast<float*>(gu_smem);
+  float* const epi = epi0 + pr * GU_EPI;
   // The gate warps stage their values, then the up warp holding the same rows and columns replaces
-  // each with SiLU(gate) x up: one 64-column buffer in place of two, so that at BM = 128 the block's
-  // shared memory leaves room for a second block on the SM.
+  // each with SiLU(gate) x up: one 64-column buffer a pair in place of two.
   const auto at = [&](int mi, int ni, int hf) {
     return epi + (wm * (BM / 2) + mi * 16 + q4 + 8 * hf) * EPI_ROW + (wn & 1) * 8 + 16 * ni + 2 * c;
   };
@@ -7541,12 +7595,13 @@ gemm_moe_gate_up_fp4(const unsigned char* __restrict__ q, const unsigned* __rest
     __syncthreads();
   }
   const float gd = __frcp_rn(input_scale[e * 3 + 2]);
-  for (int u = threadIdx.x; u < BM * 4; u += THREADS) {
-    const int r = u >> 2, b = u & 3;
+  for (int u = threadIdx.x; u < GU_PAIRS * BM * 4; u += GU_THREADS) {
+    const int up = u / (BM * 4), r = (u >> 2) % BM, b = u & 3, j = j0 + up;
     if (r >= rows) continue;
+    const float* er = epi0 + up * GU_EPI + r * EPI_ROW + b * 16;
     float h[16];
 #pragma unroll
-    for (int t = 0; t < 16; ++t) h[t] = epi[r * EPI_ROW + b * 16 + t];
+    for (int t = 0; t < 16; ++t) h[t] = er[t];
     uint2 codes;
     const unsigned sc = mp_quant16(h, gd, codes);
     unsigned char* dst = inter + (size_t)(first + r) * QI;
@@ -7764,7 +7819,7 @@ pub fn moe_prefill_source(g: &crate::plan::MoePrefillPlan) -> String {
     fill(&MOE_PREFILL.replace("@DOWN@", down), &[
         ("E", g.experts.to_string()), ("TOPK", g.topk.to_string()), ("H", g.hidden.to_string()), ("I", g.inter.to_string()),
         ("TOKENS", g.tokens.to_string()), ("BM", g.bm.to_string()), ("GROUP", g.down_group.to_string()),
-        ("DN_ROWS", crate::plan::MOE_PREFILL_DOWN_ROWS.to_string()), ("GU_STAGES", g.gate_up_stages.to_string()), ("DN_STAGES", g.down_stages.to_string()),
+        ("DN_ROWS", crate::plan::MOE_PREFILL_DOWN_ROWS.to_string()), ("GU_STAGES", g.gate_up_stages.to_string()), ("GU_PAIRS", g.gate_up_pairs.to_string()), ("DN_STAGES", g.down_stages.to_string()),
         ("QH", crate::fp4::quant_row_bytes(g.hidden as usize).to_string()), ("QI", crate::fp4::quant_row_bytes(g.inter as usize).to_string()),
         ("EPI_ROW", crate::plan::MOE_PREFILL_EPI_ROW.to_string()), ("BLOCKS_PER_SM", crate::plan::MOE_PREFILL_BLOCKS_PER_SM.to_string()), ("INV6", format!("{:e}", crate::fp4::INV6)),
         ("GU_SMEM", g.gate_up_smem.to_string()), ("DN_SMEM", g.down_smem.to_string()),
@@ -7775,12 +7830,13 @@ pub fn moe_prefill_source(g: &crate::plan::MoePrefillPlan) -> String {
 /// the M-tile bound (blocks past the route table's tile count exit), `gemm_moe_down_fp4*`'s
 /// is `MoePrefillPlan::down_grid` (a launch per N group); the quantizer and the combine stride over the rows.
 pub fn moe_prefill_entries(g: &crate::plan::MoePrefillPlan, sm_count: u32) -> Vec<KernelEntry> {
-    let e = |entry: &str, grid: [u32; 3], dyn_smem: u32, args: &[&'static str]| KernelEntry {
-        entry: entry.into(), file: "model.cu".into(), grid, block: 256, dyn_smem, status: "generated", args: args.to_vec(),
+    let eb = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
+        entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
     };
+    let e = |entry: &str, grid: [u32; 3], dyn_smem: u32, args: &[&'static str]| eb(entry, grid, 256, dyn_smem, args);
     vec![
         e("quant_fp4_rows", [8 * sm_count, 1, 1], 0, QUANT_FP4_ROWS_ARGS),
-        e("gemm_moe_gate_up_fp4", [g.inter / 64, g.max_tiles, 1], g.gate_up_smem, MOE_GATE_UP_FP4_ARGS),
+        eb("gemm_moe_gate_up_fp4", g.gate_up_grid(g.max_tiles), g.gate_up_threads(), g.gate_up_smem, MOE_GATE_UP_FP4_ARGS),
         e("gemm_moe_down_fp4", g.down_grid(g.max_tiles), g.down_smem, MOE_DOWN_FP4_ARGS),
         e("gemm_moe_down_fp4_ordered", g.down_grid(g.max_tiles), g.down_smem, MOE_DOWN_FP4_ARGS),
         e("moe_prefill_combine", [4 * sm_count, 1, 1], 0, MOE_PREFILL_COMBINE_ARGS),
