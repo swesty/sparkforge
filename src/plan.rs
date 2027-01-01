@@ -731,6 +731,11 @@ impl MoePrefillPlan {
         256 * self.gate_up_pairs
     }
 
+    /// `gate_up` blocks resident on an SM: a block with two pairs takes the room of two.
+    pub fn gate_up_blocks_per_sm(&self) -> u32 {
+        MOE_PREFILL_BLOCKS_PER_SM / self.gate_up_pairs
+    }
+
     /// The `down` stage's launches: one per N group of [`MoePrefillPlan::down_group`] 128-column N-tiles.
     pub fn down_groups(&self) -> u32 {
         self.hidden / MOE_PREFILL_BN / self.down_group

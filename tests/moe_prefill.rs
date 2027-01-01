@@ -198,6 +198,21 @@ fn sparkforge_plan_prints_both_grouped_kernels() {
     let dn = line("gemm_moe_down_fp4");
     assert!(dn.contains("tile 64x128x128") && dn.contains("stages 2") && dn.contains("smem  43776") && dn.contains("G=5 ")
         && dn.contains("activations stationary"), "{dn}");
+    assert!(gu.contains("blocks/SM 2 (smem <= 50176)") && dn.contains("blocks/SM 2 (smem <= 50176)"), "{gu}\n{dn}");
+}
+
+#[test]
+fn sparkforge_plan_prints_one_wide_gate_up_block_an_sm_at_16k() {
+    // 16,384-token chunks: BM = 128, so `gate_up` takes two gate/up pairs in one 512-thread block (93,184 B), one block an
+    // SM with up to 101,376 B, while `down` keeps two 256-thread blocks an SM under 50,176 B each.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).args(["plan", CFG, "--prefill-tokens", "16384"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = |k: &str| text.lines().find(|l| l.trim_start().starts_with(k)).unwrap_or_else(|| panic!("no {k} line in:\n{text}"));
+    let gu = line("gemm_moe_gate_up_fp4");
+    assert!(gu.contains("tile 128x256x128") && gu.contains("warps 16") && gu.contains("smem  93184") && gu.contains("blocks/SM 1 (smem <= 101376)"), "{gu}");
+    let dn = line("gemm_moe_down_fp4");
+    assert!(dn.contains("blocks/SM 2 (smem <= 50176)"), "{dn}");
 }
 
 // ---- host quantizer (task 4.1) ----
