@@ -241,7 +241,7 @@ impl<'a> Pass<'a> {
             self.launch(Step::TopKMerge, "dflash_topk_merge", Some([drafts, 1, 1]), vec![b("topk_parts"), b("candidate_ids"), b("candidate_logits")])?,
             self.gemv(Step::SelectorHidden, "selector_hidden", drafts, self.weight("selector_hidden"), hidden, "selector_hidden")?,
             self.launch(Step::Select, "dflash_select", None, vec![b("candidate_ids"), b("candidate_logits"), b("selector_hidden"), self.weight("predecessors"),
-                self.weight("successors"), b("anchor"), b("drafts"), Arg::Int(drafts as i32)])?,
+                self.weight("successors"), b("anchor"), b("drafts"), b("confidence"), Arg::Int(drafts as i32)])?,
         ]);
         debug_assert!(drafts <= MAX_DRAFTS);
         Ok(v)

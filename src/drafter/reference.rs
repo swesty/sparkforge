@@ -146,12 +146,32 @@ fn ranked(s: &DrafterSpec, row: &[(u32, f32)], hidden: &[u16], predecessors: &[u
     scored
 }
 
-/// Every candidate's score at each position of the drafts `got`, best first, each after the draft that `got` holds
-/// before it.
-pub fn scores(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32]) -> Vec<Vec<f64>> {
+/// A draft position's scores, best first, and which of them is the draft's (`None` for a draft that is no candidate). A draft
+/// within rounding of the best need not come first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ranked {
+    pub scores: Vec<f64>,
+    pub draft: Option<usize>,
+}
+
+/// Every candidate's score at each position of the drafts `got`, each after the draft that `got` holds before it.
+pub fn scores(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32]) -> Vec<Ranked> {
     assert!(got.len() == candidates.len() && hidden.len() == got.len() * s.selector_rank as usize, "not one draft and one hidden row per candidate row");
-    std::iter::once(&anchor).chain(got).zip(candidates.iter().zip(hidden.chunks(s.selector_rank as usize)))
-        .map(|(&before, (row, h))| ranked(s, row, h, predecessors, successors, before).iter().map(|c| c.1).collect()).collect()
+    std::iter::once(&anchor).chain(got).zip(got).zip(candidates.iter().zip(hidden.chunks(s.selector_rank as usize))).map(|((&before, draft), (row, h))| {
+        let all = ranked(s, row, h, predecessors, successors, before);
+        Ranked { draft: all.iter().position(|c| c.0 == *draft), scores: all.iter().map(|c| c.1).collect() }
+    }).collect()
+}
+
+/// How sure the selector is of each draft in `got`: the draft's score less the log of the summed exponentials of its row's other
+/// candidates' scores, which is the logit of its softmax share. NaN for a draft that is no candidate.
+pub fn confidences(s: &DrafterSpec, candidates: &[Vec<(u32, f32)>], hidden: &[u16], predecessors: &[u16], successors: &[u16], anchor: u32, got: &[u32]) -> Vec<f64> {
+    scores(s, candidates, hidden, predecessors, successors, anchor, got).iter().map(|r| {
+        let Some(own) = r.draft else { return f64::NAN };
+        let others = || r.scores.iter().enumerate().filter(|&(i, _)| i != own).map(|(_, v)| *v);
+        let next = others().fold(f64::NEG_INFINITY, f64::max);
+        r.scores[own] - next - others().map(|v| (v - next).exp()).sum::<f64>().ln()
+    }).collect()
 }
 
 /// The first of the drafts `got` that no selector whose scores are within `tol` of these could have chosen, each

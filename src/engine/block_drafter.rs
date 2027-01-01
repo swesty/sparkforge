@@ -10,6 +10,10 @@
 //!    and values go to the drafter's cache at P.., the first row position of the pass. The rows past the accepted
 //!    ones are written too; the next block's own rows overwrite them before it reads any.
 //!
+//! With a plan of several draft counts ([`crate::plan::Plan::with_draft_counts`]; OpenSpec change `choose-draft-count-per-round`)
+//! there is also a graph a count, 2 and 3 above over that count's rows and then 1 for the next round, always all the drafts.
+//! The host reads how sure the drafter is of them before it replays the next one ([`crate::speculation::run_chosen_rounds`]).
+//!
 //! The drafter reads and writes the target's buffers directly (D3), so no launch copies between the models. The
 //! prompt fills the cache with its last `window` positions, from its chunks or one step at a time (D5).
 use super::binding::{BoundDecode, Buffer};
@@ -64,9 +68,15 @@ impl DecodeProgram<'_> {
         Ok(Places { taps, shared, head })
     }
 
-    /// The target's launches of a round: verify, accept and select.
+    /// The target's launches of a round of the most drafts: verify, accept and select.
     pub fn bind_block_round<'a>(&self, generated: &'a Generated, sample: bool) -> Result<BoundDecode<'a>> {
-        let rows = self.block_rows()?;
+        self.bind_block_round_of(generated, sample, self.block_rows()? - 1)
+    }
+
+    /// [`Self::bind_block_round`] of `drafts` drafts, one of the plan's counts.
+    pub fn bind_block_round_of<'a>(&self, generated: &'a Generated, sample: bool, drafts: u32) -> Result<BoundDecode<'a>> {
+        let (rows, counts) = (drafts + 1, &self.plan.draft_counts);
+        anyhow::ensure!(if counts.is_empty() { rows == self.block_rows()? } else { counts.contains(&drafts) }, "the plan has no round of {drafts} drafts");
         let mut round = self.bind_verify_with(generated, rows, true)?;
         // Only an MTP catch-up reads `next`.
         round.extend(self.bind_accept(generated, rows, sample, Buffer::Scratch("round_next"))?);
@@ -80,6 +90,9 @@ impl DecodeProgram<'_> {
     pub fn bind_block_speculation<'a>(&self, generated: &'a Generated, places: &Places, sample: bool) -> Result<BoundDecode<'a>> {
         let mut all = self.bind_with_sampling(generated, sample)?;
         all.extend(self.bind_block_round(generated, sample)?);
+        for &drafts in self.plan.draft_counts.iter().rev().skip(1) {
+            all.extend(self.bind_block_round_of(generated, sample, drafts)?);
+        }
         all.reads.extend(&places.head);
         all.require_complete()?;
         Ok(all)
@@ -99,6 +112,25 @@ pub fn chunked_check_tokens(per_chunk: usize, window: usize) -> usize {
     window.div_ceil(per_chunk).max(2) * per_chunk + 5
 }
 
+/// Rounds (drafts, how many of them the host makes right) for `verify::changing_rounds`, in which each of `counts` follows each after a
+/// round that accepted none, half and all of its drafts, and no such change comes twice: an Euler circuit (Hierholzer's
+/// algorithm), then a round that accepts none.
+pub fn every_change(counts: &[u32]) -> Vec<(u32, u32)> {
+    let mut left: std::collections::BTreeMap<u32, Vec<(u32, u32)>> = counts.iter()
+        .map(|&a| (a, counts.iter().flat_map(|&b| [0, a / 2, a].map(|accepted| (accepted, b))).collect())).collect();
+    // A round here comes with what the one before it accepted.
+    let (mut path, mut circuit) = (vec![(counts[0], 0)], vec![]);
+    while let Some(&(at, _)) = path.last() {
+        match left.get_mut(&at).and_then(Vec::pop) {
+            Some((accepted, next)) => path.push((next, accepted)),
+            None => circuit.extend(path.pop()),
+        }
+    }
+    circuit.reverse();
+    let accepted = circuit.iter().skip(1).map(|c| c.1).chain([0]);
+    circuit.iter().map(|c| c.0).zip(accepted).collect()
+}
+
 /// Bytes `verify::block_round` keeps beside the two loaded models, for a target whose streams take `row` bytes a position
 /// and whose arena takes `arena`: the reference drafter's buffers, both drafters' caches read back, the tapped streams of
 /// plain decode's `steps` positions on the host and of the chunked prompt's `chunked` positions on the device, and a copy
@@ -111,7 +143,7 @@ pub fn round_check_bytes(drafter: &DrafterPlan, steps: usize, chunked: usize, ro
 }
 
 #[cfg(feature = "cuda")]
-pub use device::{capture, finish, ingest, prompt, run, set_up, Drafter, Programs, Prompted};
+pub use device::{capture, finish, ingest, prompt, run, set_up, Chosen, Drafter, Programs, Prompted};
 
 #[cfg(feature = "cuda")]
 mod device {
@@ -125,10 +157,11 @@ mod device {
     use crate::engine::ple::PleHash;
     use crate::engine::round;
     use crate::engine::speculate::{Chunked, DeviceRounds, Run, Sampled};
+    use crate::speculation::{Batch, ChosenRounds, Chooser, Rounds};
     use crate::input_prefill::Span;
     use crate::load_plan::PleReader;
     use crate::runtime::Engine;
-    use crate::speculation::{check_first_token, run_rounds};
+    use crate::speculation::{check_first_token, run_chosen_rounds, run_rounds};
     use crate::weights::Checkpoint;
     use anyhow::ensure;
     use cudarc::driver::{sys, CudaStream, DevicePtr};
@@ -212,7 +245,10 @@ mod device {
         }
 
         /// The context of the verify pass's rows.
-        pub fn round_context(&self) -> Result<Vec<Launch>> { self.follow(&self.wide, self.shape.drafts + 1) }
+        pub fn round_context(&self) -> Result<Vec<Launch>> { self.context_of(self.shape.drafts) }
+
+        /// The context of the rows of a verify pass over `drafts` drafts.
+        pub fn context_of(&self, drafts: u32) -> Result<Vec<Launch>> { self.follow(&self.wide, drafts + 1) }
 
         /// The context of the position a decode step has just run. The host sets `context_position`.
         pub fn step_context(&self) -> Result<Vec<Launch>> { self.follow(&self.step, 1) }
@@ -277,9 +313,23 @@ mod device {
     #[derive(Debug, Clone, Copy)]
     pub struct Programs {
         pub step_context: usize,
+        /// The round of `drafts` drafts, replayed in batches.
         pub round: usize,
         pub drafts: u32,
         pub sample: bool,
+        /// For a plan with several draft counts.
+        pub chosen: Option<Chosen>,
+    }
+
+    /// The programs of rounds whose draft count the host chooses.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Chosen {
+        /// The first round's block.
+        pub first: usize,
+        /// By drafts verified: a round after its block, then the next round's block.
+        pub rounds: [Option<usize>; crate::plan::MAX_VERIFY_ROWS as usize],
+        /// The drafts' confidences on the device, F32.
+        pub confidence: Span,
     }
 
     /// Captures the round and the context of one decode step into `graph`, whose main program is the decode step
@@ -294,7 +344,20 @@ mod device {
         let parts = [drafter.part(&draft), Part::Bound(&target), drafter.part(&context)];
         let round = unsafe { graph.capture_parts(engine, &parts, pdl) }.context("capturing the round")?;
         let step_context = unsafe { graph.capture_parts(engine, &[drafter.part(&step)], pdl) }.context("capturing a step's context")?;
-        Ok(Programs { step_context, round, drafts: drafter.shape.drafts, sample })
+        let chosen = match &program.plan.draft_counts[..] {
+            [] => None,
+            counts => {
+                let first = unsafe { graph.capture_parts(engine, &[drafter.part(&draft)], pdl) }.context("capturing the first block")?;
+                let mut rounds = [None; crate::plan::MAX_VERIFY_ROWS as usize];
+                for &drafts in counts {
+                    let (target, context) = (program.bind_block_round_of(generated, sample, drafts)?, drafter.context_of(drafts)?);
+                    let parts = [Part::Bound(&target), drafter.part(&context), drafter.part(&draft)];
+                    rounds[drafts as usize] = Some(unsafe { graph.capture_parts(engine, &parts, pdl) }.with_context(|| format!("capturing the round of {drafts} drafts"))?);
+                }
+                Some(Chosen { first, rounds, confidence: drafter.memory().buffers["confidence"] })
+            }
+        };
+        Ok(Programs { step_context, round, drafts: drafter.shape.drafts, sample, chosen })
     }
 
     /// A prompt both models have taken in ([`prompt`]).
@@ -407,7 +470,7 @@ mod device {
     }
 
     /// Runs `prompt` and `steps` output tokens in all from a zeroed arena, as [`crate::engine::speculate::run`] does with
-    /// the MTP layer: [`prompt`], then rounds in batches until the budget or one of `stop_tokens` ends the run.
+    /// the MTP layer: [`prompt`], then rounds ([`finish`]) until the budget or one of `stop_tokens` ends the run.
     ///
     /// # Safety
     /// `graph`, `programs` and `drafter` come from [`capture`] over a memory prepared for `program` with room for
@@ -416,27 +479,67 @@ mod device {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run(
         graph: &mut DecodeGraph<'_>, programs: Programs, drafter: &Drafter<'_>, program: &DecodeProgram<'_>, memory: &DecodeMemory, checkpoint: &Checkpoint,
-        prompt: &[u32], steps: usize, sampled: Option<Sampled>, stop_tokens: &[u32], chunked: Option<&mut Chunked<'_>>,
+        prompt: &[u32], steps: usize, sampled: Option<Sampled>, stop_tokens: &[u32], chunked: Option<&mut Chunked<'_>>, chooser: Option<&mut dyn Chooser>,
     ) -> Result<Run> {
         ensure!(steps > 0, "need at least one step");
         // SAFETY: the caller's.
         unsafe {
             let prompted = self::prompt(graph, programs, drafter, program, memory, checkpoint, prompt, sampled, stop_tokens, chunked)?;
-            finish(graph, programs, program, prompted, steps, stop_tokens)
+            finish(graph, programs, program, prompted, steps, stop_tokens, chooser)
         }
     }
 
-    /// The rounds of [`run`] after [`prompt`], with the stop tokens it was given.
+    /// The device's rounds as [`run_chosen_rounds`] drives them.
+    struct DeviceChosen<'r, 'g> {
+        rounds: DeviceRounds<'r, 'g>,
+        programs: Chosen,
+    }
+
+    impl DeviceChosen<'_, '_> {
+        /// Those of the block's drafts. The buffer has room for as many as any block gives.
+        fn confidence(&mut self) -> Result<Vec<f32>> {
+            // SAFETY: the graph holds the drafter's memory, and only its stream writes there.
+            let b = unsafe { self.rounds.graph.read_span(self.programs.confidence) }.context("reading the drafts' confidences")?;
+            let b = b.get(..self.rounds.drafts as usize * 4).with_context(|| format!("{} bytes of confidences for {} drafts", b.len(), self.rounds.drafts))?;
+            Ok(b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect())
+        }
+    }
+
+    impl ChosenRounds for DeviceChosen<'_, '_> {
+        fn first(&mut self) -> Result<Vec<f32>> {
+            // SAFETY: `prompt` left the state a block starts from.
+            unsafe { self.rounds.graph.replay_also(self.programs.first) }.context("replaying the first block")?;
+            self.confidence()
+        }
+
+        fn round(&mut self, drafts: u32) -> Result<(Batch, Vec<f32>)> {
+            self.rounds.round = self.programs.rounds.get(drafts as usize).copied().flatten().with_context(|| format!("no captured round of {drafts} drafts"))?;
+            Ok((self.rounds.batch(1)?, self.confidence()?))
+        }
+
+        fn counters(&mut self) -> Result<(Vec<u64>, u64)> { self.rounds.counters() }
+    }
+
+    /// The rounds of [`run`] after [`prompt`], with the stop tokens it was given: in batches, or with `chooser` one at a time, each
+    /// of the count it picks, which needs a plan with several.
     ///
     /// # Safety
     /// As [`run`], with the arena and the drafter's memory as [`prompt`] left them.
-    pub unsafe fn finish(graph: &mut DecodeGraph<'_>, programs: Programs, program: &DecodeProgram<'_>, prompted: Prompted, steps: usize, stop_tokens: &[u32]) -> Result<Run> {
+    pub unsafe fn finish(graph: &mut DecodeGraph<'_>, programs: Programs, program: &DecodeProgram<'_>, prompted: Prompted, steps: usize, stop_tokens: &[u32],
+                         chooser: Option<&mut dyn Chooser>) -> Result<Run> {
         let Prompted { first, secs } = prompted;
         // A first token that is a stop token ends the run before any round.
         let budget = if stop_tokens.contains(&first) { 0 } else { steps - 1 };
         graph.write_header("remaining", &i32::try_from(budget)?.to_le_bytes())?;
         let started = std::time::Instant::now();
-        let outcome = run_rounds(&mut DeviceRounds { graph, round: programs.round, drafts: programs.drafts }, programs.drafts, budget, program.plan.model.vocab, stop_tokens)?;
+        let (mut rounds, vocab) = (DeviceRounds { graph, round: programs.round, drafts: programs.drafts }, program.plan.model.vocab);
+        let outcome = match chooser {
+            None => run_rounds(&mut rounds, programs.drafts, budget, vocab, stop_tokens)?,
+            Some(chooser) => {
+                let mut rounds = DeviceChosen { rounds, programs: programs.chosen.context("the plan has one draft count")? };
+                run_chosen_rounds(&mut rounds, chooser, programs.drafts, budget, vocab, stop_tokens)?
+            }
+        };
         Ok(Run { first, ttft_secs: secs, mtp_secs: None, outcome, decode_secs: started.elapsed().as_secs_f64() })
     }
 }

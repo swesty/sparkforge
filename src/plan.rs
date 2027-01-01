@@ -1641,6 +1641,10 @@ pub struct Plan {
     /// Drafts a round verifies when a separate drafter model makes them ([`Plan::with_block_drafter`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_drafts: Option<u32>,
+    /// The draft counts a round is chosen from, in order, `block_drafts` the largest ([`Plan::with_draft_counts`]); empty when
+    /// every round verifies `block_drafts`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub draft_counts: Vec<u32>,
     pub notes: Vec<String>,
 }
 
@@ -2790,7 +2794,24 @@ impl Plan {
         Ok(self)
     }
 
-    /// Drafts a speculative round verifies, from the MTP layer or a separate drafter.
+    /// This plan for rounds that each verify one of `counts` drafts of a separate block drafter ([`Plan::with_block_drafter`]
+    /// with the largest), over one set of buffers. The plan must have every count's verify width.
+    pub fn with_draft_counts(self, counts: &[u32]) -> anyhow::Result<Plan> {
+        anyhow::ensure!(counts.len() > 1 && counts.is_sorted_by(|a, b| a < b), "the draft counts to choose from are two or more in rising order, not {counts:?}");
+        let mut plan = self;
+        for &drafts in counts {
+            plan = plan.with_block_drafter(drafts)?;
+        }
+        plan.draft_counts = counts.to_vec();
+        Ok(plan)
+    }
+
+    /// The rows that a verify pass of `rows` rows keeps its buffers for: the widest pass's when rounds of several counts share them.
+    pub fn buffer_rows(&self, rows: u32) -> u32 {
+        self.draft_counts.last().map_or(rows, |most| most + 1)
+    }
+
+    /// The most drafts a speculative round verifies, from the MTP layer or a separate drafter.
     pub fn round_drafts(&self) -> Option<u32> {
         self.mtp.as_ref().map(|m| m.drafts).or(self.block_drafts)
     }
@@ -3102,6 +3123,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         moe_mixed_widths,
         mtp,
         block_drafts: None,
+        draft_counts: vec![],
         notes,
     })
 }

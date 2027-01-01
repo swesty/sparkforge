@@ -4,7 +4,7 @@
 use sparkforge::config::ModelSpec;
 use sparkforge::load_plan::PleMode::{Disk, Resident};
 use sparkforge::drafter::{BlockShape, DrafterSpec};
-use sparkforge::speculation::{check_first_token, choose, choose_block, drafting_option, ple_mode, refuse_benchmarks, Decode};
+use sparkforge::speculation::{check_first_token, choose, choose_block, drafting_option, ple_mode, refuse_benchmarks, Chooser, CountRule, Decode, Drafts::{self, Auto, Fixed}, AUTO_DRAFTS, AUTO_ROUND_MS};
 
 const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
 
@@ -142,22 +142,86 @@ fn drafter() -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-dflash2.json").unwrap()).unwrap()
 }
 
-/// `--drafts` and `--drafter-block` each default from the other, and both from the trained block.
+/// The block is as trained unless told otherwise, and its drafts are chosen every round where it has the 8 rows for that.
 #[test]
-fn a_block_is_as_trained_and_gives_5_drafts_unless_told_otherwise() {
+fn a_block_is_as_trained_and_its_drafts_are_chosen_unless_told_otherwise() {
     let (m, d) = (spec(FLASH_NEXT), DrafterSpec::from_json(&drafter().to_string()).unwrap());
     let shape = |drafts, rows| match choose_block(&m, &d, drafts, rows, None, Resident)? {
-        Decode::Block { shape: BlockShape { rows, drafts }, draft_head: true } => anyhow::Ok((drafts, rows)),
+        Decode::Block { shape: BlockShape { rows, drafts }, auto, draft_head: true } => anyhow::Ok((if auto { Auto } else { Fixed(drafts) }, rows)),
         other => panic!("{other:?}"),
     };
-    for (asked, want) in [((None, None), (5, 8)), ((Some(3), None), (3, 8)), ((Some(7), None), (7, 8)), ((None, Some(8)), (5, 8)), ((None, Some(6)), (5, 6)), ((None, Some(4)), (3, 4)), ((Some(3), Some(4)), (3, 4))] {
+    for (asked, want) in [((None, None), (Auto, 8)), ((Some(Auto), None), (Auto, 8)), ((Some(Auto), Some(8)), (Auto, 8)), ((None, Some(8)), (Auto, 8)),
+                          ((Some(Fixed(3)), None), (Fixed(3), 8)), ((Some(Fixed(7)), None), (Fixed(7), 8)), ((None, Some(6)), (Fixed(5), 6)), ((None, Some(7)), (Fixed(5), 7)),
+                          ((None, Some(4)), (Fixed(3), 4)), ((Some(Fixed(3)), Some(4)), (Fixed(3), 4))] {
         assert_eq!(shape(asked.0, asked.1).unwrap(), want, "{asked:?}");
     }
-    for asked in [(Some(0), None), (Some(8), None), (Some(4), Some(4)), (None, Some(9)), (None, Some(1)), (None, Some(0)), (Some(u32::MAX), None)] {
+    for asked in [(Some(Fixed(0)), None), (Some(Fixed(8)), None), (Some(Fixed(4)), Some(4)), (None, Some(9)), (Some(Auto), Some(9)), (None, Some(1)), (None, Some(0)), (Some(Fixed(u32::MAX)), None)] {
         let e = format!("{:#}", shape(asked.0, asked.1).unwrap_err());
         assert!(e.starts_with("--drafts and --drafter-block"), "{asked:?}: {e}");
     }
+    for rows in [2, 6, 7] {
+        let e = shape(Some(Auto), Some(rows)).unwrap_err().to_string();
+        assert!(e.contains("--drafts auto needs a block of 8 rows") && e.contains(&format!("--drafter-block {rows}")), "{e}");
+    }
+    assert_eq!(("auto".parse(), "4".parse()), (Ok(Auto), Ok(Fixed(4))));
+    for bad in ["", "Auto", "-1", "2,4"] {
+        assert!(bad.parse::<Drafts>().unwrap_err().contains("auto or a number"), "{bad}");
+    }
     assert!(matches!(choose_block(&m, &d, None, None, Some(false), Resident).unwrap(), Decode::Block { draft_head: false, .. }));
+}
+
+/// Spec scenarios of "The draft count can follow the drafter's confidence".
+#[test]
+fn a_rounds_drafts_follow_the_confidence_and_the_budget() {
+    let pick = |confidence: [f32; 7], left| CountRule::new().pick(&confidence, left);
+    assert_eq!(pick([10.0; 7], 300), 7);
+    assert_eq!(pick([-5.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0], 300), 2, "nothing after a rejected draft counts");
+    assert_eq!(pick([10.0, 10.0, 10.0, 10.0, -5.0, 10.0, 10.0], 300), 4);
+    // The smallest count that can spend the budget, whatever the confidence.
+    for (left, most) in [(1, 2), (2, 2), (3, 2), (4, 4), (5, 4), (6, 6), (7, 6), (8, 7), (9, 7)] {
+        assert_eq!(pick([10.0; 7], left), most, "{left} tokens left");
+        assert_eq!(pick([-5.0; 7], left), 2, "{left} tokens left");
+    }
+    // A run that emits faster asks more of each ms.
+    let unsure = [2.0, 1.5, 1.0, 1.0, 0.5, 0.5, 0.5];
+    let after = |drafts, emitted| {
+        let mut rule = CountRule::new();
+        for _ in 0..200 { rule.saw(drafts, emitted); }
+        rule.pick(&unsure, 300)
+    };
+    assert!(after(7, 8) < after(7, 1), "{} and {}", after(7, 8), after(7, 1));
+    assert!(AUTO_DRAFTS.is_sorted() && AUTO_ROUND_MS.is_sorted());
+}
+
+/// A plan without one of the rule's counts has no graph for it, and a shorter block fewer confidences than the rule reads.
+#[test]
+fn the_rule_needs_every_count_it_picks_from() {
+    for counts in [&[2, 4][..], &[2, 4, 6], &[4, 6, 7], &[]] {
+        let error = CountRule::for_counts(counts).err().unwrap().to_string();
+        assert!(error.contains("picks from [2, 4, 6, 7] drafts") && error.contains(&format!("{counts:?}")), "{error}");
+    }
+    for counts in [&AUTO_DRAFTS[..], &[2, 3, 4, 5, 6, 7]] {
+        assert_eq!(CountRule::for_counts(counts).unwrap().pick(&[10.0; 7], 300), 7);
+    }
+}
+
+/// On recorded scores the rule picks the counts that the offline replay of the design picks with the same numbers
+/// (sparkforge-probes `SHA-1545-draft-scores/rule-fixture.py`): each round's confidences, budget left, count and tokens emitted.
+#[test]
+fn the_rule_picks_what_the_replay_picked() {
+    let prompts: std::collections::BTreeMap<String, Vec<(Vec<f32>, usize, u32, usize)>> = serde_json::from_str(include_str!("golden/draft_counts.json")).unwrap();
+    assert_eq!(prompts.len(), 3);
+    let mut used = std::collections::BTreeSet::new();
+    for (name, rounds) in &prompts {
+        let mut rule = CountRule::new();
+        for (i, (confidence, left, drafts, emitted)) in rounds.iter().enumerate() {
+            assert_eq!(rule.pick(confidence, *left), *drafts, "{name}, round {}", i + 1);
+            rule.saw(*drafts, *emitted);
+            used.insert(*drafts);
+        }
+        assert_eq!(rounds.iter().map(|r| r.3).sum::<usize>(), 383, "{name}");
+    }
+    assert_eq!(used.into_iter().collect::<Vec<_>>(), AUTO_DRAFTS);
 }
 
 #[test]
@@ -187,7 +251,7 @@ fn the_ple_mode_defaults_to_resident_when_drafting_and_disk_without() {
 // of the accept kernel's `finish` in place of the device.
 mod rounds {
     use sparkforge::engine::round::ROUND_BATCH;
-    use sparkforge::speculation::{batch_rounds, run_rounds, Batch, Rounds, SpecReport};
+    use sparkforge::speculation::{batch_rounds, run_chosen_rounds, run_rounds, Batch, ChosenRounds, Chooser, Outcome, Rounds, SpecReport};
 
     const K: u32 = 4;
     const VOCAB: u32 = 1000;
@@ -398,6 +462,95 @@ mod rounds {
         }
     }
 
+    /// A device of rounds whose counts are chosen: each accepts `script`'s (accepted, tokens), and leaves the drafts of the next as sure
+    /// as `sure` says. It keeps the counts it was asked for.
+    struct Choosing {
+        dev: Device,
+        most: u32,
+        sure: Vec<f32>,
+        asked: Vec<u32>,
+    }
+
+    impl ChosenRounds for Choosing {
+        fn first(&mut self) -> anyhow::Result<Vec<f32>> {
+            assert!(self.asked.is_empty(), "the first block comes before any round");
+            Ok(vec![self.sure.remove(0); self.most as usize])
+        }
+
+        fn round(&mut self, drafts: u32) -> anyhow::Result<(Batch, Vec<f32>)> {
+            self.asked.push(drafts);
+            Ok((self.dev.batch(1)?, vec![self.sure.remove(0); self.most as usize]))
+        }
+
+        fn counters(&mut self) -> anyhow::Result<(Vec<u64>, u64)> { self.dev.counters() }
+    }
+
+    /// Takes `counts` in order and keeps what it is told.
+    struct Listed {
+        counts: Vec<u32>,
+        picked: Vec<(f32, usize)>,
+        saw: Vec<(u32, usize)>,
+    }
+
+    impl Chooser for Listed {
+        fn pick(&mut self, confidence: &[f32], left: usize) -> u32 {
+            self.picked.push((confidence[0], left));
+            self.counts[self.picked.len() - 1]
+        }
+
+        fn saw(&mut self, drafts: u32, emitted: usize) { self.saw.push((drafts, emitted)); }
+    }
+
+    fn listed(counts: &[u32]) -> Listed { Listed { counts: counts.to_vec(), picked: vec![], saw: vec![] } }
+
+    /// The host picks each round's count from the confidences the one before left, and reads every round's tokens.
+    #[test]
+    fn rounds_take_the_counts_they_are_given() {
+        let script = vec![(2, vec![1, 2, 3]), (1, vec![4, 5]), (3, vec![6, 7, 8, 9])];
+        let mut dev = Choosing { dev: Device::new(8, &[], script), most: K, sure: vec![0.1, 0.2, 0.3, 0.4], asked: vec![] };
+        let mut chooser = listed(&[2, 4, 3]);
+        let out = run_chosen_rounds(&mut dev, &mut chooser, K, 8, VOCAB, &[]).unwrap();
+        assert_eq!(out.tokens, (1..=8).collect::<Vec<u32>>());
+        assert_eq!((dev.asked, &out.verified_by_round), (vec![2, 4, 3], &vec![2, 4, 3]));
+        assert_eq!((out.rounds, out.replays, out.accepted_by_round), (3, 3, vec![2, 1, 3]));
+        assert_eq!(chooser.picked, [(0.1, 8), (0.2, 5), (0.3, 3)]);
+        // The budget cut the last round's fourth token.
+        assert_eq!(chooser.saw, [(2, 3), (4, 2), (3, 3)]);
+        // A stop token ends the run at its round.
+        let mut dev = Choosing { dev: Device::new(100, &[5], vec![(1, vec![4, 5])]), most: K, sure: vec![0.1, 0.2], asked: vec![] };
+        let out = run_chosen_rounds(&mut dev, &mut listed(&[2]), K, 100, VOCAB, &[5]).unwrap();
+        assert_eq!((out.tokens, out.rounds), (vec![4, 5], 1));
+        // No budget, no block.
+        let mut dev = Choosing { dev: Device::new(0, &[], vec![]), most: K, sure: vec![], asked: vec![] };
+        assert_eq!(run_chosen_rounds(&mut dev, &mut listed(&[]), K, 0, VOCAB, &[]).unwrap().rounds, 0);
+    }
+
+    #[test]
+    fn a_chosen_round_that_does_not_add_up_is_refused() {
+        let run = |script, sure: Vec<f32>, counts: &[u32]| {
+            let mut dev = Choosing { dev: Device::new(100, &[], script), most: K, sure, asked: vec![] };
+            run_chosen_rounds(&mut dev, &mut listed(counts), K, 100, VOCAB, &[]).unwrap_err().to_string()
+        };
+        let e = run(vec![(2, vec![1, 2, 3])], vec![0.1, f32::NAN], &[2, 2]);
+        assert!(e.contains("round 2 has no usable confidence"), "{e}");
+        // More tokens than the round verified rows.
+        let e = run(vec![(3, vec![1, 2, 3, 4])], vec![0.1, 0.1], &[2]);
+        assert!(e.contains("emitted 4 tokens, outside 1..=3"), "{e}");
+        // The budget leaves one token of a last round that verified 2 drafts, so only the counters show how many it accepted.
+        let last = |accepted: usize| {
+            let script = vec![(accepted, (1..=accepted as i32 + 1).collect())];
+            let mut dev = Choosing { dev: Device::new(1, &[], script), most: K, sure: vec![0.1, 0.2], asked: vec![] };
+            run_chosen_rounds(&mut dev, &mut listed(&[2]), K, 1, VOCAB, &[])
+        };
+        assert_eq!(last(2).unwrap().accepted_by_round, [2]);
+        let e = last(3).unwrap_err().to_string();
+        assert!(e.contains("3 accepted drafts in the last round, which verified 2"), "{e}");
+        for count in [0, 5] {
+            let e = run(vec![], vec![0.1], &[count]);
+            assert!(e.contains(&format!("{count} drafts were chosen for round 1, outside 1..=4")), "{e}");
+        }
+    }
+
     /// `--steps 1`: the prefill gives the only token, no round runs, and the report still has one
     /// acceptance entry per draft position.
     #[test]
@@ -448,6 +601,27 @@ mod rounds {
         assert!(first.contains("--drafter: 4 drafts a round from a block of 8 rows, 4-bit head"), "{first}");
         assert!(first.contains("812.5 ms to first token (40 prompt tokens in chunks)"), "{first}");
         assert!(report(false).lines()[0].contains("(40 prompt tokens, token by token)"), "{}", report(false).lines()[0]);
+        assert!(json.get("verified_by_round").is_none(), "{json}");
+    }
+
+    /// Spec scenario "A run that chooses its counts": 10 rounds of 2 drafts and 30 of 7, 15 of which accept the seventh.
+    #[test]
+    fn a_report_of_chosen_counts_lists_them_and_weighs_each_position_by_its_rounds() {
+        let counts: Vec<u32> = [vec![2; 10], vec![7; 30]].concat();
+        let accepted: Vec<u32> = [vec![1; 10], vec![7; 15], vec![2; 15]].concat();
+        let out = Outcome {
+            tokens: vec![1; accepted.iter().map(|&a| a as usize + 1).sum()], rounds: 40, replays: 40,
+            accepted: (1..=7).map(|i| accepted.iter().filter(|&&a| a >= i).count() as u64).collect(), accepted_by_round: accepted, verified_by_round: counts.clone(),
+        };
+        let r = SpecReport::new(7, false, true, 0.0, None, 40, 812.5, None, 777, &out, 0.25).with_block(8, true).with_chosen(&out);
+        assert_eq!(r.acceptance, [1.0, 0.75, 0.5, 0.5, 0.5, 0.5, 0.5]);
+        let lines = r.lines();
+        assert_eq!(lines[3], "rounds by drafts verified: 10 of 2, 0 of 4, 0 of 6, 30 of 7");
+        assert!(lines[0].contains("up to 7 drafts a round, chosen every round, from a block of 8 rows"), "{}", lines[0]);
+        assert_eq!(serde_json::to_value(&r).unwrap()["verified_by_round"], serde_json::json!(counts));
+        // No round verified a third draft.
+        let few = Outcome { tokens: vec![1; 3], rounds: 1, replays: 1, accepted: vec![1, 1, 0, 0, 0, 0, 0], accepted_by_round: vec![2], verified_by_round: vec![2] };
+        assert_eq!(SpecReport::new(7, false, true, 0.0, None, 40, 1.0, None, 7, &few, 0.25).acceptance, [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 }
 

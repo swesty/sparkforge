@@ -55,6 +55,9 @@ impl Arena {
         self.bytes
     }
 
+    /// Every buffer the arena holds.
+    pub fn buffers(&self) -> impl Iterator<Item = Buffer> + '_ { self.ranges.keys().copied() }
+
     /// Resolve step-local buffers, persistent layer state, and aliases into producer outputs.
     /// Weights are resolved through the load plan.
     pub fn range(&self, buffer: Buffer) -> Result<Range<u64>> {

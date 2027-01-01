@@ -430,6 +430,19 @@ impl<'a> DecodeGraph<'a> {
         result.context("replaying Flash Next decode graph")
     }
 
+    /// Read device memory outside the arena, after all earlier steps on the capture stream.
+    ///
+    /// # Safety
+    /// `at` must be live device memory of this graph's context that only this stream writes.
+    pub unsafe fn read_span(&mut self, at: Span) -> Result<Vec<u8>> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        let mut out = vec![0u8; usize::try_from(at.bytes)?];
+        let result = self.stream.synchronize().and_then(|()| unsafe { cudarc::driver::result::memcpy_dtoh_sync(&mut out, at.ptr) });
+        self.failed = result.is_err();
+        result.context("reading device memory")?;
+        Ok(out)
+    }
+
     /// Read an arena range after all earlier steps on the capture stream.
     pub fn read(&mut self, buffer: Buffer) -> Result<Vec<u8>> {
         ensure!(
