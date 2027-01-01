@@ -380,6 +380,8 @@ impl<'s> Tally<'s> {
                 last_accepted = extra == 1;
                 last_drafts += u32::from(last_accepted);
             }
+            let verified = out.verified_by_round.last().copied().unwrap_or(0);
+            anyhow::ensure!(last_drafts <= verified, "the device counted {last_drafts} accepted drafts in the last round, which verified {verified}");
             out.accepted_by_round = earlier.iter().map(|&c| c as u32 - 1).chain([last_drafts]).collect();
             out.accepted = accepted;
         }

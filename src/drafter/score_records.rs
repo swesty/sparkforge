@@ -45,7 +45,8 @@ impl Recorded {
 
     /// How a round differs that started with output token `at` pending, made `drafts` and emitted `emitted`, if it does.
     pub fn differs(&self, at: usize, drafts: &[u32], emitted: &[u32]) -> Option<String> {
-        let (block, next) = (self.blocks.get(at)?, &self.output[at + 1..]);
+        let Some(block) = self.blocks.get(at) else { return Some(format!("has no recorded block: the record holds {}", self.blocks.len())); };
+        let next = &self.output[at + 1..];
         if drafts != block.drafts {
             return Some(format!("drafted {drafts:?}, recorded {:?}", block.drafts));
         }

@@ -28,7 +28,7 @@ use crate::engine::program::{DecodeProgram, Stage};
 use crate::input_prefill::Span;
 use crate::plan::Plan;
 use crate::runtime::Engine;
-use crate::speculation::{Chooser, CountRule};
+use crate::speculation::{Chooser, CountRule, AUTO_DRAFTS};
 use crate::weights::Checkpoint;
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::{result, sys, CudaSlice, CudaStream, DevicePtr};
@@ -404,7 +404,7 @@ pub fn changing_rounds(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
             if made != own { wrong.push(format!("the block before drafted {made:?}, the reference {own:?}")); }
             let sure = [l.drafter.memory(), shadow.pass.memory()].map(|m| read(&s, m.buffers["confidence"]));
             let [sure, reference] = sure;
-            let (sure, reference) = (sure?, reference?);
+            let (sure, reference) = (&sure?[..most * 4], &reference?[..most * 4]);
             if sure != reference || sure.as_chunks::<4>().0.iter().any(|&c| f32::from_le_bytes(c).is_nan()) { wrong.push("the confidences differ".into()); }
             for &b in &shared {
                 let at = graph.span(b)?;
@@ -550,15 +550,17 @@ fn each_prompt(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: 
 /// Decodes `steps` greedy tokens after each of `prompts` with plain decode and with rounds, over one load of both models
 /// ([`each_prompt`]). After a prompt in chunks both decodes start from a copy of the state it left, because two ingests in chunks need
 /// not agree bit for bit. A shorter one goes in a token at a time, once for each decode, so plain decode's output, first
-/// token included, takes nothing from the rounds. With a plan of several counts [`CountRule`] picks each round's. The longest prompt's last rounds verify rows past the last committed
+/// token included, takes nothing from the rounds. With a plan of several counts [`CountRule`] picks each round's, or if the plan
+/// lacks one of its counts, they take turns. The longest prompt's last rounds verify rows past the last committed
 /// position. `each` gets the results as they come.
 pub fn compare_runs(m: &Models<'_>, prompts: &[Vec<u32>], steps: usize, chunks_from: usize, mut each: impl FnMut(usize, Compared) -> Result<()>) -> Result<()> {
     let (ck, model) = (m.checkpoint, &m.plan.model);
     // Beside what a run needs, the host's copy of the arena that both decodes start from.
     each_prompt(m, prompts, steps, chunks_from, |memory| memory.arena().bytes(), |i, graph, l, prompted| {
         let prompt = &prompts[i];
-        let mut rule = CountRule::new();
-        let chooser = l.programs.chosen.map(|_| &mut rule as &mut dyn Chooser);
+        let (mut rule, mut turns) = (CountRule::new(), InTurn { counts: &m.plan.draft_counts, round: 0 });
+        let ruled = AUTO_DRAFTS.iter().all(|k| m.plan.draft_counts.contains(k));
+        let chooser = l.programs.chosen.map(|_| if ruled { &mut rule as &mut dyn Chooser } else { &mut turns });
         let rounds = |graph: &mut DecodeGraph<'_>| unsafe { block::finish(graph, l.programs, l.program, prompted, steps, &[], chooser) }.with_context(|| format!("the rounds after prompt {i}"));
         if prompt.len() > chunks_from {
             let state = graph.read_arena()?;

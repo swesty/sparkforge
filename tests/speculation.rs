@@ -524,6 +524,15 @@ mod rounds {
         // More tokens than the round verified rows.
         let e = run(vec![(3, vec![1, 2, 3, 4])], vec![0.1, 0.1], &[2]);
         assert!(e.contains("emitted 4 tokens, outside 1..=3"), "{e}");
+        // The budget leaves one token of a last round that verified 2 drafts, so only the counters show how many it accepted.
+        let last = |accepted: usize| {
+            let script = vec![(accepted, (1..=accepted as i32 + 1).collect())];
+            let mut dev = Choosing { dev: Device::new(1, &[], script), most: K, sure: vec![0.1, 0.2], asked: vec![] };
+            run_chosen_rounds(&mut dev, &mut listed(&[2]), K, 1, VOCAB, &[])
+        };
+        assert_eq!(last(2).unwrap().accepted_by_round, [2]);
+        let e = last(3).unwrap_err().to_string();
+        assert!(e.contains("3 accepted drafts in the last round, which verified 2"), "{e}");
         for count in [0, 5] {
             let e = run(vec![], vec![0.1], &[count]);
             assert!(e.contains(&format!("{count} drafts were chosen for round 1, outside 1..=4")), "{e}");

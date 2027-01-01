@@ -218,7 +218,8 @@ used 1.0 to 1.1 cores in one 5 s reading of the run, in two attempts each.
 ### Choosing the draft count every round (SHA-1545)
 
 **Conclusion.** With `--drafts auto`, the default, the drafter's own confidence picks 2, 4, 6 or 7 drafts before each verify pass. That decodes 7.8% faster than a
-fixed 5 on six short fleet prompts and 10.3% faster on six prompts of 4,000 and 16,000 tokens, with the same output.
+fixed 5 on six short fleet prompts, both run with `generate`. On six prompts of 4,000 and 16,000 tokens it was 10.3% faster in a test that slows the fixed count
+slightly. The output is the same.
 
 The chance that a draft is accepted is estimated as sigmoid(-0.5 + 0.7 logit q), q being its share of the selector's score among 16 candidates. The host reads the 7
 confidences after each round and replays the graph of the count with the best expected tokens for its time. Greedy, 384 tokens, spark-5, driver 580.178.04, CUDA
@@ -231,12 +232,15 @@ confidences after each round and replays the graph of the count with the best ex
 | prose, two prompts | 46.94, 46.53 | 42.00, 40.84 | +11.8%, +13.9% |
 | **mean of the six** | **74.45** | 69.08 | **+7.8%** |
 
-| six prompts of 4,000 and 16,000 tokens, one load | auto | 2 | 4 | 5 | 6 | 7 |
+| six prompts of 4,000 and 16,000 tokens, one load, every count run as auto runs it | auto | 2 | 4 | 5 | 6 | 7 |
 |---|---|---|---|---|---|---|
 | tok/s, mean | **69.69** | 52.95 | 62.62 | 63.19 | 64.05 | 63.55 |
 | ms a round, mean | 57.40 | 47.81 | 55.75 | 59.63 | 63.95 | 67.89 |
 
 - **Direct observation:** the rule is faster than 5 drafts on each of the twelve prompts, by 7.4 to 14.6% on the long ones.
+- **The second table's fixed counts are not `generate --drafts K`.** They run through auto's graphs: the block drafts 7 tokens whatever the count, and the host reads
+  every round's result. `generate --drafts 5` drafts 5 and replays rounds in batches, so its gap to auto should be a little smaller than 10.3%. Auto against it
+  on long prompts has not been timed.
 - **The two chat prompts are not in the first table.** System processes used a CPU core for one or more 5 s readings in at least one run of each pair, and two
   attempts at one prompt and one at the other left no clean pair. So these means are of six prompts and do not compare with the 63.8 above, which is of eight.
 - **Direct observation:** every output equals plain decode's, at each of the five counts and with the rule, on the 8 short prompts and the 6 long ones, all started from one
@@ -553,7 +557,7 @@ over the layers that use them; section 1 has the measured prompt.
 | The 2-to-8-row kernels made faster, and one launch for the recurrence: a chained pass without attention 48.5 → 42.5 ms at 5 tokens, 65.9 → 54.0 at 8 | SHA-1432 | merged; the verify pass runs all of them | PR #235, [`gemv-m2-5.md`](../knowledge/playbooks/gemv-m2-5.md) |
 | The one-launch recurrence in `generate --mtp`: 52.4 → 55.3 tok/s at 4 drafts and 53.3 → 55.8 at 3 on the 8 fleet prompts, a 4-draft round 61.0 → 57.9 ms, same ids | SHA-1493 | merged | sparkforge-probes `SHA-1493-mtp-recurrence-once` |
 | DFlash2 speculative decoding (`generate --drafter`): 63.8 tok/s at 5 drafts on the 8 fleet prompts, against 55.8 with MTP, same ids | SHA-884 | merged with this change; the drafter's kernels in PR #230 | sparkforge-probes `SHA-884-generate`, [`dflash2-drafter.md`](../knowledge/playbooks/dflash2-drafter.md) |
-| Draft count chosen every round (`--drafts auto`, the default): 74.5 against 69.1 tok/s at a fixed 5 on six of the fleet prompts, 69.7 against 63.2 on six long ones, same ids | SHA-1545 | merged with this change | sparkforge-probes `SHA-1545-draft-scores`, [`dflash2-drafter.md`](../knowledge/playbooks/dflash2-drafter.md) |
+| Draft count chosen every round (`--drafts auto`, the default): 74.5 against 69.1 tok/s at a fixed 5 on six of the fleet prompts, 69.7 against 63.2 on six long ones with the 5 run through auto's graphs, same ids | SHA-1545 | merged with this change | sparkforge-probes `SHA-1545-draft-scores`, [`dflash2-drafter.md`](../knowledge/playbooks/dflash2-drafter.md) |
 | QSA decode attention on tensor cores, and the MTP verify pass's 5 rows in one launch: 32.6 µs added per launch in the 4K graph against 43.5 (0.39 against 0.54 ms per step, decode tok/s unchanged beyond spread); verify-pass attention 43.1 against 178.1 µs per layer, about 1.6 ms per round at 4K | SHA-1315 | merged with this change | sparkforge-probes `SHA-1315-qsa-decode-tc`, [`qsa-attention.md`](../knowledge/playbooks/qsa-attention.md) |
 | `gemv_gdn_in_proj` in 960-thread, 15 KB blocks (close to the bandwidth probe's best, 1,024 threads and 16 KB) | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
 | MoE gate/up and down | SHA-804 | tried, kernels unchanged: no version made the layer or the step faster | [`moe-grouped-gemv.md`](../knowledge/playbooks/moe-grouped-gemv.md), "Tried" |

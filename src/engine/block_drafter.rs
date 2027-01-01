@@ -496,9 +496,11 @@ mod device {
     }
 
     impl DeviceChosen<'_, '_> {
+        /// Those of the block's drafts. The buffer has room for as many as any block gives.
         fn confidence(&mut self) -> Result<Vec<f32>> {
             // SAFETY: the graph holds the drafter's memory, and only its stream writes there.
             let b = unsafe { self.rounds.graph.read_span(self.programs.confidence) }.context("reading the drafts' confidences")?;
+            let b = b.get(..self.rounds.drafts as usize * 4).with_context(|| format!("{} bytes of confidences for {} drafts", b.len(), self.rounds.drafts))?;
             Ok(b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect())
         }
     }

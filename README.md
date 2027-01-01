@@ -66,7 +66,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   and 51.6 with its native MTP k=4, each at best over its sessions. Its rate includes HTTP streaming and sparkforge's does not, and the two engines ran on
   different days. At 5 drafts the gain over MTP is on code and arithmetic; on prose and chat the two are about level.
   By default the drafter's confidence now chooses 2, 4, 6 or 7 drafts every round (SHA-1545). Against a fixed 5 that is **7.8% faster** on the six of those prompts with a
-  pair of undisturbed runs (74.5 against 69.1 tok/s), 10.3% on six prompts of 4K and 16K tokens, and faster on each of the twelve
+  pair of undisturbed runs (74.5 against 69.1 tok/s). On six prompts of 4K and 16K tokens it was 10.3% faster than 5 drafts run through the same graphs
   ([docs/performance.md](docs/performance.md), section 1).
 - **First token with `--mtp 4`** (SHA-1433): 2.80 s for a 16K prompt and 0.93 s for 4K, 2.5–2.7% later than without
   speculation (at most 4.2–5.5% if both kept the PLE table in memory). Timed at `2f4c448`, before SHA-1457 made the 16K prompt about 0.1 s faster. The draft layer now computes only its caches, 2,048 positions at a time; before, it took 4.5 s and 1.1 s.

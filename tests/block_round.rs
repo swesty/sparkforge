@@ -312,7 +312,7 @@ fn both_models_are_admitted_together() {
 }
 
 /// On a GB10, rounds of a tiny target and a tiny drafter with random weights against plain decode (`verify::block_round`),
-/// with 4 drafts from a block of 8 rows and from one of 5, with 7, with 1, and with the count changing between 2, 4, 6 and 7. Run it with `--ignored`.
+/// with 4 drafts from a block of 8 rows and from one of 5, with 7, with 1, and with the count changing between 2, 4, 6 and 7 and between 2 and 4. Run it with `--ignored`.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GB10"]
@@ -328,8 +328,8 @@ fn a_round_matches_plain_decode_on_gb10() {
     let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
     let mut failed = vec![];
     // Fixed counts, then rounds that change theirs.
-    for (drafts, rows, counts) in [(4, 8, false), (4, 5, false), (7, 8, false), (1, 2, false), (7, 8, true)] {
-        let plan = if counts { planned_counts(&spec, 64, 256, &COUNTS, false) } else { planned(&spec, 64, 256, drafts, false) };
+    for (drafts, rows, counts) in [(4, 8, &[][..]), (4, 5, &[]), (7, 8, &[]), (1, 2, &[]), (7, 8, &COUNTS), (4, 8, &[2, 4])] {
+        let plan = if counts.is_empty() { planned(&spec, 64, 256, drafts, false) } else { planned_counts(&spec, 64, 256, counts, false) };
         let drafter_plan = DrafterPlan::new(&drafter.spec, &plan).unwrap();
         let (generated, drafter_generated) = (codegen::generate(&plan), drafter_codegen::generate(&drafter_plan, &GB10));
         let (engine, drafter_engine) = (Engine::load(&generated, INCLUDE).unwrap(), Engine::load(&drafter_generated, INCLUDE).unwrap());
@@ -347,20 +347,22 @@ fn a_round_matches_plain_decode_on_gb10() {
         failed.extend(checked.iter().filter(|r| r.err != 0.0).map(|r| r.case.clone()));
         // The prompt, two rounds for each accepted count, two runs, the prompt in chunks and its run, the sampled runs.
         assert!(!failed.is_empty() || checked.len() == 1 + 2 * (drafts as usize + 1) + 2 + 2 + 1, "{} rows", checked.len());
-        if counts {
+        if !counts.is_empty() {
             let checked = changing_rounds(&models, &prompt).unwrap();
             for r in &checked {
                 println!("{} {} {}", r.kernel, r.err, r.case);
             }
             failed.extend(checked.iter().filter(|r| r.err != 0.0).map(|r| r.case.clone()));
             // Every change's rounds and the planted fault.
-            assert!(!failed.is_empty() || checked.len() == every_change(&COUNTS).len() + 1, "{} rows", checked.len());
+            assert!(!failed.is_empty() || checked.len() == every_change(counts).len() + 1, "{} rows", checked.len());
         }
         // Runs that end at the last position the memory was planned for, the first prompt token by token, the second in chunks.
         let mut ran = 0;
         compare_runs(&models, &[prompt.clone(), prompt.iter().copied().cycle().take(133).collect()], 23, 64, |i, c| {
             let got: Vec<u32> = std::iter::once(c.rounds.first).chain(c.rounds.outcome.tokens.iter().copied()).collect();
             println!("compare_runs, prompt {i}: {} rounds, {}", c.rounds.outcome.rounds, if got == c.plain { "equal" } else { "DIFFERENT" });
+            let verified: BTreeSet<u32> = c.rounds.outcome.verified_by_round.iter().copied().collect();
+            if counts == [2, 4] { assert_eq!(verified, BTreeSet::from([2, 4]), "the counts take turns"); }
             if got != c.plain { failed.push(format!("prompt {i} to the context limit: got {got:?}, plain decode {:?}", c.plain)); }
             ran += 1;
             Ok(())

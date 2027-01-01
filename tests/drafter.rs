@@ -511,6 +511,9 @@ fn a_round_with_a_wrong_token_differs_from_the_record() {
     assert!(wrong(0, &[6, 9], &[6, 8]).contains("emitted [6, 8], recorded [6, 7]"));
     // One token of the budget left, and as many tokens as recorded.
     assert!(wrong(2, &[8, 1], &[9]).contains("emitted [9], recorded [8]"));
+    // A record without that position's block agrees with no round there.
+    let short = sparkforge::drafter::score_records::Recorded { blocks: r.blocks[..2].to_vec(), ..r.clone() };
+    assert!(short.differs(2, &[8, 1], &[9]).unwrap().contains("has no recorded block"));
 }
 
 /// A draft's confidence is the logit of its softmax share of its row.

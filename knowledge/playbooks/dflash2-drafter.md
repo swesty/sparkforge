@@ -79,8 +79,8 @@ A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-
   accepted draft has more of it than a refused one in 91.8% of pairs, and sigmoid(-0.53 + 0.71 logit q) is within 0.03 of the accepted share in every
   group of 12,679 drafts (measured: probes:SHA-1545-draft-scores/README.md, spark-5, the 8 prompts, greedy).
 - **Choosing 2, 4, 6 or 7 drafts from those scores each round is 7.8% faster than a fixed 5** on the six short prompts with an undisturbed pair of runs (74.45 against
-  69.08 tok/s) and 10.3% on six long ones (69.69 against 63.19; the best fixed count there, 6, gives 64.05). It is faster on each of the twelve, and the output is
-  plain decode's (measured: probes:SHA-1545-draft-scores/README.md, spark-5, sparkforge `5227b5e`, 2027-01-01). The replay of recorded scores had predicted 8.4%. In the same kind of replay
+  69.08 tok/s), and 10.3% on six long ones (69.69 against 63.19; the best fixed count there, 6, gives 64.05). On the long ones the fixed counts ran through auto's
+  graphs, 7 drafts made and a host read every round, which `--drafts 5` does not pay. It is faster on each of the twelve, and the output is plain decode's (measured: probes:SHA-1545-draft-scores/README.md, spark-5, sparkforge `5227b5e`, 2027-01-01). The replay of recorded scores had predicted 8.4%. In the same kind of replay
   a rule on recent acceptance gains 1.5%, and knowing every count beforehand 20.8%.
 - **The host read this needs after each round costs 0.07 ms** (measured: probes:SHA-1545-draft-scores/logs/rounds-long.log, 7 drafts with the read against 7 in batches).
 - **The output is plain decode's.** All 14 prompts at 5 and 7 drafts, up to 16,000 tokens, and the 8 short ones at the other shapes (measured, same logs).
