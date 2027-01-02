@@ -1,6 +1,6 @@
 # sparkforge performance: where it stands against vLLM
 
-Last updated 2027-01-01. Every number below comes from a merged PR body, a Linear ticket comment, or a
+Last updated 2027-01-02. Every number below comes from a merged PR body, a Linear ticket comment, or a
 saved run in the private `sparkforge-probes` repo (`runs/`, `SHA-<n>-*/`); the source is named next
 to each table. Nothing here was re-measured when this page was written.
 
@@ -8,31 +8,74 @@ to each table. Nothing here was re-measured when this page was written.
 
 ## 1. The short answer
 
-**Conclusion.** On Qwen3.8 Flash Next at batch 1 and a 4K context, sparkforge decodes 11–12% faster than vLLM without
-speculation (31.5–31.8 tok/s against 28.33), and 26–27% slower than vLLM's production recipe, which uses speculative
-decoding (43.0). On another workload, the fleet's 8 A/B prompts, sparkforge's speculative decoding is ahead of vLLM's: 63.8 tok/s with the DFlash2
-drafter at a fixed 5 drafts (SHA-884) against 60.9, and 55.8 with the MTP layer (SHA-775) against 51.6. Choosing the draft count every round, now the default,
-is 7.8% faster than 5 on the six of those prompts that could be compared (SHA-1545). vLLM's rates include HTTP streaming. A cold 16K prompt reaches its first token in 2.58 s against vLLM's 4.70 s, 1.82× faster and 1.72 times
-the project's 1.5 s target. SHA-1588's grouped `gate_up` took 20 ms off the same prompt in pairs before SHA-1597 merged; the two
-together are not yet timed.
+**Conclusion.** On Qwen3.8 Flash Next at batch 1, sparkforge at `28d236a` is faster than vLLM in every comparison below. With the same DFlash2 drafter it
+decodes six real tasks at 68.9 tok/s against 60.8 (13% faster), and the fleet's 8 A/B prompts at 70.0 against 60.9. Without speculation it is 11% faster at 4K, 32K and
+128K. A cold 16K prompt reaches its first token in 2.56 s against 4.70 s, 1.83× faster, which is still 1.71 times the project's 1.5 s target. vLLM's rates include HTTP
+streaming and sparkforge's do not.
+
+### The final series (SHA-914, 2027-01-02)
+
+Measured on spark-5 at `28d236a` in one stop of the vLLM lane, 40 runs, greedy, the checkpoint's page cache dropped before each process. vLLM with DFlash2 is the engine spark-5
+serves (7 drafts, fp8 KV cache), timed the day before over HTTP with a new `cache_salt` a request, so that no prompt came from its prefix cache. Every sparkforge figure is from runs that read
+`gpu_shared: no` and `cpu_shared: no`, except the two marked †.
+
+| decode with DFlash2, 384 tokens | sparkforge, tok/s | vLLM, median (range) | ratio | tokens a round, both | ms a round, both |
+|---|---|---|---|---|---|
+| code, 4,000 tokens | 72.6 | 57.1 (55.1 to 63.9) | 1.27× | 4.35, 4.11 | 60.0, 70.4 |
+| arithmetic, 4,000 | 97.3 | 91.6 (87.8 to 93.0) | 1.06× | 6.28, 6.63 | 64.5, 72.1 |
+| prose, 4,000 | 44.0 | 36.6 (35.8 to 37.9) | 1.20× | 2.25, 2.58 | 51.2, 69.9 |
+| code, 16,000 | 56.8 | 53.7 (49.3 to 61.1) | 1.06× | 3.11, 3.80 | 54.9, 70.5 |
+| arithmetic, 16,000 | 95.2 | 91.1 (86.4 to 96.3) | 1.05× | 6.18, 6.66 | 64.9, 72.5 |
+| prose, 16,000 | 47.8 | 34.9 (33.7 to 39.4) | 1.37× | 2.47, 2.53 | 51.6, 70.3 |
+| **mean of the six** | **68.9** | **60.8** | **1.13×** | | |
+| the 8 fleet A/B prompts, mean | **70.0** (46.5 to 94.5) | 60.9 (2026-12-18) | 1.15× | 3.46, 3.60 | |
+
+| decode without speculation, 256 tokens | sparkforge, tok/s | vLLM, MTP off | ratio |
+|---|---|---|---|
+| 4K | 31.6 † (31.56 and 31.58) | 28.33 | 1.11× |
+| 32K | 31.3 † (31.25 to 31.42, 4 runs) | 28.15 | 1.11× |
+| 128K | 30.5 (1 run) | 27.42 | 1.11× |
+
+† **Cited as an agreed exception: all six runs say `cpu_shared: yes`.** Other programs used 1.6 to 2.2 cores in one 5 s reading of each run, within its first 10 s. Opening the
+checkpoint takes the first 12 to 13 s, and the timed part comes more than a minute later (`gpu-samples.jsonl` and the `load:` lines in `output.txt`). Two more 4K runs (31.10 and 30.79 tok/s) had such
+readings near their end too and are left out. So are three of the four 128K runs, which read 30.59 to 30.74.
+
+| cold time to first token | 4K | 16K | 32K | 128K |
+|---|---|---|---|---|
+| sparkforge with DFlash2 (PLE table in GPU memory) | 0.85 s | 2.52 s | 5.01 s | 21.0 s |
+| vLLM with DFlash2 | 1.62 s | 5.43 s | 10.58 s | 47.8 s |
+| sparkforge without speculation (PLE table on disk) | – | 2,563 and 2,566 ms | – | 21.0 s |
+| vLLM, MTP off | 1.22 s | 4.70 s | 9.62 s | not measured cold |
+
+- **Where the DFlash2 lead comes from:** sparkforge's rounds are 10 to 27% shorter, mostly because it checks 2, 4, 6 or 7 drafts and vLLM always 7. At the same 7 drafts a round was about 4% shorter
+  (67.9 against 70.9 ms, mean of the six tasks, sparkforge `5227b5e`). vLLM keeps more tokens a round on five of the six.
+- **One task's ratio is uncertain.** The engines write different texts, vLLM's differ from run to run, and tokens a round depend on the text. sparkforge's figure is one run a task.
+- **MTP and DFlash2 speeds on the repeated-passage prompts are not cited, for either engine.** sparkforge ends its answer to them after 30 to 45 tokens, as vLLM does at 4K when nothing stops it, and what
+  follows is often one repeated token or a loop. Whether a drafter guesses the repeats decides the speed: `--mtp 3` at 4K read 24.10 and then 66.26 tok/s at one commit. None of the 14 task and A/B outputs ends early or loops. That also
+  takes back the 43.0, 42.9 and 55.0 tok/s this page gave for vLLM's MTP with 4 drafts as its production recipe: at 128K two of the three runs looped, and the third read 38.1. spark-5 has served DFlash2
+  instead of MTP since SHA-1585.
+- **Memory:** the 128K prompt fits with the drafter loaded.
+
+Sources: sparkforge-probes `SHA-914-final-bench/` (README, `results-28d236a.md`, `vllm-dflash2/`) and `runs/2027-01-02-SHA-914-final-*`.
+
+### How plain decode got here
 
 The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
 `Qwen3.8-Flash-Next-NVFP4`, greedy decoding, 256 output tokens, and the same pre-tokenized prompts for
 both engines (one repeated 74-word passage, so it is a speed test, not a quality test). The vLLM side is
-the fleet's production engine (vLLM `0.1.dev21553+gab86b7073`, b12x kernels, fp8 KV cache, prefix caching,
-MTP `k=4`), and also the same engine restarted with MTP off.
+the fleet's engine (vLLM `0.1.dev21553+gab86b7073`, b12x kernels, fp8 KV cache, prefix caching) restarted with MTP off.
 
 ### Decode, tok/s
 
 | | 4K context | 32K | 128K | source |
 |---|---|---|---|---|
-| vLLM + b12x, production recipe (MTP k=4) | 43.0 | 42.9 | 55.0 | Linear SHA-914; probes `SHA-774-flash-next-runtime` §2 |
-| vLLM + b12x, same recipe, MTP off | 28.33 | 28.15 | 27.42 | same, §3 |
+| vLLM + b12x, MTP off | 28.33 | 28.15 | 27.42 | probes `SHA-774-flash-next-runtime` §3 |
 | sparkforge at SHA-774 (`d73117e`), no speculation | 17.42 | 17.24 | 16.89 | SHA-774 comment; probes §1 |
 | sparkforge + SHA-915 QSA attention (`14be126`) | 28.81 | 28.65 | not re-measured | SHA-915 comment; probes §5 |
 | sparkforge + SHA-915 + SHA-948 PDL (`45811d9`) | 29.88 at position 4096 | not run | not run | SHA-948 comment; probes `SHA-948-pdl` |
 | sparkforge + 12-bit `lm_head` (`227c106`) | 31.1–31.3 | not run | not run | section 3; probes `SHA-916-decode-byte-budget/bf12-step` |
-| sparkforge + 12-bit `lm_head` and HyperConnection down, the default (`bde21be`) | **31.5–31.8** (mean 31.64) | not run | not run | section 3; probes `SHA-916-decode-byte-budget/bf12-default` |
+| sparkforge + 12-bit `lm_head` and HyperConnection down, the default (`bde21be`) | 31.5–31.8 (mean 31.64) | not run | not run | section 3; probes `SHA-916-decode-byte-budget/bf12-default` |
+| `main` at `28d236a` | **31.6** † | **31.3** † | **30.5** | the final series above, with the note † |
 
 How to read the table:
 
@@ -40,34 +83,29 @@ How to read the table:
   vLLM's MTP-off 28.33 and 28.15, which is 1.7% and 1.8% faster. The 103-token smoke prompt measured
   29.48 against 28.63 (3.0% faster).
 - **Direct observation:** the default storage measured 31.47–31.78 tok/s at 4K in six runs. That is 11–12% faster than
-  vLLM with MTP off (28.33) and 26–27% slower than its production recipe (43.0). The two engines were timed in different
-  sessions. sparkforge had no speculative decoding then; SHA-775's numbers are in the next table.
-- **Caveat on the MTP rows:** vLLM's MTP acceptance on this prompt was 36–67% depending on the run, so
-  the MTP row is noisy (the 128K spread of 38.1 to 56.7 tok/s follows acceptance, not step time). Fleet
-  traffic has run at about 82% acceptance.
+  vLLM with MTP off (28.33). The two engines were timed in different sessions.
 - **Caveat on the PDL row:** 29.88 tok/s is a separate A/B run (position 4096, 256 steps) on a build that
   also has the PDL switch. Its own PDL-off baseline measured 29.35 and 29.42, so the PDL gain is
   +0.5 tok/s (−0.56 ms per token), not the 1.1 tok/s difference from the 28.81 row.
-- **Status:** the work behind every sparkforge row is merged, but each row was timed before its pull request merged: `d73117e`
-  (PR #68), `14be126` (PR #82), `45811d9` (PR #89), `227c106` (PR #151) and `bde21be` (PR #157, merged as `c5b9214`). Only
-  `227c106` is itself a commit on `main`, and `main` has not been timed since. See section 5.
+- **Status:** the work behind every sparkforge row is merged. Each row but the last was timed before its pull request merged: `d73117e`
+  (PR #68), `14be126` (PR #82), `45811d9` (PR #89), `227c106` (PR #151) and `bde21be` (PR #157, merged as `c5b9214`). See section 5.
 
 ### Time to first token (cold, no prefix-cache hits)
 
-| prompt | vLLM, MTP off | vLLM, MTP on | sparkforge | source |
+The final series above has the current figures. Before prompt chunks, `generate` fed each prompt token through the decode graph, which is now `--token-by-token`:
+
+| prompt | vLLM, MTP off | vLLM, MTP on | sparkforge, token by token | source |
 |---|---|---|---|---|
 | 4K | 1.22 s | 1.38 s | 140 s | probes §2, §3, §5 |
-| 16K | 4.70 s | 4.98 s | **2.58 s** at `e5de448` | probes §6 (SHA-914), `runs/2027-01-01-SHA-1597-ttft-change-1` to `-3` |
+| 16K | 4.70 s | 4.98 s | not run | probes §6 (SHA-914) |
 | 32K | 9.62 s | 10.1 s | 1,129 s | probes §2, §3, §5 |
 | 128K | not measured cold | not measured cold | about 2 h (7,585 s at `d73117e`) | probes §2, §3 |
 
-The 128K row has no cold vLLM figure. Both vLLM runs at 128K reused 28,672 of the 131,072 prompt tokens from the prefix cache, so they are
-not comparable with the zero-hit rows above: 37.1 s with MTP off and 39.2 s with MTP on. They are a lower bound on a cold run, and the
-cold figure is still to be measured. Every other vLLM value in this table is a first run that reported 0 prefix-cache hits
+The 128K row has no cold vLLM figure with MTP on or off; with DFlash2 it took 47.8 s (above). Both vLLM runs at 128K reused 28,672 of the 131,072 prompt tokens from the prefix cache, so they are
+not comparable with the zero-hit rows above: 37.1 s with MTP off and 39.2 s with MTP on. They are a lower bound on a cold run. Every other vLLM value in this table is a first run that reported 0 prefix-cache hits
 (0 / 4,096, 0 / 16,384 and 0 / 32,768 prompt tokens, with MTP off and on; `summary.md` in each probes run directory).
 
-sparkforge's 4K, 32K and 128K numbers were measured before the 12-bit storage, when `generate` fed each prompt token through
-the decode graph one at a time, which is now `--token-by-token`. By default it runs a prompt in chunks of up to 16,384 tokens
+The token-by-token numbers were measured before the 12-bit storage. By default `generate` now runs a prompt in chunks of up to 16,384 tokens
 with the kernels in section 5. The bar for the project is a 16K cold prefill under 1.5 s; the compute floor is about 0.74 s (SHA-914).
 
 **The 16K prompt in chunks** (SHA-1361; spark-5, checkpoint `6909a5be`, the page cache dropped before each process, nothing else on
@@ -76,7 +114,8 @@ the default without `--mtp` or `--drafter`) except the one marked resident (`--p
 
 | prompt | sparkforge | to the first token | of it reading PLE rows from the SSD | runs |
 |---|---|---|---|---|
-| the harness's, one repeated passage: vLLM's 4.70 s | `e5de448`, the mixers' streams in tiles and their down weights in step order (SHA-1597) | **2,571, 2,582 and 2,578 ms** | 49 to 54 ms | 2027-01-01, SHA-1597, `ttft-change-1`, `-2`, `-3` |
+| the harness's, one repeated passage: vLLM's 4.70 s | `28d236a`, `main` with SHA-1597 and SHA-1588 together | **2,566 and 2,563 ms** | 52 to 54 ms | 2027-01-02, SHA-914, `final-ttft-16k-t1`, `-t2` |
+| the same | `e5de448`, the mixers' streams in tiles and their down weights in step order (SHA-1597) | **2,571, 2,582 and 2,578 ms** | 49 to 54 ms | 2027-01-01, SHA-1597, `ttft-change-1`, `-2`, `-3` |
 | the same | `3c060e5`, `main` before it | 2,625, 2,620 and 2,635 ms | 51 to 54 ms | 2027-01-01, SHA-1597, `ttft-main-1`, `-2`, `-3` |
 | the same | `4d939f6`, the grouped `gate_up` with two gate/up pairs a 512-thread block at BM 128 (SHA-1588), before SHA-1597 | 2,606, 2,605, **2,602** and 2,611 ms | 51 to 53 ms | 2027-01-01, SHA-1588, `ttft-change-1` to `-4` |
 | the same | `d6eb91f`, `main` before it | 2,622, 2,627, 2,623 and **2,629** ms | 50 to 54 ms | 2027-01-01, SHA-1588, `ttft-main-1` to `-4` |
@@ -202,7 +241,7 @@ the hidden states of the rows it kept. Everything here is greedy, 384 output tok
 - **At long contexts** (table below) DFlash2 is far ahead on code and arithmetic and level on prose. Two `generate` runs of a long prompt do not give the same text (see the
   caveat at the end of this section), so a difference of a few tok/s there is not a finding.
 - **Time to first token:** 2.8 s with DFlash2 and 7.0 to 7.2 s with MTP at 16,000 tokens, because the MTP layer has to run over the whole prompt and DFlash2 only takes its last 2,048
-  positions. Both were timed when prompt chunks still read their PLE rows from the SSD. Since SHA-1458 they copy them on the GPU, not yet timed with either.
+  positions. Both were timed when prompt chunks still read their PLE rows from the SSD. Since SHA-1458 they copy them on the GPU: DFlash2 then takes 2.51 to 2.52 s on the same prompts at `28d236a`.
 - **Memory:** a run took at most 105.6 GiB of the machine's memory at 16,000 tokens and 102.6 on the short prompts, about 1 GiB more than MTP at short prompts.
 - **Limits of the comparison with vLLM:** its rate is taken at an HTTP client and sparkforge's inside the process, which favors sparkforge by an amount not
   measured, and the two ran on different days.
@@ -576,11 +615,11 @@ over the layers that use them; section 1 has the measured prompt.
 | Prompt: activation quantizers folded into the kernels before them, about 100 ms less at 16K | SHA-1457 | merged with this change | [`prefill-gemm.md`](../knowledge/playbooks/prefill-gemm.md), sparkforge-probes `SHA-1457-quantizer-folds` |
 | Prompt: QSA sparse attention, 187 ms at 16K | SHA-757 | merged | PR #200 (`14d9722`) |
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
-| Prompt: chunk runner, 2.58 s to the first token at 16K | SHA-1361, SHA-1430 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`); checks: #219 (`d15b600`), #222 (`1b7307a`) |
+| Prompt: chunk runner, 2.56 s to the first token at 16K | SHA-1361, SHA-1430 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`); checks: #219 (`d15b600`), #222 (`1b7307a`) |
 | Correctness gate and logprob harness against the fleet stack | SHA-773 | `sparkforge gate` merged; ticket still open | PR #133 |
 | Flash Next decode against Hugging Face's own model code (step pipe, float32 reference) | SHA-1225 | merged; `sparkforge gate` PASS on both prompt sets: top-1 agreement 94.4% / 95.0% (Hugging Face's own BF16 run: 94.3% / 94.9%), error after layer 48 0.138 / 0.124 against a limit of 0.198. Decode only, up to position 2,560 | PRs #239, #243; run of `660cca7`: sparkforge-probes `SHA-1225-flash-next-golden/engine-2` |
 
-SHA-774's open items against its own done-when: the 28 tok/s gate at 128K (met at 4K and 32K since SHA-915, not re-measured at 128K) and
+SHA-774's items against its own done-when: the 28 tok/s gate is met at 4K, 32K and 128K (30.5 tok/s at 128K, section 1). Still open is
 teacher-forced logprob agreement with the fleet engine. In the one greedy comparison on record, sparkforge and vLLM
 agreed on the first 12 output tokens of the 103-token smoke prompt and then diverged. Decode's correctness is judged against Hugging Face's
 model code instead (SHA-1225, above), because the fleet engine decodes with other activation formats.

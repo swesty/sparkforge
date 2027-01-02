@@ -1,6 +1,6 @@
 # Kernels: what each one is, how fast it is, and what changed it
 
-Last updated 2026-12-29. Part 1 is a scoreboard with one row per kernel family. Part 2 is the history of
+Last updated 2027-01-01. Part 1 is a scoreboard with one row per kernel family. Part 2 is the history of
 each family, PR by PR. Part 3 is the catalog of what every generated kernel does, and Part 4 the detailed
 measurement notes; both were moved here unchanged from the README. For the comparison with vLLM see
 [performance.md](performance.md).

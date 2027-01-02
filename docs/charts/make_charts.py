@@ -31,42 +31,39 @@ def text(x, y, s, size=13, fill=FG, anchor="start", weight="normal"):
 
 
 def decode_chart():
-    # tok/s, greedy, batch 1, spark-5. Sources: docs/performance.md section 1.
+    # tok/s, greedy, batch 1, spark-5. Source: docs/performance.md section 1, the final series (28d236a, SHA-914).
     series = [
-        ("vLLM + b12x, MTP k=4 (production)", "#8b949e", [43.0, 42.9]),
-        ("vLLM + b12x, MTP off", "#6e7781", [28.33, 28.15]),
-        ("sparkforge at SHA-774 (d73117e)", "#d4a72c", [17.42, 17.24]),
-        ("sparkforge + SHA-915 (14be126)", "#e2a3ec", [28.81, 28.65]),
-        ("sparkforge, 12-bit storage (bde21be)", "#c026d3", [31.64, None]),  # mean of six runs; 32K not run
+        ("vLLM + b12x", "#8b949e", [28.33, 28.15, 27.42, 60.82, 60.91]),
+        ("sparkforge (28d236a)", "#c026d3", [31.57, 31.32, 30.53, 68.94, 70.02]),
     ]
-    groups = ["4K context", "32K context"]
-    w, h = 760, 442
-    x0, y0, plot_w, plot_h, ymax = 70, 70, 660, 250, 50.0
+    groups = [("4K *", "no drafts"), ("32K *", "no drafts"), ("128K", "no drafts"),
+              ("6 real tasks", "DFlash2, 4K and 16K"), ("8 short prompts", "DFlash2")]
+    w, h = 760, 430
+    x0, y0, plot_w, plot_h, ymax = 70, 70, 660, 250, 80.0
     b = text(24, 32, "Flash Next decode speed, batch 1, greedy (tok/s, higher is better)", 16, weight="600")
-    b += text(24, 52, "spark-5 (GB10), same pre-tokenized prompts for every engine. bde21be was not run at 32K.", 12, MUTED)
-    for t in range(0, 51, 10):
+    b += text(24, 52, "spark-5 (GB10), same prompts and drafter for both engines. vLLM is timed over HTTP, sparkforge in process.", 12, MUTED)
+    for t in range(0, 81, 20):
         y = y0 + plot_h - plot_h * t / ymax
         b += f'<line x1="{x0}" y1="{y:.1f}" x2="{x0+plot_w}" y2="{y:.1f}" stroke="{GRID}"/>\n'
         b += text(x0 - 8, y + 4, str(t), 12, MUTED, "end")
     gw = plot_w / len(groups)
-    bw = 34
-    for gi, g in enumerate(groups):
-        gx = x0 + gi * gw + (gw - (bw + 8) * len(series)) / 2
+    bw = 38
+    for gi, (name, method) in enumerate(groups):
+        gx = x0 + gi * gw + (gw - (bw + 8) * len(series) + 8) / 2
         for si, (_, col, vals) in enumerate(series):
-            v = vals[gi]
-            if v is None:
-                continue
-            bh = plot_h * v / ymax
+            bh = plot_h * vals[gi] / ymax
             x = gx + si * (bw + 8)
             y = y0 + plot_h - bh
             b += f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw}" height="{bh:.1f}" rx="3" fill="{col}"/>\n'
-            b += text(x + bw / 2, y - 5, one_dp(v), 12, FG, "middle", "600")
-        b += text(x0 + gi * gw + gw / 2, y0 + plot_h + 22, g, 13, FG, "middle")
+            b += text(x + bw / 2, y - 5, one_dp(vals[gi]), 12, FG, "middle", "600")
+        b += text(x0 + gi * gw + gw / 2, y0 + plot_h + 20, name, 13, FG, "middle")
+        b += text(x0 + gi * gw + gw / 2, y0 + plot_h + 36, method, 11, MUTED, "middle")
     for i, (name, col, _) in enumerate(series):
-        lx = 40 + (i % 2) * 340
-        ly = y0 + plot_h + 46 + (i // 2) * 22
+        lx = 70 + i * 200
+        ly = y0 + plot_h + 64
         b += f'<rect x="{lx}" y="{ly-10}" width="12" height="12" rx="2" fill="{col}"/>\n'
         b += text(lx + 18, ly, name, 12, FG)
+    b += text(70, y0 + plot_h + 88, "* Other programs used the CPU for 5 s while these runs loaded the checkpoint, not while they were timed.", 11, MUTED)
     (OUT / "decode-vs-vllm.svg").write_text(svg(w, h, b))
 
 
