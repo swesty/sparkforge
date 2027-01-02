@@ -1,6 +1,6 @@
 ## 1. Kernels
 
-- [x] 1.1 `hc_prefill_combine_down` can leave out its streams and add a held block output before the pending one
+- [x] 1.1 Two more forms of `hc_prefill_combine_down`: one that stores no streams, one that adds a held block output before the pending one
 - [x] 1.2 `hc_prefill_up` and `hc_prefill_up_mx8` can add a pending block output to the streams they read
 - [x] 1.3 Host calls refuse the exact kernels without room for the streams or with a held output, and a held output without a pending one
 

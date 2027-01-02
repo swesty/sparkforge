@@ -90,6 +90,7 @@ pub fn check_mixer(plan: &HcPrefillPlan, one_pass: bool, w: &MixerWeights, x: &M
     ];
     uses.extend(x.state_out.map(|out| Use("the combined state", out, streams(x.out_tiled), 16, true)));
     ensure!(one_pass || (x.state_out.is_some() && x.held.is_none()), "the exact mixer kernels store the combined state at every mixer");
+    ensure!(x.held.is_none() || x.state_out.is_some(), "a mixer that adds a held block output stores its streams");
     ensure!(x.held.is_none() || x.pending.is_some(), "a mixer that adds a held block output has a pending one too");
     uses.extend(x.out.uses(t * h));
     ensure!(plan.quantize || matches!(x.out, Rows::Bf16(_)), "the plan has no kernel that writes a mixer's output in MXFP8");
@@ -138,7 +139,7 @@ pub use device::HcPrefill;
 #[cfg(feature = "cuda")]
 mod device {
     use super::*;
-    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
+    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
     use crate::plan::{Plan, HC_PREFILL_UP_COLUMNS};
     use crate::runtime::Engine;
     use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
@@ -175,14 +176,15 @@ mod device {
                 anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
             };
             let mixer = if one_pass { hc_prefill_launches(plan) } else { HC_PREFILL_KERNELS.to_vec() };
-            let kernels = mixer.into_iter().chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL))
+            let forms = if one_pass { vec![HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL] } else { vec![] };
+            let kernels = mixer.into_iter().chain(forms).chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL))
                 .chain((one_pass && plan.repack()).then_some(HC_PREFILL_REPACK_KERNEL)).map(find).collect::<Result<_>>()?;
             Ok(Self { plan, engine: e, one_pass, kernels })
         }
 
-        /// The names of the kernels a mixer with a BF16 output launches.
+        /// The names of the kernels a mixer that stores its streams and has a BF16 output launches.
         pub(crate) fn names(&self) -> Vec<&'a str> {
-            self.kernels.iter().map(|(k, _)| k.entry.as_str()).filter(|&k| k != HC_PREFILL_UP_MX8_KERNEL).collect()
+            self.kernels.iter().map(|(k, _)| k.entry.as_str()).filter(|k| ![HC_PREFILL_UP_MX8_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL].contains(k)).collect()
         }
 
         fn kernel(&self, name: &str) -> Result<Kernel<'a>> {
@@ -269,23 +271,37 @@ mod device {
             }
         }
 
+        /// The one pass in the form `x` needs: storing the streams or not, and adding one block output at most or two.
         pub(crate) unsafe fn combine_down(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
-            let (k, f) = self.kernel(HC_PREFILL_ONE_PASS_KERNEL)?;
+            let (k, f) = self.kernel(match (&x.state_out, &x.held) {
+                (Some(_), None) => HC_PREFILL_ONE_PASS_KERNEL,
+                (Some(_), Some(_)) => HC_PREFILL_TWO_KERNEL,
+                (None, None) => HC_PREFILL_SKIP_KERNEL,
+                (None, Some(_)) => anyhow::bail!("a mixer that adds a held block output stores its streams"),
+            })?;
             let weights = match &w.down {
                 DownWeights::Bf16 { weights, .. } => weights.context("the one pass needs a buffer for the reordered weights")?,
                 DownWeights::Packed { weights, .. } => *weights,
             };
             let [state_tiled, out_tiled] = [x.state_tiled, x.out_tiled].map(i32::from);
-            let [(held, held_injection), (block, pending)] = [x.held, x.pending].map(|p| p.map_or((0, 0), |p| (p.block.ptr, p.injection.ptr)));
-            let state_out = x.state_out.map_or(0, |out| out.ptr);
+            let (block, pending) = x.pending.map_or((0, 0), |p| (p.block.ptr, p.injection.ptr));
             let injection = x.injection_out.map_or(0, |i| i.ptr);
             let grid = [tokens.div_ceil(self.plan.down.tokens) * self.plan.streams, 1, 1];
             let count = tokens as i32;
-            unsafe {
-                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&held).arg(&held_injection).arg(&block).arg(&pending).arg(&w.norm.ptr).arg(&weights.ptr)
-                    .arg(&state_out).arg(&x.factors.ptr).arg(&x.partials.ptr).arg(&x.activated.ptr).arg(&injection).arg(&count).arg(&state_tiled).arg(&out_tiled)
-                    .launch(Self::config(k, grid))?
-            };
+            let mut b = self.engine.stream().launch_builder(f);
+            b.arg(&x.state.ptr);
+            if let Some(held) = &x.held {
+                b.arg(&held.block.ptr).arg(&held.injection.ptr);
+            }
+            b.arg(&block).arg(&pending).arg(&w.norm.ptr).arg(&weights.ptr);
+            if let Some(out) = &x.state_out {
+                b.arg(&out.ptr);
+            }
+            b.arg(&x.factors.ptr).arg(&x.partials.ptr).arg(&x.activated.ptr).arg(&injection).arg(&count).arg(&state_tiled);
+            if x.state_out.is_some() {
+                b.arg(&out_tiled);
+            }
+            unsafe { b.launch(Self::config(k, grid))? };
             Ok(())
         }
 

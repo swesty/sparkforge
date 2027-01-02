@@ -7,7 +7,7 @@ use super::moe_prefill::par_map;
 use super::mx8_rows::{exact, Mx8Rows};
 use super::{cfg, gemm_row, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
 use crate::bf12::{self, Layout};
-use crate::codegen::{hc_prefill_entries, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
+use crate::codegen::{hc_prefill_entries, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
 use crate::hc::{bf16_round, bf2f, f2bf};
 use crate::hc_prefill::{DownWeights, HcPrefill, MixerChunk, MixerWeights, PackedRows, Pending};
 use crate::input_prefill::{Rows, Span};
@@ -657,7 +657,7 @@ impl Ctx<'_> {
     fn mixer_pair_at(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape, tokens: usize) -> Result<f64> {
         let s = self.e.stream().clone();
         let tile = (run.plan.down.tokens as usize, run.plan.down.k as usize);
-        let covers: Vec<_> = run.names().into_iter().chain(run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).collect();
+        let covers: Vec<_> = run.names().into_iter().chain(run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain([HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL]).collect();
         let whole = (x.state.len() / shape.wide()).next_multiple_of(tile.0) * shape.wide();
         let state = s.memcpy_stod(&shape.tiled(&x.state, tile, whole))?;
         // Between the two mixers: the streams if the first stores them, its output and its injections.

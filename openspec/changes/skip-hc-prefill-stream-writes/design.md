@@ -15,9 +15,11 @@ See proposal.md for why. What the design rests on:
 
 ## Decisions
 
-**D1. Null pointers at launch, not more compiled kernels.** A null `state_out` stores nothing, a null `held_block` adds nothing, and the up kernels take a nullable
-block output. *Alternative:* a compiled form per case, as the prototype timed. The registers and the paired timing decide (task 4.2): if the pointers cost the gain,
-compile the forms.
+**D1. Three compiled forms of the one pass, one form of each up kernel.** `hc_prefill_combine_down` is `main`'s kernel. `hc_prefill_combine_down_skip` stores no streams, and
+`hc_prefill_combine_down_two` adds a held output before the pending one. All three come from one template. *Tried first:* one kernel with null pointers. It was slower in all
+five alternating pairs, 13.88 ms a pair of mixers against 12.85 on `main`, because `combine_down` took 4.88 ms in place of 4.40 even where it skipped nothing (measured:
+sparkforge-probes `runs/2027-01-02-SHA-1621-pair1-auto-main` to `-pair5-auto-change`). The up kernels take a nullable block output: they have registers to spare, and
+their time without one did not change (2.09 ms in both).
 
 **D2. The MoE mixer adds the two outputs in today's order, rounding after each.** One sum with a single rounding would be cheaper and would change bits.
 

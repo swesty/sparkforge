@@ -185,7 +185,7 @@ fn with_input_prefill(mut kernels: Vec<&'static str>) -> Vec<&'static str> {
 }
 
 /// The mixers' prefill kernels in a default plan with BF16 weights; the third only where an MXFP8 GEMM reads a mixer's output.
-const HC_PREFILL: [&str; 4] = [codegen::HC_PREFILL_ONE_PASS_KERNEL, "hc_prefill_up", codegen::HC_PREFILL_UP_MX8_KERNEL, codegen::HC_PREFILL_REPACK_KERNEL];
+const HC_PREFILL: [&str; 6] = [codegen::HC_PREFILL_ONE_PASS_KERNEL, codegen::HC_PREFILL_SKIP_KERNEL, codegen::HC_PREFILL_TWO_KERNEL, "hc_prefill_up", codegen::HC_PREFILL_UP_MX8_KERNEL, codegen::HC_PREFILL_REPACK_KERNEL];
 /// QSA's and Gated DeltaNet's.
 const QSA_PREFILL: [&str; 4] = [codegen::QSA_PREFILL_KERNELS[0], codegen::QSA_PREFILL_KERNELS[1], codegen::QSA_PREFILL_KERNELS[2], codegen::QSA_PREFILL_ATTENTION_MX8_KERNEL];
 const GDN_PREFILL: [&str; 2] = [codegen::GDN_PREFILL_KERNEL, codegen::GDN_PREFILL_MX8_KERNEL];
@@ -464,7 +464,7 @@ fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_mixers_and
     assert!(g.kernels.iter().any(|k| k.entry == "moe_route_topk" && k.status == "planned"), "moe_route_topk is listed as planned");
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
-    assert_eq!(generated(&codegen::generate(&p)), (with_hc_prefill(with_decode_runtime(HC_KERNELS.to_vec(), false, false), &[HC_PREFILL[0], HC_PREFILL[1], HC_PREFILL[3]]), 10 + 3));
+    assert_eq!(generated(&codegen::generate(&p)), (with_hc_prefill(with_decode_runtime(HC_KERNELS.to_vec(), false, false), &[HC_PREFILL[0], HC_PREFILL[1], HC_PREFILL[2], HC_PREFILL[3], HC_PREFILL[5]]), 10 + 5));
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, gemv_hc_up are generated"), "{note}");
 }

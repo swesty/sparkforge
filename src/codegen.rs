@@ -8170,7 +8170,14 @@ pub const HC_PREFILL_REPACK_KERNEL: &str = "hc_prefill_repack";
 pub const HC_PREFILL_UP_MX8_KERNEL: &str = "hc_prefill_up_mx8";
 /// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`, the default.
 pub const HC_PREFILL_ONE_PASS_KERNEL: &str = "hc_prefill_combine_down";
-pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "held_block", "held_injection", "block", "pending_injection", "norm_weight", "weights", "state_out", "factors", "partials", "activated", "injection", "tokens",
+pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "block", "pending_injection", "norm_weight", "weights", "state_out", "factors", "partials", "activated", "injection", "tokens",
+    "state_tiled", "out_tiled"];
+/// The one pass of a mixer that leaves its streams to the next one: it stores none.
+pub const HC_PREFILL_SKIP_KERNEL: &str = "hc_prefill_combine_down_skip";
+pub const HC_PREFILL_SKIP_ARGS: &[&str] = &["state", "block", "pending_injection", "norm_weight", "weights", "factors", "partials", "activated", "injection", "tokens", "state_tiled"];
+/// The one pass of the mixer after it, if that one had a pending block output: it adds both.
+pub const HC_PREFILL_TWO_KERNEL: &str = "hc_prefill_combine_down_two";
+pub const HC_PREFILL_TWO_ARGS: &[&str] = &["state", "held_block", "held_injection", "block", "pending_injection", "norm_weight", "weights", "state_out", "factors", "partials", "activated", "injection", "tokens",
     "state_tiled", "out_tiled"];
 
 /// What the mixer prefill kernels share.
@@ -8526,6 +8533,11 @@ const HC_PREFILL_UP_MX8: &str = r#"  static_assert(Q == 4 && UH == 32, "a warp h
 "#;
 
 /// `hc_prefill_combine` and `hc_prefill_down` in one pass over the streams (`HcPrefillPlan::one_pass`).
+const HC_PREFILL_STORE_ROW: &str = "  bf16* const row_out = live ? state_out + to.at(m0, ar, s, 0) : nullptr;
+";
+const HC_PREFILL_HELD_ROW: &str = "  const bf16* const held = live ? held_block + (size_t)(m0 + ar) * H : nullptr;
+  const float g_held = live ? gate(held_injection[(size_t)(m0 + ar) * S + s]) : 0.f;
+";
 const HC_PREFILL_ONE_PASS: &str = r#"
 // The combine and the down product in one pass, so the streams come from DRAM once. A block owns DM tokens
 // of ONE stream and every output row. The stream's norm factor is known only after its last element, and
@@ -8534,13 +8546,15 @@ const HC_PREFILL_ONE_PASS: &str = r#"
 // of a tile's four blocks adds the partial sums in stream order and writes the activated rows and the next
 // mixer's injection as `hc_prefill_down` does. factors are `hc_prefill_combine`'s, and so are the values of state_out. The
 // weights are in the order of the steps, [stream][step][row][K] with the injection rows last, so a step's are one piece.
-// Without `state_out` the combined streams are not stored, and the mixer after this one gets this one's `state` and, as its `held` output,
-// this one's pending output: it adds both, rounding after each, so its streams have the bits they would have had.
+// Without STORE the combined streams are not stored, and the mixer after this one gets this one's `state`. With HELD a mixer adds the output
+// that was pending at such a mixer and then its own, rounding after each, so its streams have the bits they would have had. These are
+// compiled forms because null pointers in one kernel made every mixer 0.5 ms slower.
 extern "C" __global__ void __launch_bounds__(hc_prefill_ns::D_THREADS, @D_BLOCKS@)
-hc_prefill_combine_down(const bf16* state, const bf16* held_block, const bf16* held_injection, const bf16* block, const bf16* pending_injection, const float* norm_weight, const bf16* weights,
-    bf16* state_out, float* factors, float* partials, bf16* activated, bf16* injection, int tokens,
-    int state_tiled, int out_tiled) {
+@NAME@(const bf16* state, @HELD_ARGS@const bf16* block, const bf16* pending_injection, const float* norm_weight, const bf16* weights,
+    @STATE_OUT@float* factors, float* partials, bf16* activated, bf16* injection, int tokens,
+    int state_tiled@OUT_TILED@) {
   using namespace hc_prefill_ns;
+  constexpr bool STORE = @STORE@, HELD = @HELD@;
   constexpr int A_BYTES = DM * K * 2, B_BYTES = NP * K * 2, STEPS = H / K, WARPS_M = DM / 16, WARPS_N = D_THREADS / 32 / WARPS_M;
   constexpr int Q = (NP / 8 + WARPS_N - 1) / WARPS_N;  // most 8-row tiles of a warp
   const int RUN = state_tiled ? 2 : 4;  // steps of a row asked for at once, one run ahead: the fastest for each layout
@@ -8558,28 +8572,25 @@ hc_prefill_combine_down(const bf16* state, const bf16* held_block, const bf16* h
   // Thread t combines and normalizes chunk ac of token row ar in every step. Rows past the chunk are zero.
   const int ar = t / CH, ac = t % CH;
   const bool live = ar < rows;
-  const Streams in(state_tiled), to(out_tiled);
+  const Streams in(state_tiled)@TO@;
   // Null for a row past the chunk, and without a pending block output: there is nothing to point at.
   const bf16* const row = live ? state + in.at(m0, ar, s, 0) : nullptr;
-  bf16* const row_out = live && state_out ? state_out + to.at(m0, ar, s, 0) : nullptr;
-  const bf16* const held = live && held_block ? held_block + (size_t)(m0 + ar) * H : nullptr;
-  const bf16* const pending = live && block ? block + (size_t)(m0 + ar) * H : nullptr;
-  const float g = live && block ? gate(pending_injection[(size_t)(m0 + ar) * S + s]) : 0.f;
-  const float g_held = live && held_block ? gate(held_injection[(size_t)(m0 + ar) * S + s]) : 0.f;
+@STORE_ROW@@HELD_ROW@  const bf16* const pending = live && @PENDS@ ? block + (size_t)(m0 + ar) * H : nullptr;
+  const float g = live && @PENDS@ ? gate(pending_injection[(size_t)(m0 + ar) * S + s]) : 0.f;
   uint4 next = make_uint4(0, 0, 0, 0), add = next, add_held = next;
   auto fetch = [&](int i) {
     if (!live || i >= STEPS) return;
     next = reinterpret_cast<const uint4*>(row + i * in.step + ac * 8)[0];
-    if (block) add = reinterpret_cast<const uint4*>(pending + i * K + ac * 8)[0];
-    if (held_block) add_held = reinterpret_cast<const uint4*>(held + i * K + ac * 8)[0];
+    if (@PENDS@) add = reinterpret_cast<const uint4*>(pending + i * K + ac * 8)[0];
+    if (HELD) add_held = reinterpret_cast<const uint4*>(held + i * K + ac * 8)[0];
   };
   // The four blocks of a tile read the same block output, so they take turns to ask for its runs.
   auto ahead = [&](int r) {
     if (!live || r * RUN >= STEPS) return;
     for (int k = r * RUN * K + ac * 16; k < (r + 1) * RUN * K; k += CH * 16) {
       ask_l2(row + k / K * in.step + k % K);
-      if (block && s == r % S) ask_l2(pending + k);
-      if (held_block && s == (r + 2) % S) ask_l2(held + k);
+      if (@PENDS@ && s == r % S) ask_l2(pending + k);
+      if (HELD && s == (r + 2) % S) ask_l2(held + k);
     }
   };
   // The padding rows are left as they are: their sums are not used.
@@ -8597,17 +8608,17 @@ hc_prefill_combine_down(const bf16* state, const bf16* held_block, const bf16* h
       unpack8(next, c);
       unpack8(add, b);
       load8f(norm_weight + s * H + i * K + ac * 8, w);
-      if (held_block) {
+      if (HELD) {
         float e[8];
         unpack8(add_held, e);
 #pragma unroll
         for (int q = 0; q < 8; ++q) c[q] = bf(c[q] + g_held * e[q]);
       }
-      if (block) {
+      if (@PENDS@) {
 #pragma unroll
         for (int q = 0; q < 8; ++q) c[q] = bf(c[q] + g * b[q]);
       }
-      if (state_out) reinterpret_cast<uint4*>(row_out + i * to.step + ac * 8)[0] = block ? pack8(c) : next;
+      if (STORE) reinterpret_cast<uint4*>(row_out + i * @TO_STEP@ + ac * 8)[0] = @PENDS@ ? pack8(c) : next;
       // A step's squares first: added one by one to the running sum, small ones could all round away.
       float sq = 0.f;
 #pragma unroll
@@ -8746,15 +8757,26 @@ pub fn hc_prefill_launches(x: &crate::plan::HcPrefillPlan) -> Vec<&'static str> 
     if x.one_pass { vec![HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_KERNELS[2]] } else { HC_PREFILL_KERNELS.to_vec() }
 }
 
+/// The form `name` of the one-pass kernel.
+fn hc_prefill_one_pass(name: &str) -> String {
+    let (store, held) = (name != HC_PREFILL_SKIP_KERNEL, name == HC_PREFILL_TWO_KERNEL);
+    let when = |on: bool, text: &str| if on { text.to_string() } else { String::new() };
+    fill(HC_PREFILL_ONE_PASS, &[("NAME", name.into()), ("STORE", store.to_string()), ("HELD", held.to_string()), ("PENDS", if held { "true" } else { "block" }.into()),  // a held output comes with a pending one
+        ("TO", when(store, ", to(out_tiled)")), ("TO_STEP", if store { "to.step" } else { "0" }.into()),
+        ("STATE_OUT", when(store, "bf16* state_out, ")), ("OUT_TILED", when(store, ", int out_tiled")), ("HELD_ARGS", when(held, "const bf16* held_block, const bf16* held_injection, ")),
+        ("STORE_ROW", if store { HC_PREFILL_STORE_ROW } else { "  bf16* const row_out = nullptr;\n" }.into()),
+        ("HELD_ROW", if held { HC_PREFILL_HELD_ROW } else { "  const bf16* const held = nullptr;\n  const float g_held = 0.f;\n" }.into())])
+}
+
 /// The mixer prefill kernels' source for `x`.
 pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     let shape = [("H", x.hidden.to_string()), ("S", x.streams.to_string()), ("L", x.lowrank.to_string())];
     let (d, u) = (&x.down, &x.up);
     let up = |name: &str, out: &str, epilogue: &str| fill(HC_PREFILL_UP, &[("NAME", name.into()), ("OUT", out.into()), ("EPILOGUE", epilogue.into())]);
     let exact = if !x.one_pass || x.exact_too { HC_PREFILL_EXACT } else { "" };
-    let one_pass = if x.one_pass { HC_PREFILL_ONE_PASS } else { "" };
+    let one_pass = if x.one_pass { [HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL].map(hc_prefill_one_pass).concat() } else { String::new() };
     let repack = if x.repack() { HC_PREFILL_REPACK } else { "" };
-    let mut kernels = [HC_PREFILL_SHARED, exact, one_pass, repack].concat() + &up(HC_PREFILL_KERNELS[2], "bf16* out", HC_PREFILL_UP_BF16);
+    let mut kernels = [HC_PREFILL_SHARED, exact, &one_pass, repack].concat() + &up(HC_PREFILL_KERNELS[2], "bf16* out", HC_PREFILL_UP_BF16);
     if x.quantize {
         kernels += "// The same with `out` in MXFP8, for the projection that reads it.";
         kernels += &up(HC_PREFILL_UP_MX8_KERNEL, "uint2* out_q, unsigned char* out_s", HC_PREFILL_UP_MX8);
@@ -8785,7 +8807,9 @@ pub fn hc_prefill_entries(x: &crate::plan::HcPrefillPlan) -> Vec<KernelEntry> {
             down(HC_PREFILL_KERNELS[1], x.exact_down_smem(), HC_PREFILL_DOWN_ARGS)]);
     }
     if x.one_pass {
-        entries.push(down(HC_PREFILL_ONE_PASS_KERNEL, x.down.smem_bytes, HC_PREFILL_ONE_PASS_ARGS));
+        for (entry, args) in [(HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_ARGS), (HC_PREFILL_SKIP_KERNEL, HC_PREFILL_SKIP_ARGS), (HC_PREFILL_TWO_KERNEL, HC_PREFILL_TWO_ARGS)] {
+            entries.push(down(entry, x.down.smem_bytes, args));
+        }
     }
     for (entry, args) in [(HC_PREFILL_KERNELS[2], HC_PREFILL_UP_ARGS)].into_iter().chain(x.quantize.then_some((HC_PREFILL_UP_MX8_KERNEL, HC_PREFILL_UP_MX8_ARGS))) {
         entries.push(e(entry, [x.hidden / crate::plan::HC_PREFILL_UP_COLUMNS, x.tokens.div_ceil(x.up.tokens), 1], x.up.threads, x.up.smem_bytes, args));

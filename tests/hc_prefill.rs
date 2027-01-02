@@ -1,7 +1,7 @@
 //! The HyperConnection mixers at prefill (OpenSpec change `add-hc-prefill`), host side: the plan, the
 //! generated kernels and the checks before a launch.
 use serde_json::{json, Value};
-use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
+use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
 use sparkforge::config::ModelSpec;
 use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
 use sparkforge::hc_prefill::{check_mixer, DownWeights, MixerChunk, MixerWeights, PackedRows, Pending};
@@ -44,7 +44,7 @@ fn flash_nexts_mixers_are_planned_from_its_shapes() {
 
 #[test]
 fn the_kernels_are_generated_with_the_plans_launches() {
-    let one_pass = [HC_PREFILL_ONE_PASS_KERNEL, "hc_prefill_up", HC_PREFILL_UP_MX8_KERNEL];
+    let one_pass = [HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, "hc_prefill_up", HC_PREFILL_UP_MX8_KERNEL];
     let exact = [HC_PREFILL_KERNELS.as_slice(), &[HC_PREFILL_UP_MX8_KERNEL]].concat();
     for (storage, one, names) in [
         (Bf16Storage::Checkpoint, false, exact.clone()), (Bf16Storage::Bf12, false, [exact.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
@@ -56,7 +56,7 @@ fn the_kernels_are_generated_with_the_plans_launches() {
         let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
         let made: Vec<&str> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|k| k.starts_with("hc_prefill")).collect();
         assert_eq!(made, names);
-        for name in HC_PREFILL_KERNELS.into_iter().chain([HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL]).filter(|n| !names.contains(n)) {
+        for name in HC_PREFILL_KERNELS.into_iter().chain([HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL]).filter(|n| !names.contains(n)) {
             assert!(codegen::kernel_body(src, name).is_none(), "{name} is not launched, so it has no source");
         }
         for name in names {

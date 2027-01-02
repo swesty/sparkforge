@@ -33,7 +33,7 @@ None.
 
 ### Modified Capabilities
 
-- `kernel-codegen`: the one pass can leave out its streams and add two block outputs; the up kernels can add one.
+- `kernel-codegen`: two more forms of the one pass, one that stores no streams and one that adds two block outputs; the up kernels can add one.
 - `kernel-planning`: the chunk plan says which mixers store no streams, and how long their inputs live.
 - `gpu-verification`: a pair that stores once is compared with one that stores twice, bit for bit, and timed beside it.
 

@@ -74,7 +74,7 @@ fn no_widths_plans_and_generates_what_main_did() {
         ("configs/inkling-2-mini.json", "d773edc299a19163", "88a6c48f31163794"),
         ("configs/llama-3.1-8b.json", "49adf2582b2c7199", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "9a523785302552ea", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "5c5cee6607b1ff6a", "38846b4bedf30c72"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "0342e92b3561218c", "38846b4bedf30c72"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();

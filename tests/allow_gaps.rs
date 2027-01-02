@@ -721,7 +721,7 @@ fn every_kernel_with_a_vector_weight_argument_is_a_stand_in_when_vectors_may_be_
     assert!(unsorted.is_empty(), "arguments this test doesn't sort into a vector weight, a filter, a matrix weight or no weight: {unsorted:?}");
     // The generated kernels that read a vector weight or a filter today, so the checks above are
     // not vacuous.
-    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_prefill_prep", "qsa_prefill_attention", "qsa_prefill_attention_mx8", "ple_conv_norm_apply", "ple_prefill_apply", "gdn_recurrence", "gdn_prefill_mx8", "gemv_hc_down_inject", "hc_prefill_combine_down", "hc_prefill_up", "hc_prefill_up_mx8"] {
+    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_prefill_prep", "qsa_prefill_attention", "qsa_prefill_attention_mx8", "ple_conv_norm_apply", "ple_prefill_apply", "gdn_recurrence", "gdn_prefill_mx8", "gemv_hc_down_inject", "hc_prefill_combine_down", "hc_prefill_combine_down_skip", "hc_prefill_combine_down_two", "hc_prefill_up", "hc_prefill_up_mx8"] {
         assert!(with_vectors.contains(k), "{k}: {with_vectors:?}");
     }
     for k in ["ple_conv_norm_apply", "ple_prefill_apply", "gemv_gdn_in_proj"] {
