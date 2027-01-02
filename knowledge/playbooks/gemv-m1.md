@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: batch-1 decode GEMV (M = 1)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267). Smaller storage for BF16 weights looked up 2026-12-18 and the 12-bit `lm_head` measured 2026-12-19 and 2026-12-20, the 12-bit HyperConnection down 2026-12-21, both the default since 2026-12-22 (SHA-916). An MXFP8 GEMV on the BF16 tensor cores measured 2026-12-27 (SHA-1313). Block shapes for the MXFP8 GEMV measured, and published M = 1 work since 2026-12-02 looked up, 2026-12-28 (SHA-974, sparkforge `341e695`). A 4-bit `lm_head` for drafts looked up 2026-12-29 (SHA-781, on its branch over sparkforge `b68af51`). Labels and source names are
+Last checked: 2027-01-02 (no new search of published work; reconciled with sparkforge `7b36968`: SHA-914 128K plain decode at `28d236a`, SHA-1466 PDL ordinary loads in PR #244, SHA-781/SHA-1484/SHA-884 draft head merged, SHA-1426 and SHA-974 closed, SHA-1313 promoted to `Soon` after SHA-1545 `--drafts auto`, and SHA-976 gate prerequisite met). Earlier checks: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day); FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267); smaller storage for BF16 weights looked up 2026-12-18 and the 12-bit `lm_head` measured 2026-12-19 and 2026-12-20, the 12-bit HyperConnection down 2026-12-21, both the default since 2026-12-22 (SHA-916); an MXFP8 GEMV on the BF16 tensor cores measured 2026-12-27 and re-timed 2026-12-31 (SHA-1313); block shapes for the MXFP8 GEMV measured, and published M = 1 work since 2026-12-02 looked up, 2026-12-28 (SHA-974, sparkforge `341e695`); a 4-bit `lm_head` for drafts looked up 2026-12-29 (SHA-781, over sparkforge `b68af51`). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one token's `y = W x` for a dense weight matrix: BF16 (`GEMV`), MXFP8 (`GEMV_MX8`) and dense NVFP4
@@ -21,7 +21,13 @@ A decode GEMV reads each weight byte once and does about 1 FLOP per byte (BF16),
 estimate and still be 10% off the floor.
 
 On Flash Next the five dense projections below (`lm_head`, the two fused input and the two output projections; the
-HyperConnection GEMVs move another 1.28 GB and get their own playbook) carry about 4.1 GB of the step's 7.34 GB, and they sit about 2.4 ms per step over their floor (measured: probes:SHA-916-decode-byte-budget/budget-sha915-4096.md, recomputed at 262.6 GB/s).
+HyperConnection GEMVs move another 1.28 GB and get their own playbook) carried about 4.1 GB of the step's 7.34 GB at
+`b5efc54`, sitting about 2.4 ms per step over their floor (measured:
+probes:SHA-916-decode-byte-budget/budget-sha915-4096.md, recomputed at 262.6 GB/s). Since `--bf16-storage auto` became
+the default (SHA-916, PRs #151, #153, #157), lossless 12-bit storage cuts `lm_head` from 1,271.4 to 955.5 MB and the
+HyperConnection down linears from 643.6 to 482.9 MB, bringing the context-free step to **6,861 MB** (a 26.1 ms streaming
+floor at 262.6 GB/s; code: planner, `docs/performance.md` §2–3) and those five dense projections to about 3.75 GB
+(unverified arithmetic: 4,065.5 − 315.9 MB).
 
 ## Current best on GB10
 
@@ -39,7 +45,7 @@ rows and the router read 6–12% too fast, the other MXFP8 rows about 1–3%, an
 |---|---|---|---|---|---|
 | Flash Next `gemv_lm_head` | BF16, 248,320 × 2,560 | 1,271 | not timed by `verify` | 238 (91%) | 0.50 |
 | Flash Next `gemv_lm_head` with `--bf16-storage bf12` (`GEMV_BF12`; the default, `auto`, plans it the same since 2026-12-22) | BF16 in lossless 12-bit rows, 248,320 × 2,560 | 955.5 | 245–246 (93–94%), against 247 for the BF16 GEMV of the same shape in the same runs (measured: probes:runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-1 and -2, sparkforge `227c106`) | not traced; the 4K step fell 1.43 ms (below) | not traced |
-| Flash Next `gemv_lm_head_draft` (only drafts read it) | NVFP4 weights, BF16 activations, 248,320 × 2,560 | 357.6 | 241 (92%), 1,485 µs (measured: probes:runs/2026-12-29-SHA-781-draft-head-bench, SHA-781 over sparkforge `b68af51`). Its bar, SGLang's Marlin kernel, would take 1,600 µs at this size (published rate, scaled) | 1.58 ms a launch, median of 75, overlap included (measured share, `cpu_shared: yes` from nsys: probes:runs/2026-12-30-SHA-1484-round-nsys) | – |
+| Flash Next `gemv_lm_head_draft` (only drafts read it; merged in PR #223, default for MTP in PR #241, also used by DFlash2) | NVFP4 weights, BF16 activations, 248,320 × 2,560 | 357.6 | 241 (92%), 1,485 µs (measured: probes:runs/2026-12-29-SHA-781-draft-head-bench, SHA-781 over sparkforge `b68af51`); shipped 2-tile-group form 240 (91%), 1,491 µs (measured: probes:runs/2026-12-29-SHA-884-head4-pr-bench). Its bar, SGLang's Marlin kernel, would take 1,600 µs at this size (published rate, scaled) | 1.58 ms a launch, median of 75, overlap included (measured share, `cpu_shared: yes` from nsys: probes:runs/2026-12-30-SHA-1484-round-nsys) | – |
 | Flash Next `gemv_gdn_in_proj` (fused q/k/v, z, a, b, conv1d epilogue) | MXFP8, 16,480 × 2,560 | 43.7 | 250 (95%) | 229 (87%) | 0.90 |
 | Flash Next `gemv_qsa_in_proj` (fused q, k, v, indexer) | MXFP8, 13,952 × 2,560 | 36.8 | 249 (95%) | 230 (88%) | 0.24 |
 | Flash Next `gemv_gdn_out_proj` | MXFP8, 2,560 × 6,144 | 16.2 | 235 (89%) | 208 (79%) | 0.58 |
@@ -56,6 +62,14 @@ rows and the router read 6–12% too fast, the other MXFP8 rows about 1–3%, an
 Llama 3.1 8B decodes end to end at 15.5 / 15.0 / 12.1 tok/s at 1K / 4K / 32K context against a planner ceiling of
 15.5 / 15.1 / 12.2 (measured: PR #26, `docs/kernels.md` Part 4). Inference (unverified): on a dense BF16 model the GEMVs
 already run at about the planner's 235 GB/s in the step.
+
+On Flash Next with default 12-bit storage (`--bf16-storage auto`, SHA-916), plain decode at 4K context measured
+31.47–31.78 ms per token (**31.5–31.8 tok/s**, mean 31.64) in six randomized pairs at `bde21be`, against 33.37–33.59 ms
+with `--bf16-storage checkpoint` (measured: probes:SHA-916-decode-byte-budget/bf12-default/README.md; merged in PR #157).
+In the 2027-01-02 final series at `28d236a` (SHA-914), plain decode at 128K context measured **30.53 tok/s** (1 clean run,
+`gpu_shared: no` and `cpu_shared: no`, against vLLM's MTP-off 27.42 tok/s, 1.11×; measured:
+probes:SHA-914-final-bench/results-28d236a.md). All 4K and 32K plain reruns in that series read `cpu_shared: yes` and
+are not cited here (probes:SHA-914-final-bench/README.md).
 
 ### External bars: FlashInfer 0.7.7 on this GB10
 
@@ -149,6 +163,13 @@ Caveats that apply to every row:
    of each gain moved to the predecessor (`moe_mixed_down` +1.08 ms, `gdn_recurrence` +0.60 ms of critical-path time)
    (measured: probes:SHA-948-pdl/README.md; PDL merged in PR #89, `a91d498`). A kernel made faster in
    isolation can leave the step unchanged (see "Tried").
+9. **Under PDL, waiting kernels must read step data with ordinary loads, not constant loads.** `const T* __restrict__`
+   parameters and `__ldg` emit `ld.global.nc` (`LDG…CONSTANT`), which returned wrong data on a waiting kernel
+   (`gemv_mtp_hc_up_m8`, 3 of 3 runs with `__restrict__` and PDL, bit-equal without either; measured:
+   probes:SHA-1433-mtp-prefill/logs/up-pdl-matrix-2.log, [../gb10.md](../gb10.md#measuring-on-gb10)). Since SHA-1466
+   (PR #244, `b5844d2`), every waiting kernel reads activations and other step-written buffers through plain pointers and
+   plain loads while keeping `__restrict__`, `__ldcs` and `__ldg` for weights, scales and 12-bit tables (code:
+   `tests/pdl_inputs.rs`; measured compiled code and 4K step check in "Tried").
 
 ## Tried, and what happened
 
@@ -156,10 +177,10 @@ Caveats that apply to every row:
 |---|---|---|---|
 | Each warp owns 4, 2 or 1 output rows (the most that still gives at least 4 CTAs per SM of work), activation staged once per CTA in shared memory, `__ldcs` weight loads | BF16 `GEMV` | 235–251 GB/s across days; the dense model decodes at the planner ceiling | measured: PR #1, PR #26; code: `src/codegen.rs` `GEMV`, `src/plan.rs` `plan_gemv` |
 | 1 row per warp against 2, 4 and 8 | MXFP8, 16,480 × 2,560 | 1 row per warp at least as fast, fewest registers | code: comment on `plan_gemv_mx8` in `src/plan.rs`, citing the PR #31 measurement |
-| One row split over 5 warps: 6 rows and 960 threads a CTA, 15 KB of weights, one 16-byte load per thread; the row's first warp adds the five sums in the one-warp order, so the output bits are the same | MXFP8 `gemv_gdn_in_proj` | **Faster alone, slower in the step; not built.** Alone 164.2–164.6 against 171.0–171.7 µs; between copies of its neighbours 2.4–3.6 µs a launch faster. In the real 4K step **0.135 ms slower** (95%: 0.117 to 0.153; 703 blocks of four tokens, the kernel switched at random between tokens; today against itself 0.008 ms). An earlier run with brief CPU sharing read 0.134 ms slower. Same output ids. Cause unverified, see open questions | measured: probes:SHA-974-gdn-in-proj-shape/README.md, probes:runs/2026-12-28-SHA-974-step-ab2 (quiet GPU and CPU by the runner's log, see its NOTE.md) |
+| One row split over 5 warps: 6 rows and 960 threads a CTA, 15 KB of weights, one 16-byte load per thread; the row's first warp adds the five sums in the one-warp order, so the output bits are the same | MXFP8 `gemv_gdn_in_proj` | **Faster alone, slower in the step; dropped (SHA-974, PR #211).** Alone 164.2–164.6 against 171.0–171.7 µs; between copies of its neighbours 2.4–3.6 µs a launch faster. In the real 4K step **0.135 ms slower** (95%: 0.117 to 0.153; 703 blocks of four tokens, the kernel switched at random between tokens; today against itself 0.008 ms). An earlier run with brief CPU sharing read 0.134 ms slower. Same output ids. Cause unverified, see open questions | measured: probes:SHA-974-gdn-in-proj-shape/README.md, probes:runs/2026-12-28-SHA-974-step-ab2 (quiet GPU and CPU by the runner's log, see its NOTE.md) |
 | 16, 24 or 32 warps a block, one row per warp (40 to 80 KB a CTA); also all 5 of a lane's loads issued before the math | same | Alone: 16 warps 1.0–2.1 µs faster, 24 and 32 warps 1.5–4.3 µs slower. Between its neighbours no shape saved more than 2.2 µs in a repeatable way, and the load order made no clear difference. Not tried in the step. CPU sharing was not recorded for these runs | measured: probes:SHA-974-gdn-in-proj-shape/README.md (`out1/`) |
 | Timing with all-zero scale bytes | MXFP8 `gemv_gdn_in_proj` | 262–263 GB/s, **invalid**: zero scales took a rare fast path. 246–248 GB/s with real scales | measured: PR #31 |
-| Weights expanded to BF16 and multiplied on `mma.sync m16n8k16` instead of CUDA cores, one kernel for 1 to 8 rows | MXFP8, the five Flash Next linears | M = 1 about level with the CUDA-core kernels in isolation (0.4–2.2% faster by median of three runs; `gdn_in_proj` was timed without its conv1d, so its 0.9% is not a like-for-like result). M = 1 re-timed 2026-12-31 against sparkforge `d6eb91f`: `gdn_out_proj` 64.6 → 64.3 µs, `gdn_in_proj` without conv1d 163.9 → 160.8, `qsa_in_proj` 139.0 → 143.0; not built, because its gain is at M = 8 (table in [gemv-m2-5.md](gemv-m2-5.md), "Tried") | measured: probes:SHA-1313-mxfp8-tc-gemv/README.md |
+| Weights expanded to BF16 and multiplied on `mma.sync m16n8k16` instead of CUDA cores, one kernel for 1 to 8 rows | MXFP8, the five Flash Next linears | M = 1 about level with the CUDA-core kernels in isolation (0.4–2.2% faster by median of three runs; `gdn_in_proj` was timed without its conv1d, so its 0.9% is not a like-for-like result). M = 1 re-timed 2026-12-31 against sparkforge `d6eb91f`: `gdn_out_proj` 64.6 → 64.3 µs, `gdn_in_proj` without conv1d 163.9 → 160.8, `qsa_in_proj` 139.0 → 143.0. Not built at that time (PR #263) because DFlash2 then defaulted to 5 drafts (M = 6), where the chained pass gain was within noise (0.15 ± 0.08 ms), whereas at M = 8 `gdn_out_proj` saved 1.10 ± 0.09 ms (48 launches) and `gdn_in_proj` with conv1d saved 0.38 ± 0.09 ms (table in [gemv-m2-5.md](gemv-m2-5.md), "Tried"). **Promoted to `Soon`** now that `--drafts auto` (SHA-1545, PR #265) is the default and verifies up to 7 drafts (M = 8) | measured: probes:SHA-1313-mxfp8-tc-gemv/README.md |
 | f64 chunk sums → f32 with f64 fallback → cold paths merged | MXFP8 small GEMVs | 187 → 150 → 170–171 → 183–185 GB/s (`gemv_shared_down`) | measured: PR #31 |
 | All loads of a 4-tile group issued before the math; scales as one word per lane plus shuffles | NVFP4 | 211–212 → 221–222 GB/s | measured: PR #20 |
 | One global scale per tile instead of 4 per lane | NVFP4 | 68 → 55 registers, 198 → 220–221 GB/s | measured: PR #20 |
@@ -168,11 +189,12 @@ Caveats that apply to every row:
 | PDL with weight prefetch before the wait (phase 2) | whole decode graph | −0.56 ms per token at 4K untraced, −0.92 ms traced | measured: probes:SHA-948-pdl/README.md |
 | One CTA per output row instead of a (41, 4) grid with a last-CTA merge | HC down (324 × 10,240 BF16) | isolated GEMV 247 vs 211 GB/s (`docs/kernels.md` Part 2), but the 4K step unchanged (33.39 vs 33.47 ms): its predecessors ran faster while its CTAs waited, and the window finished at the same time (probes:SHA-941-hc-down/README.md) | measured |
 | `__launch_bounds__(320, 3)` to fit 3 CTAs per SM | same one-row HC down | 64 registers, no spills; the early start was not restored and the step unchanged, refuting the occupancy explanation | measured: probes:SHA-941-hc-down/README.md, follow-up |
-
-| Lossless 12-bit rows: a sign-and-mantissa byte and a 4-bit exponent code against a per-row base per weight, escapes in a side table, each weight's BF16 bits rebuilt in registers in the BF16 GEMV's lane ownership and order (the format idea is DGPP's bf12, github.com/HawkBearPig/dgpp, Apache-2.0, read at `ebb753ab`; the layout is sparkforge's) | BF16 `lm_head`, 248,320 × 2,560 | Outputs bitwise equal to the BF16 GEMV. Isolated 3,892–3,902 µs against 5,142–5,147 µs (ratio 0.757–0.758 for 0.752 of the bytes). 4K step 32.00–32.11 ms against 33.37–33.56 ms: every one of six randomized pairs faster by 1.37–1.50 ms, same 256 output ids in all 12 runs | measured: probes:runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-1, probes:runs/2026-12-20-SHA-916-bf12-b1-4096 to c6-4096 with probes:SHA-916-decode-byte-budget/bf12-step/order-bf12.json; code: `src/codegen.rs` `GEMV_BF12`, `src/bf12.rs` |
-| In that kernel, two steps of loads in flight per lane (8 loads with 4 rows per warp) instead of four (12 loads) | same | Fewer registers (64 against 80) but slower in 4 of 4 alternating `verify` runs (3,989–4,053 against 3,884–3,953 µs); a standalone probe without the L2 prefetch and PDL entry could not tell them apart | measured: probes:SHA-916-decode-byte-budget/README.md §6 |
-| In that kernel, each row's escape range read from the row table only when a lane meets an escape, instead of held in registers | same | 80 registers in place of 90 (3 CTAs per SM in place of 2 by the register budget), same time (3,850–3,905 against 3,890–3,961 µs, with one disturbed run) | measured: probes:SHA-916-decode-byte-budget/README.md §6 |
-| One K tile per load group instead of four, so 6 blocks fit on an SM instead of 5 (40 registers instead of 48) | NVFP4 `gemv_lm_head_draft`, 248,320 × 2,560 | Adopted, then replaced by groups of two, which take the same time at one row (1,420 against 1,425 µs, four 1,480, alternating launches: probes:SHA-781-draft-head/pair-2026-12-29.txt) and suit every width. In a prototype 1,479 → 1,427 µs. In `verify`, two separate runs: 1,602 µs with groups of four, 1,485 with one; unchanged kernels moved up to 3% between those runs | measured: probes:SHA-781-draft-head/shapes-2026-12-29.txt; probes:runs/2026-12-29-SHA-781-head4-existing-kernels-bench and `…-draft-head-bench` |
+| Waiting kernels read step data through plain pointers and ordinary loads (no `const T* __restrict__` or `__ldg` on step-written buffers; SHA-1466) | all PDL-waiting decode kernels | **Merged for correctness (PR #244, `b5844d2`).** Constant loads in waiting kernels fell from 2,260 to 1,587 across 146 kernels (widths 2–8), leaving weights, scales and 12-bit tables. 4K decode step: +0.030 ms per step on average across 5 clean randomized pairs (a 6th pair had `cpu_shared: yes` on its base run and is excluded; inconclusive, neither proving nor ruling out a small slowdown); `moe layer` +0.78 µs (−0.21 to +1.77) and `moe layer pdl` +1.81 µs (−0.35 to +3.97) over 40 processes | measured: probes:SHA-1466-pdl-step-inputs/README.md; code: `tests/pdl_inputs.rs` |
+| Lossless 12-bit rows: a sign-and-mantissa byte and a 4-bit exponent code against a per-row base per weight, escapes in a side table, each weight's BF16 bits rebuilt in registers in the BF16 GEMV's lane ownership and order (the format idea is DGPP's bf12, github.com/HawkBearPig/dgpp, Apache-2.0, read at `ebb753ab`; the layout is sparkforge's) | BF16 `lm_head`, 248,320 × 2,560 | **Adopted; default (`--bf16-storage auto`) with 12-bit HC down (SHA-916, PRs #151, #153, #157).** Outputs bitwise equal to the BF16 GEMV. Isolated 3,892–3,902 µs against 5,142–5,147 µs (ratio 0.757–0.758 for 0.752 of the bytes). 4K step 32.00–32.11 ms against 33.37–33.56 ms: every one of six randomized pairs faster by 1.37–1.50 ms, same 256 output ids in all 12 runs. Combined with 12-bit HC down under default `auto` at `bde21be`: 31.47–31.78 ms against 33.37–33.59 ms (`checkpoint`), mean 1.86 ms faster over six pairs (p = 1/64), same 256 output ids | measured: probes:runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-1, probes:runs/2026-12-20-SHA-916-bf12-b1-4096 to c6-4096 with probes:SHA-916-decode-byte-budget/bf12-step/order-bf12.json, probes:SHA-916-decode-byte-budget/bf12-default/README.md; code: `src/codegen.rs` `GEMV_BF12`, `src/bf12.rs` |
+| Lossless 12-bit rows for `gemv_hc_up` (`spread` and `grouped` forms; SHA-1426) | BF16 `gemv_hc_up`, 10,240 × 320 | **Slower in all 45 PDL-chained rounds on real weights (0 of 45 faster); dropped (PR #216).** Mixer M = 1 lost 3.4–4.9 µs (`spread`) and up alone took 28.0–28.5 (`spread`) / 32.2–33.1 (`grouped`) against 25.1–25.2 µs BF16; details in [hyperconnection.md](hyperconnection.md) | measured: probes:SHA-1426-hc-up-bf12/README.md (`out2/`) |
+| In `GEMV_BF12`, two steps of loads in flight per lane (8 loads with 4 rows per warp) instead of four (12 loads) | BF16 `lm_head` (12-bit) | Fewer registers (64 against 80) but slower in 4 of 4 alternating `verify` runs (3,989–4,053 against 3,884–3,953 µs); a standalone probe without the L2 prefetch and PDL entry could not tell them apart | measured: probes:SHA-916-decode-byte-budget/README.md §6 |
+| In `GEMV_BF12`, each row's escape range read from the row table only when a lane meets an escape, instead of held in registers | same | 80 registers in place of 90 (3 CTAs per SM in place of 2 by the register budget), same time (3,850–3,905 against 3,890–3,961 µs, with one disturbed run) | measured: probes:SHA-916-decode-byte-budget/README.md §6 |
+| One K tile per load group instead of four, so 6 blocks fit on an SM instead of 5 (40 registers instead of 48) | NVFP4 `gemv_lm_head_draft`, 248,320 × 2,560 | Adopted (SHA-781, PR #223), then replaced by groups of two (SHA-884), which take the same time at one row (1,420 against 1,425 µs, four 1,480, alternating launches: probes:SHA-781-draft-head/pair-2026-12-29.txt; `verify` 1,491 µs / 240 GB/s in probes:runs/2026-12-29-SHA-884-head4-pr-bench) and suit every width. In a prototype 1,479 → 1,427 µs. In `verify`, two separate runs: 1,602 µs with groups of four, 1,485 with one; unchanged kernels moved up to 3% between those runs | measured: probes:SHA-781-draft-head/shapes-2026-12-29.txt; probes:runs/2026-12-29-SHA-781-head4-existing-kernels-bench and `…-draft-head-bench` |
 | K split in 2 or 4, 512- or 1,024-thread blocks, each row tile's K tiles stored together | same, prototype | no gain over the spread at one row; 1,024 threads match at one row and are 4 to 13 times slower at 4 and 7 in most forms | measured: probes:SHA-781-draft-head/shapes-2026-12-29.txt |
 | The block scale searched among 8 E4M3 values for the least squared error, instead of taken from the block's largest value | the 4-bit `lm_head`'s contents | Adopted: same bytes and kernel. On 88 recorded DFlash2 drafts, 73 stay the same instead of 70 (an 8-bit head: 84), score error 0.197 instead of 0.217. The rows come from random target states, so read the shares as lower bounds | measured on the CPU: probes:SHA-781-draft-head/README.md |
 
@@ -190,9 +212,9 @@ copy.
 | Launch with no cluster dimensions: a `cluster=[1,1,1]` launch went through the cluster work distributor, whose co-residency cap defeated occupancy tactics on SM12x | same PR #4038 | On SM12x by its authors | sparkforge launches with cudarc `LaunchConfig` (grid, block, shared memory) and no cluster attribute (code: `src/verify.rs` `cfg`, `src/engine/graph.rs`); check any future CuTe or cluster launch for this |
 | BF16 skinny GEMM for M = 1..4 with M fully unrolled and per-shape plans (`block_size`, `outputs_per_block`, `k_unroll`, `vector_width`) chosen by measurement for `(12, 1)` only | vLLM PR #62956 (`SM121_SKINNY_GEMM_PLANS`), Apache-2.0, merged 2026-10-31 | On GB10 by its authors, CUDA graph, weights rotated out of L2: 238–283 GB/s at M = 1 against cuBLAS gemv's 162–176; 1.04–1.36× faster than cuBLAS at M = 2 and 4 | 283 GB/s is above the 262.6 GB/s probe peak: either a byte count that differs from ours, residual L2 reuse, or an access pattern the probe missed. Decision experiment: run their best plan's shape through `bwprobe`-style byte accounting on spark-5 |
 | CUDA-core W4A16 GEMV, one warp per output row, 16, 28 or 32 warps per CTA (512–1,024 threads), one block scale per 16-element partial dot product | TensorRT-LLM PR #18739, Apache-2.0, open since 2026-09-04 | On GB10 by its authors: 1.32× over Marlin at 4096 → 2688 | Large CTAs agree with the probe's 1,024-thread finding (see "What the measurements say", item 3), but SHA-974's large block lost in the step ("Tried") |
-| `prefetch.global.L2` of the next weights inside the GEMV, enabled only on GB10 | llama.cpp PR #26705 (`mmvq.cu`), MIT, merged 2026-09-07 | On GB10 by its authors: +4.81% median decode; slower on RTX 4090 and 5090. Their ncu shows `long_scoreboard` 1.5–2.3× higher on Spark than on the 5090 | sparkforge's L2 prefetch exists only before the PDL wait (SHA-948 branch). An in-loop prefetch of the CTA's own later rows is untried: one-line change in `GEMV`, measured in the graph |
-| Few-row GEMM for 2–24 activation columns: each weight read once, decoded into int8 MMA fragments, per-warp `cp.async` ring, weights prefetched to L2 first on Spark | llama.cpp PRs #31533 (merged 2026-11-12) and #32610 (NVFP4, merged 2026-12-02), MIT | On GB10 by its authors: the MMA few-row path only wins from 9 tokens for NVFP4 (from 8 with 4-bit activations); below that the vector kernel is as fast. Verify passes 1.13× faster at 12–24 tokens | Evidence on the open M = 2..5 question below: on GB10, tensor cores did not pay below about 8 rows in their kernel |
-| Gathered-row W4A16 GEMV for a sparse draft `lm_head`: a half-warp per picked row, tokens the fastest grid axis so shared rows hit L2 | FlashInfer PR #9780, Apache-2.0, merged 2026-11-20 | On GB10 by its authors: 217 GB/s at M = 1 against 234 GB/s for a read-only reduction on the same GPU. Bench method: the PR does not say which run gave 217 GB/s. Its latency table uses CUDA graphs with inputs rotated to avoid L2 reuse (no flush); its `benchmarks/bench_gemv_bf16_fp4_gather.py` table, "L2 flushed per iteration", reads 209 GB/s at M = 1, and the FlashInfer build is not stated. Not flagged as a write-flush number: the PR merged 2026-11-20, a week after #9374, but the author's build is unknown | Relevant when MTP drafting uses a sparse `lm_head` (SHA-979 and later) |
+| `prefetch.global.L2` of the next weights inside the GEMV, enabled only on GB10 | llama.cpp PR #26705 (`mmvq.cu`), MIT, merged 2026-09-07 | On GB10 by its authors: +4.81% median decode; slower on RTX 4090 and 5090. Their ncu shows `long_scoreboard` 1.5–2.3× higher on Spark than on the 5090 | sparkforge's L2 prefetch exists only before the PDL wait (merged in PR #89, SHA-948). An in-loop prefetch of the CTA's own later rows is untried: one-line change in `GEMV`, measured in the graph |
+| Few-row GEMM for 2–24 activation columns: each weight read once, decoded into int8 MMA fragments, per-warp `cp.async` ring, weights prefetched to L2 first on Spark | llama.cpp PRs #31533 (merged 2026-11-12) and #32610 (NVFP4, merged 2026-12-02), MIT | On GB10 by its authors: the MMA few-row path only wins from 9 tokens for NVFP4 (from 8 with 4-bit activations); below that the vector kernel is as fast. Verify passes 1.13× faster at 12–24 tokens | Agrees with sparkforge's own GB10 measurements in SHA-979 and SHA-1313: tensor cores did not pay at M = 5–6 and won at M = 8 (see "Open questions") |
+| Gathered-row W4A16 GEMV for a sparse draft `lm_head`: a half-warp per picked row, tokens the fastest grid axis so shared rows hit L2 | FlashInfer PR #9780, Apache-2.0, merged 2026-11-20 | On GB10 by its authors: 217 GB/s at M = 1 against 234 GB/s for a read-only reduction on the same GPU. Bench method: the PR does not say which run gave 217 GB/s. Its latency table uses CUDA graphs with inputs rotated to avoid L2 reuse (no flush); its `benchmarks/bench_gemv_bf16_fp4_gather.py` table, "L2 flushed per iteration", reads 209 GB/s at M = 1, and the FlashInfer build is not stated. Not flagged as a write-flush number: the PR merged 2026-11-20, a week after #9374, but the author's build is unknown | MTP and DFlash2 now use a dense 4-bit `lm_head` copy (`--draft-head`, PRs #223 and #241); relevant if a future sparse/truncated draft head is tried |
 | One loader warp streams pre-packed weights into a shared-memory ring with `cp.async.bulk` and an `mbarrier`; the other warps run `mma.sync` with the weights as the 16-row operand, for 1–16 token rows | basetenlabs/deepseek-ultrafast `76766a9`, Elastic License 2.0 (ideas only, copy no code), studied 2026-11-20 (SHA-756 comment) | Datacenter Blackwell; tuned for 228 KB shared memory and about 300 CTAs | The bulk copy and the FP4 conversion were probed and work on GB10; speed was not measured. Whether a bulk-copy ring beats register loads at M = 2..5 |
 | A TLX warp-specialized GEMV: one producer warp streams weight tiles into shared memory with TMA and an mbarrier, and consumer warps reduce them | Meta's TLX (`facebookexperimental/triton` `third_party/tlx`, MIT, announced 2026-11-10) | Datacenter Blackwell and Hopper only, by its authors. On GB10 (SHA-1007), TLX's TMA, mbarrier and warp-specialization code runs correctly, but its matrix multiply does not build. A warp-specialized kernel reported 255 registers per thread; at its 256-thread CTA that leaves room for one CTA per SM (unverified, and only for that CTA size: [../gb10.md](../gb10.md#triton-and-tlx-on-gb10)) | Speed was not measured. The one TMA measurement on GB10 is narrower: a per-row gather, 32 lanes copying 32 different rows, lost to register prefetch ([../gb10.md](../gb10.md#what-gb10-does-not-have)). A 2D TMA tile is untried, whether contiguous or strided (for example 16 rows of 128 B at a 256 B row stride, one copy), so no tile layout is preferred yet (unverified either way). Decision experiment on spark-5: a TLX TMA-producer GEMV on `gemv_gdn_in_proj`'s shape with contiguous tiles and with strided 2D tiles, each against `GEMV_MX8`'s register loads |
 | Two weight stages held in registers, each loaded with 16-byte non-coherent loads and refilled as soon as it has been summed, instead of a `cp.async` shared-memory ring | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/nvfp4_experts.cu` (`#if __CUDA_ARCH__ == 1210`), commit `5c592f40f`, 2026-11-19 | On GB10 by its authors: the shared-memory ring halved resident blocks on sm_121 and cost 1.8% end to end; the register ring was level with their main. Their EXL3 path reports +3.3% from 16-byte loads issued a step ahead (2026-11-18 study) | Our GEMVs load 16 bytes at a time and rely on unrolling for loads in flight; `gemv_gdn_in_proj` makes five such loads per lane per row (code: `GEMV`, `GEMV_MX8`), four before the math and then one (probes:SHA-974-gdn-in-proj-shape/README.md, "Variants"). SHA-974's split made one load per thread, a different design. An explicit two-stage register double buffer is untried; test it on `gemv_gdn_in_proj` in the real step |
@@ -212,15 +234,15 @@ dates), read from the pull requests that day:
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
-| A draft-only NVFP4 copy of the target's `lm_head`, quantized at load, weight-only on the W4A16 kernel; the target still checks with its own head | vLLM PR #59973, Apache-2.0, merged 2026-10-15; PR #67236 makes it the default for MTP on GB10, open since 2026-11-12 | On GB10 by its authors, Flash Next with MTP at 3 drafts: 39.4 → 46.5 tok/s (#59973); 39.76 → 45.90 tok/s with 2.668 → 2.636 tokens accepted per pass (#67236, 409 requests) | The same copy is sparkforge's `--draft-head`. Its gain in our MTP round and its effect on accepted tokens still need the engine |
-| The same copy for DFlash2 | vLLM PR #71743, Apache-2.0, open since 2026-12-04 (Jetson Thor); SGLang PR #56441, Apache-2.0, open since 2026-12-08 (GB10) | Thor, Qwen3.8-27B: +5.5% with 3.85 → 3.83 accepted, and nothing from FP8. GB10, Qwen4-35B-A3B: 4.276 → 4.252 accepted | Whether DFlash2's selector, which picks among the head's 16 best tokens, keeps its accepted tokens on Flash Next. No published number for this model |
+| A draft-only NVFP4 copy of the target's `lm_head`, quantized at load, weight-only on the W4A16 kernel; the target still checks with its own head | vLLM PR #59973, Apache-2.0, merged 2026-10-15; PR #67236 makes it the default for MTP on GB10, open since 2026-11-12 | On GB10 by its authors, Flash Next with MTP at 3 drafts: 39.4 → 46.5 tok/s (#59973); 39.76 → 45.90 tok/s with 2.668 → 2.636 tokens accepted per pass (#67236, 409 requests) | Merged and measured in sparkforge as `--mtp-draft-head` (default on, SHA-1484, PR #241): on the 8 fleet A/B prompts at `55547ff`, `--mtp 4` went from 42.59 to 49.52 tok/s (75.3 → 64.6 ms a round) with 3.004 vs 3.010 tokens a round and identical greedy output ids (measured: probes:SHA-1484-mtp-draft-head, `docs/performance.md` §1) |
+| The same copy for DFlash2 | vLLM PR #71743, Apache-2.0, open since 2026-12-04 (Jetson Thor); SGLang PR #56441, Apache-2.0, open since 2026-12-08 (GB10) | Thor, Qwen3.8-27B: +5.5% with 3.85 → 3.83 accepted, and nothing from FP8. GB10, Qwen4-35B-A3B: 4.276 → 4.252 accepted | Merged and measured in sparkforge (`generate --drafter`, SHA-884): at 7 drafts on the 8 fleet A/B prompts, the 4-bit head took 878 rounds against 869 with the full head (~1% more) at 65.3 against 67.8 ms a round, netting 61.6 against 60.2 tok/s with identical greedy output ids (measured: probes:SHA-884-generate/logs, `docs/performance.md` §1) |
 | Marlin W4A16 at the head's shape | SGLang PR #56441 | On GB10 by its authors, CUDA graph, 248,320 × 2,048 (286 MB): 1.275 ms at M = 1 (224 GB/s), 1.301 ms at M = 8; the BF16 head 5.815 and 4.400 ms | The bar for `gemv_lm_head_draft`: at 248,320 × 2,560 (357.6 MB) the same rate is 1.60 ms |
 
 Looked up 2026-12-18 for smaller storage of BF16 decode weights (SHA-916), read from the sources that day:
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
-| FP8 (MXFP8-style) `lm_head` in place of BF16 | DGPP's "FP8 dense" rows (github.com/HawkBearPig/dgpp, Apache-2.0); a community TensorFold recipe for Qwen4-35B reporting 99.23% greedy agreement with an MXFP8 head | Half the head's bytes; lossy | Whether an MXFP8 `lm_head` passes sparkforge's correctness gate on Flash Next. It needs the gate first, and a requantized checkpoint or a load-time quantizer; unverified here |
+| FP8 (MXFP8-style) `lm_head` in place of BF16 | DGPP's "FP8 dense" rows (github.com/HawkBearPig/dgpp, Apache-2.0); a community TensorFold recipe for Qwen4-35B reporting 99.23% greedy agreement with an MXFP8 head | Half the head's bytes; lossy | Tracked as **SHA-976 (`Soon`)**: whether lossy MXFP8 storage for BF16 decode weights passes `sparkforge gate` on Flash Next. The gate (PR #133) and Flash Next golden checks against Hugging Face (SHA-1225, PRs #239, #243) are now merged; still needs a load-time quantizer or requantized checkpoint and a gate run (unverified here) |
 | PRQ: weights regenerated from a per-block seed, 1–3 bits a weight | FlashInfer PRs #10554 and #10683, Apache-2.0 | By its authors, on datacenter GPUs | Nothing for this checkpoint: it needs a PRQ-trained model. Listed so it is not looked up again |
 
 ## Open questions
@@ -228,17 +250,30 @@ Looked up 2026-12-18 for smaller storage of BF16 decode weights (SHA-916), read 
 - **Do the other BF16 decode matrices keep the 12-bit gain?** The HyperConnection mixers (1,283 MB per token), routers
   (126 MB) and PLE projections (66 MB) fit the 12-bit form on Flash Next `6909a5be` (0 raw rows, at most 29 escapes
   in a row; measured: probes:SHA-916-decode-byte-budget/README.md §4), which would take about 360 MB more off the
-  step. They run in other kernels (one CTA per row at K = 10,240, rows of K = 320, the fused router), none timed
-  with 12-bit rows (unverified), and a faster isolated HyperConnection kernel once left the step unchanged
-  (SHA-941). Decision experiment: a 12-bit `gemv_hc_down_inject` judged by a paired 4K step series.
-  **Answered for the HyperConnection down linears, 2026-12-21: yes.** `HC_DOWN_BF12` (sparkforge `8ebe170`) is
-  bitwise equal to the BF16 down kernel and took the 4K step from 32.00–32.13 to 31.44–31.67 ms, every one of six
-  randomized pairs faster (mean 0.499 ms, p = 1/64) (measured: probes:SHA-916-decode-byte-budget/bf12-hcdown/README.md;
-  details in [hyperconnection.md](hyperconnection.md), "Tried"). The up linear is slower in 12 bits in the two
-  forms tried (SHA-1426, same page). Still open for the routers and PLE.
+  step.
+  - **Answered for HyperConnection down, 2026-12-21: yes (merged, default since 2026-12-22, SHA-916 PRs #153, #157).**
+    `HC_DOWN_BF12` (sparkforge `8ebe170`) is bitwise equal to the BF16 down kernel and took the 4K step from
+    32.00–32.13 to 31.44–31.67 ms, every one of six randomized pairs faster (mean 0.499 ms, p = 1/64) (measured:
+    probes:SHA-916-decode-byte-budget/bf12-hcdown/README.md; details in [hyperconnection.md](hyperconnection.md), "Tried").
+    Under the default `--bf16-storage auto` (`bde21be`), `lm_head` and HC down together cut the 4K step by 1.86 ms mean
+    across six pairs (31.47–31.78 vs 33.37–33.59 ms; measured: probes:SHA-916-decode-byte-budget/bf12-default/README.md).
+  - **Answered for HyperConnection up, 2026-12-28: no in the two forms tried (dropped, SHA-1426, PR #216).** Both
+    `spread` and `grouped` were slower in all 45 PDL-chained rounds on real weights (−3.4 to −4.9 µs per mixer for
+    `spread`; measured: probes:SHA-1426-hc-up-bf12/README.md `out2/`, details in [hyperconnection.md](hyperconnection.md)).
+  - **Still open for the routers (126 MB) and PLE (66 MB)** (unverified; not timed in 12 bits). Lossy MXFP8 storage for
+    BF16 weights (**SHA-976**, `Soon`, below) is a larger byte lever on `lm_head` and the HC matrices.
+
+- **Can lossy MXFP8 storage cut BF16 decode weight bytes further? (Open, SHA-976, `Soon`.)** With lossless 12-bit
+  storage merged for `lm_head` and HC down (SHA-916) and dropped for HC up (SHA-1426), halving BF16 weights to MXFP8
+  would cut `lm_head` from 955.5 MB (12-bit) to about 656 MB and the HC mixers from 1,123 MB (12-bit down + BF16 up) to
+  about 662 MB (unverified arithmetic; see [hyperconnection.md](hyperconnection.md), "Open questions"). The correctness
+  prerequisite is now in place: `sparkforge gate` (SHA-773, PR #133) and Flash Next's decode golden checks against
+  Hugging Face (SHA-1225, PRs #239, #243) are merged. Decision experiment (SHA-976): quantize the candidate BF16
+  matrices to MXFP8, require a `sparkforge gate` PASS on both Flash Next prompt sets before building kernels, then judge
+  the step gain in randomized 4K pairs.
 
 - **Does the probe's best shape carry over to a GEMV?** **Answered 2026-12-28 for the nearest shape that holds whole rows, not for the
-  exact one: alone yes, in the step no** (SHA-974, "Tried"). At K = 2,560 a row is five 16-byte loads for each of 32 lanes, so
+  exact one: alone yes, in the step no (dropped, SHA-974, PR #211; "Tried").** At K = 2,560 a row is five 16-byte loads for each of 32 lanes, so
   1,024 threads with one load each would hold 6.4 rows; 6 rows make 960 threads and 15 KB (arithmetic from the code). That
   block took `gemv_gdn_in_proj` from 253 to 265 GB/s back to back and made the decode step 0.13 ms slower. The exact 1,024-thread, 16 KB block is untried as a GEMV: it would have to split a row between blocks. Two other
   questions remain, both unverified:
@@ -266,20 +301,22 @@ Looked up 2026-12-18 for smaller storage of BF16 decode weights (SHA-916), read 
   next step is to capture b12x's kernel for this shape under Nsight Compute (tile, CTAs per SM, registers, memory
   instructions) before looking at `shared_down`. If the two methods disagree, or a repeat moves r across 0.95 or 1.05,
   the method matters and the question stays open until the repeats agree.
-- **Is the N = 2,560 gap the wave tail?** Decision experiment (SHA-943): pick split-K and rows per CTA so the grid is a
+- **Is the N = 2,560 gap the wave tail? (Open, SHA-943.)** Decision experiment (SHA-943): pick split-K and rows per CTA so the grid is a
   whole number of waves (48 SMs × resident CTAs), or persistent CTAs, and measure the grid change before PDL.
-- **Why do `verify --bench`, a cold Nsight Compute launch and the graph disagree?** `gemv_qsa_in_proj` reads 147.8 µs
+- **Why do `verify --bench`, a cold Nsight Compute launch and the graph disagree? (Open, SHA-943.)** `gemv_qsa_in_proj` reads 147.8 µs
   in the bench, 160 µs per launch in the graph and 192 µs in Nsight Compute's first launch (measured: baseline run,
   budget, ncu summary). Owned by SHA-943.
-- **At what M does a verify GEMV stop being bandwidth-bound?** Unverified estimate: at M = 1 the GEMVs issue on 10–18%
-  of cycles, so if dequantisation is shared across rows and each extra row adds only its multiply-adds and its
-  reduction, M = 5 should still be bandwidth-bound on CUDA cores. The claim that swap-AB `mma.sync` beats CUDA-core FMA
-  at M ≥ 2 has no GB10 measurement behind it (it came from SHA-753's text), and the nearest published GB10 data points
-  the other way: llama.cpp's tensor-core few-row kernel only beats its vector kernel on Spark from 9 tokens (published:
-  PR #32610, 2026-12-02; not yet tried on GB10 in sparkforge), and vLLM's CUDA-core skinny GEMM is 1.04–1.36× faster
-  than cuBLAS at M = 2 and 4 (published: PR #62956, 2026-10-31). Decision experiment (SHA-979): time M = 1..8
-  variants of one MXFP8 and one BF16 GEMV with `verify --bench`, CUDA-core and `mma.sync` versions, and record the M
-  where GB/s falls more than 5% below M = 1.
+- **At what M does a verify GEMV stop being bandwidth-bound, and when do tensor cores win?** **Answered on GB10 (SHA-979,
+  SHA-1432, SHA-1313; full tables in [gemv-m2-5.md](gemv-m2-5.md)).** On CUDA cores, BF16 `lm_head` holds its M = 1 rate
+  to M = 8 (100–104% under BF16 and 12-bit storage; measured: probes:runs/2026-12-24-SHA-979-widths-merged-auto), and
+  after SHA-1432 (PR #235) the MXFP8 projections hold 89–98% of their M = 1 rate at M = 8 (measured:
+  probes:SHA-1432-verify-width/results/spark-5-2026-12-29/). Against those CUDA-core kernels in a 48-layer chained pass
+  (SHA-1313, stage 3), BF16 tensor cores (`mma.sync m16n8k16`) saved nothing above noise at M = 5–6 (`gdn_out_proj`
+  0.15 ± 0.08 ms at M = 6), matching llama.cpp's published GB10 crossover near 8–9 rows, and won at M = 8 (`gdn_out_proj`
+  1.10 ± 0.09 ms, `gdn_in_proj` with conv1d 0.38 ± 0.09 ms over 48 launches; measured:
+  probes:SHA-1313-mxfp8-tc-gemv/README.md). **Still open (SHA-1313, promoted to `Soon`):** now that `--drafts auto`
+  (SHA-1545, PR #265) is the default and verifies up to 7 drafts (M = 8) on high-confidence rounds, measure the share of
+  rounds at M = 7–8 and time M = 1 and M = 7 in the chained pass before deciding whether to adopt the tensor-core kernel.
 - **How much of each kernel's graph time is its neighbours'?** Rank by overlap windows, not single kernels
   (probes:SHA-977-window-ranking/README.md): the windowed view showed the HC down change at under 18 µs per step where
   the single-kernel view showed +1,083 µs.
@@ -291,9 +328,10 @@ Looked up 2026-12-18 for smaller storage of BF16 decode weights (SHA-916), read 
    and quantised formats must time real scale bytes.
 2. Read a same-session reference (the Llama `gemv_lm_head`) before comparing with an older number.
 3. Save the run with `tools/save-run.sh <ticket> <label> -- verify <config> --bench` from a sparkforge checkout synced
-   by `tools/spark-sync.sh`, and cite the run directory.
+   by `tools/spark-sync.sh`, and cite only runs whose `env.txt` records `gpu_shared: no` and `cpu_shared: no`.
 4. Confirm in the decode graph: `PROFILE=nsys` on a `generate` run, then `byte_budget.py` (per kernel) and
-   `window_rank.py` (per overlap window) from sparkforge-probes. A full-model run stops the spark-5 Flash Next lane
-   (`:8112`); ask the user before every stop.
+   `window_rank.py` (per overlap window) from sparkforge-probes; for step comparisons of two kernels with identical
+   output bits, interleave four captured graphs inside one run as in SHA-974 ([../README.md](../README.md), "Reading
+   the numbers"). A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
 5. For stalls and bytes, Nsight Compute on `verify`'s launch of the kernel, as root (see
    [../gb10.md](../gb10.md#measuring-on-gb10)).

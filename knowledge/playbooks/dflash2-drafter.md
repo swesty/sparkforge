@@ -5,15 +5,14 @@ Author: swesty
 
 # Playbook: DFlash2 block drafter (Flash Next)
 
-Last checked: 2026-12-31 (sparkforge `ba47f7f` and `21ee622`, for "In `generate`"; `8804dac` for the draft scores; `5227b5e`, 2027-01-01, for the count chosen every round; the kernels at `7fc8566` plus SHA-1483's guards; published work looked
-up 2026-12-28, from 2025-01-01). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
+Last checked: 2027-01-02 (no new search of published work). Updated to sparkforge `HEAD` (`7b36968`) with the SHA-914 final end-to-end numbers at `28d236a` (2027-01-02) and SHA-1545 (PR #265, merged at `fe97d17`, review follow-ups in SHA-1613). Historical "In `generate`" rows are from `ba47f7f`, `21ee622`, `8804dac` and `5227b5e`; the drafter kernels are from `7fc8566` plus SHA-1483's guards and SHA-1545's selector confidence output; published work looked up 2026-12-28, from 2025-01-01. Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
 
 **Scope:** the kernels that turn the target's hidden states and one token into a block of drafts, for
 `incoai/Qwen3.8-Flash-Next-DFlash2` (`dflash_*` and `gemm_dflash_*`). The drafter has five layers and reads the target
 after layers 5, 15, 25, 35 and 45. A block of 1 + k rows (2 to 8) runs once per round and gives k drafts. The block's
 rows see each other in both directions, so this is not a causal decode step. `generate --drafter`
-runs it (SHA-884). The verify pass that follows it is in [gemv-m2-5.md](gemv-m2-5.md).
+runs it (SHA-884), choosing 2, 4, 6 or 7 drafts each round from selector confidence by default (`--drafts auto`, SHA-1545, PR #265; code: `src/speculation.rs`). The verify pass that follows it is in [gemv-m2-5.md](gemv-m2-5.md).
 
 ## The limit
 
@@ -60,7 +59,52 @@ The prompt's last 2,048 positions go through `gemm_dflash_fc` (2.23 ms), `gemm_d
 rotary and append kernels (0.46 ms), 4.3 ms summed over kernels timed alone (measured, same runs). Their five taps take
 0.22 ms each before that, and 4 µs each for a round's rows.
 
+After SHA-1545 (PR #265) added per-draft confidence writes to `dflash_select`, `verify --drafter --bench` read 5.91 ms
+at 5 rows and 6.22 ms at 8 rows (with `dflash_select` at 10.2 and 14.5 µs), within the ~0.1 ms run-to-run spread
+(measured: probes:runs/2026-12-31-SHA-1545-drafter-bench, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`).
+
 ## In `generate`
+
+### Final end-to-end numbers (SHA-914, 2027-01-02)
+
+Measured on spark-5 at sparkforge `28d236a` (`--drafter`, `--drafts auto` default, 8-row blocks, 4-bit draft head,
+resident PLE table in GPU memory, greedy, checkpoint page cache dropped before each process; every cited sparkforge run
+reads `gpu_shared: no` and `cpu_shared: no`; measured: probes:SHA-914-final-bench/results-28d236a.md,
+probes:SHA-914-final-bench/README.md, probes:runs/2027-01-02-SHA-914-final-*). vLLM is timed over HTTP (7 drafts, fp8 KV
+cache, cold `cache_salt`) and sparkforge in process.
+
+- **8 fleet A/B prompts (384 tokens):** **70.02 tok/s** mean across all 8 of 8 prompts (range 46.5 to 94.5 tok/s),
+  **3.462 tokens a round** (acceptance by position 0.779 / 0.559 / 0.653 / 0.508 / 0.702 / 0.575 / 0.654; positions 3 to
+  7 are verified only on rounds where `--drafts auto` picks a higher count), against vLLM's **60.91 tok/s** (7 drafts,
+  3.598 tokens a round, 2026-12-18; **1.15×**).
+- **6 real 4K and 16K tasks (384 tokens):** **68.94 tok/s** mean against vLLM's **60.82 tok/s** (2027-01-01), **1.13×**
+  overall and ahead on every task by **1.05× to 1.37×**:
+
+| task, 384 tokens | sparkforge, tok/s | vLLM, median (range) | ratio | tokens a round (sf, vLLM) | ms a round (sf, vLLM) |
+|---|---|---|---|---|---|
+| code, 4K | 72.6 | 57.1 (55.1 to 63.9) | 1.27× | 4.352, 4.112 | 60.0, 70.4 |
+| arithmetic, 4K | 97.3 | 91.6 (87.8 to 93.0) | 1.06× | 6.279, 6.634 | 64.5, 72.1 |
+| prose, 4K | 44.0 | 36.6 (35.8 to 37.9) | 1.20× | 2.253, 2.577 | 51.2, 69.9 |
+| code, 16K | 56.8 | 53.7 (49.3 to 61.1) | 1.06× | 3.114, 3.801 | 54.9, 70.5 |
+| arithmetic, 16K | 95.2 | 91.1 (86.4 to 96.3) | 1.05× | 6.177, 6.662 | 64.9, 72.5 |
+| prose, 16K | 47.8 | 34.9 (33.6 to 39.4) | 1.37× | 2.471, 2.528 | 51.6, 70.3 |
+| **mean of the six** | **68.94** | **60.82** | **1.13×** | | |
+
+  Rounds are 10 to 27% shorter than vLLM's (51.2 to 64.9 ms against 69.9 to 72.5), mostly because `--drafts auto`
+  verifies 2, 4, 6 or 7 drafts where vLLM always verifies 7; at the same 7 drafts sparkforge's round averaged 67.9 ms
+  against vLLM's 70.9 ms (about 4% shorter, at `5227b5e`; measured: probes:SHA-914-final-bench/README.md).
+- **Cold time to first token (`--drafter`, resident PLE table in GPU memory):** **0.85 / 2.52 / 5.01 / 21.00 s** (847 /
+  2,515 / 5,006 / 20,998 ms) at **4K / 16K / 32K / 128K**, against vLLM DFlash2's **1.62 / 5.43 / 10.58 / 47.79 s**
+  (1,624 / 5,429 / 10,577 / 47,785 ms) — 1.9× to 2.3× faster (measured: probes:runs/2027-01-02-SHA-914-final-dflash-4k-t1,
+  `-16k-t1`, `-32k-t1`, `-128k-t2`, all `gpu_shared: no` and `cpu_shared: no`). SHA-1621 (PR #270, merged at `7b36968`)
+  subsequently skipped stream stores on non-tapped attention mixers during prefill; layers tapped by the drafter still
+  store streams by row (code: `src/engine/block_drafter.rs`, `src/engine/chunk.rs`).
+- **128K unified memory:** DFlash2 fits in GB10's unified memory at 128K context with the resident PLE table loaded
+  (measured: probes:SHA-914-final-bench/README.md, probes:runs/2027-01-02-SHA-914-final-dflash-128k-t2).
+- **Do not cite repeated-passage speculative speeds** for either engine: answers end after 30 to 45 tokens and
+  subsequent repetition or looping dominates draft acceptance (measured: probes:SHA-914-final-bench/results-28d236a.md).
+
+### Historical fixed-count sweep and per-round selection (`SHA-884`, `SHA-1545`)
 
 A round is the draft pass, a verify pass of k + 1 rows, accept, the state select and the taps for the next block. Greedy, 384 tokens on each of the fleet's 8
 A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-884-generate/logs, spark-5, sparkforge `ba47f7f`; 6 drafts from
@@ -78,10 +122,7 @@ A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-
 - **The drafter's own scores say which drafts will be accepted.** Confidence q is the softmax share of a draft's selector score among its 16 candidates. An
   accepted draft has more of it than a refused one in 91.8% of pairs, and sigmoid(-0.53 + 0.71 logit q) is within 0.03 of the accepted share in every
   group of 12,679 drafts (measured: probes:SHA-1545-draft-scores/README.md, spark-5, the 8 prompts, greedy).
-- **Choosing 2, 4, 6 or 7 drafts from those scores each round is 7.8% faster than a fixed 5** on the six short prompts with an undisturbed pair of runs (74.45 against
-  69.08 tok/s), and 10.3% on six long ones (69.69 against 63.19; the best fixed count there, 6, gives 64.05). On the long ones the fixed counts ran through auto's
-  graphs, 7 drafts made and a host read every round, which `--drafts 5` does not pay. It is faster on each of the twelve, and the output is plain decode's (measured: probes:SHA-1545-draft-scores/README.md, spark-5, sparkforge `5227b5e`, 2027-01-01). The replay of recorded scores had predicted 8.4%. In the same kind of replay
-  a rule on recent acceptance gains 1.5%, and knowing every count beforehand 20.8%.
+- **Choosing 2, 4, 6 or 7 drafts from those scores each round (`--drafts auto`, SHA-1545, PR #265, merged at `fe97d17`) is the default** on 8-row blocks (code: `src/speculation.rs`, `CountRule`, `AUTO_DRAFTS = [2, 4, 6, 7]`, `AUTO_ROUND_MS = [46.8, 54.0, 61.7, 65.6]`; remaining PR #265 review follow-ups are tracked in **SHA-1613**). Each per-count graph ends by drafting the next round's 7 tokens and confidences, and the host picks the count maximizing `E(k) - rate * T(k)` using `p = sigmoid(-0.5 + 0.7 c)` and a table-time running rate so runs repeat (code: `src/speculation.rs`, `src/engine/block_drafter.rs`). In SHA-1545's A/B series it was **7.8% faster than a fixed 5** on the six short prompts with an undisturbed pair of runs (74.45 against 69.08 tok/s; the two chat prompts had `cpu_shared: yes` and no clean pair there, later covered cleanly by the 8-of-8 70.02 tok/s SHA-914 series above), and 10.3% on six long ones (69.69 against 63.19; the best fixed count there, 6, gives 64.05). On the long ones the fixed counts ran through auto's graphs, 7 drafts made and a host read every round, which `--drafts 5` does not pay. It is faster on each of the twelve, and the output is plain decode's (measured: probes:SHA-1545-draft-scores/README.md, probes:runs/2027-01-01-SHA-1545-gen-*, spark-5, sparkforge `5227b5e`, 2027-01-01). The replay of recorded scores had predicted 8.4% (68.9–69.2 tok/s). In the same kind of replay a rule on recent acceptance gains 1.5% (64.72 tok/s), and knowing every round's count beforehand 20.8% (**77.07 tok/s**). Offline replay to close the remaining ~70 → 77 tok/s gap is tracked in **SHA-1636** (see "Open questions").
 - **Running rounds one by one, which this needs, adds 0.07 ms a round to batches** (measured: probes:SHA-1545-draft-scores/logs/rounds-long.log, 7 drafts both ways). It is the
   host's read after each round and one more drafted block a run. About 0.06 ms is the block (unverified inference: 6 blocks of 6.22 ms over 621 rounds), so the read's own cost is not known, only that it is small.
 - **The output is plain decode's.** All 14 prompts at 5 and 7 drafts, up to 16,000 tokens, and the 8 short ones at the other shapes (measured, same logs).
@@ -95,13 +136,13 @@ A/B prompts, tok/s averaged over prompts, the rest pooled (measured: probes:SHA-
 ## What the measurements say
 
 - **The pass is `lm_head` and dense GEMVs.** At 5 rows it is 0.6 ms above its byte floor (measured). Attention accounts
-  for about 0.12 ms of that: (56.9 − 32) µs × 5 (inference from the two times).
+  for about 0.12 ms of that: (56.9 − 32) µs × 5 (unverified inference from the two measured times).
 - **Attention waits on memory, not on tensor-core work.** With two blocks per SM, 17–19% of warp slots were occupied and
   the largest stall was the long scoreboard, 32% (measured: probes:runs/2026-12-29-SHA-884-drafter-attn-ncu; that run
   has `cpu_shared: yes`, so use its shares, not its times).
 - **Choosing the draft count is a question about the verify pass:** a draft pass takes 6 of a round's 57 ms. An estimate made before the rounds ran, from isolated
-  verify kernels plus 2 ms a row, put the best at 4 drafts and 55.1 tok/s
-  (probes:SHA-884-dflash2-acceptance/category_model.py). Measured, it is 5 and 63.8.
+  verify kernels plus 2 ms a row, put the best fixed count at 4 drafts and 55.1 tok/s
+  (unverified model: probes:SHA-884-dflash2-acceptance/category_model.py). Measured, the best fixed count is 5 and 63.8 tok/s; choosing 2, 4, 6 or 7 drafts per round from selector confidence (`--drafts auto`, SHA-1545) reaches **70.02 tok/s** on the same 8 prompts (measured: probes:SHA-914-final-bench/results-28d236a.md), leaving ~7 tok/s below the 77.07 tok/s oracle-count replay bound (unverified gap across sessions; SHA-1636).
 
 ## Rounding, and what "matches vLLM" can mean
 
@@ -134,6 +175,7 @@ probes:SHA-884-dflash2-reference/README.md).
 | Inputs written by the pass as `const T* __restrict__` | removed; only weights keep it. nvcc 13.0 moved one load above the PDL wait (`*start` in `dflash_attn_m2`, which no kernel of the pass writes); NVRTC moved none in the same source. With plain pointers neither moves any, and the pass is no slower: +11 ± 7 µs at 5 rows and +5 ± 9 at 8 with `__restrict__` put back | measured: probes:SHA-884-pass-order/README.md, probes:runs/2026-12-29-SHA-884-pass-pairs-4 |
 | A block of 8 rows instead of 5, at 4 drafts | level: 62.38 against 62.17 tok/s. It keeps 1.2% more tokens a round and the round takes 0.35 ms longer. The default is 8 rows, as trained | measured: probes:SHA-884-generate/logs |
 | Guards on what the kernels read from device memory: no table row for an anchor outside the vocabulary, no attention at a position the model lacks, and values hidden from a row left out instead of multiplied by 0 | adopted, no measurable cost. The kernels before them were 38 ± 10 µs a pass faster at 6 rows at most, where the same source compiled again was 34 ± 18 faster; at the other sizes 20 ± 15 at most. Attention takes 101 to 150 registers instead of 96 to 146, still three blocks per SM and no spills | measured: probes:runs/2026-12-30-SHA-1483-pass-pairs-2 |
+| Per-round draft count selection from selector confidences (`--drafts auto`, 2 / 4 / 6 / 7 drafts, one captured graph per count ending with the next round's 7 drafts; SHA-1545, PR #265) | adopted as default (review follow-ups in SHA-1613). +7.8% over fixed 5 on 6 clean short prompts (74.45 vs 69.08 tok/s), +10.3% on 6 long prompts vs fixed 5 through auto's graphs (69.69 vs 63.19); 70.02 tok/s on all 8 A/B prompts and 68.94 tok/s on 6 real 4K/16K tasks at `28d236a`, same output ids as plain decode. One-by-one rounds add 0.07 ms a round to batches (mostly one extra drafted block a run) | measured: probes:SHA-1545-draft-scores/README.md, probes:runs/2027-01-01-SHA-1545-gen-*, probes:SHA-914-final-bench/results-28d236a.md, probes:runs/2027-01-02-SHA-914-final-* |
 
 ## Published, not yet tried on GB10
 
@@ -141,15 +183,30 @@ probes:SHA-884-dflash2-reference/README.md).
 |---|---|---|---|
 | `dflash_attn.cu`: 128 blocks of 56 KB, keys and values staged once for all query rows, flash-decoding merge. `dflash_attn` takes its structure from it | vLLM `0.1.dev21553+gab86b7073`, Apache-2.0, read 2026-12-28 in the lane's container | 13 µs a layer in its docstring, which names SM120 and no device, so not a GB10 number | 56 KB fits once per SM here, so its grid needs three waves on 48 SMs |
 | DFlash2 block, convolution and selector | inco.ai/blog/dflash2 (2026-08-18); github.com/z-lab/dflash (MIT); vLLM PR #52816; all read 2026-12-28 | not quoted: no GB10 numbers | neither says whether a block shorter than the trained 8 rows is supported |
-| Flash Next with DFlash2 on one DGX Spark | NVIDIA developer forum thread 387384, read 2026-12-28 | about 57 tok/s, whole engine | our vLLM runs give 60.11 (measured: probes:SHA-884-dflash2-acceptance/README.md, run 7) |
+| Flash Next with DFlash2 on one DGX Spark | NVIDIA developer forum thread 387384, read 2026-12-28 | about 57 tok/s, whole engine | our vLLM runs give 60.11 (measured: probes:SHA-884-dflash2-acceptance/README.md, run 7), 60.91 on the 8 A/B prompts, and 60.82 on 6 real 4K/16K tasks; sparkforge reaches 70.02 and 68.94 at `28d236a` (measured: probes:SHA-914-final-bench/results-28d236a.md) |
 
 ## Open questions
 
 - **Why do direct reads slow an overlapped pass?** Every drafter GEMV tried is slower with them in the graph, though most are
   faster alone. Decision experiment: Nsight Systems node traces of the two passes at 7 rows, to see which nodes lengthen.
-- **Does the target's verify pass gain from the same shape?** Its 2,560-row projections (`gemv_gdn_out_proj`,
-  `gemv_qsa_o_proj`) lose bandwidth with rows too, but they are MXFP8 with another kernel, so the gain does not carry over
-  by itself. Decision experiment: two rows a warp on both at 5 to 8 rows, compared on whole passes (SHA-1432).
+- **Does the target's verify pass gain from the same shape? Answered (SHA-1432, PR #235, merged).** Its 2,560-row MXFP8
+  projections (`gemv_gdn_out_proj`, `gemv_qsa_o_proj`) gained from a 64-output-row CTA (16 warps × 4 rows) with tiled x
+  staging (512 columns), not two rows a warp: isolated at M = 8, `gemv_gdn_out_proj` fell from 101.3 to 76.8 µs and
+  `gemv_qsa_o_proj` from 104.5 to 76.6 µs (211–212 GB/s, 89% of M = 1), and in the chained 48-layer pass `gdn_out_proj`
+  saved 1.06 ms at M = 5 (measured: probes:SHA-1432-verify-width/; full results in [gemv-m2-5.md](gemv-m2-5.md)).
+- **How much of the 70 → 77 tok/s gap can offline-vetted drafting and verify changes close? (SHA-1636)** `--drafts auto`
+  measures 70.02 tok/s on the 8 A/B prompts (`28d236a`), against the 77.07 tok/s oracle-count replay bound
+  (probes:SHA-1545-draft-scores/README.md; unverified cross-session gap). Decision experiments (offline replay on
+  recorded draft scores before changing engine or kernel code, tracked in **SHA-1636**; PR #265 review follow-ups are
+  tracked separately in **SHA-1613**):
+  1. **Calibrated confidence rule:** test whether richer calibration beats the two-parameter `sigmoid(-0.5 + 0.7 c)`
+     rule (`code: src/speculation.rs`).
+  2. **Top-2 tree verify replay:** simulate branching on the selector's top-2 candidates at low-confidence draft
+     positions to check whether extra accepted tokens outweigh the added verify rows.
+  3. **M = 8 count-share audit for SHA-1313:** measure how often `--drafts auto` picks 7 drafts (M = 8 verify rows);
+     SHA-1313's tensor-core MXFP8 verify GEMVs saved 1.10 ± 0.09 ms on `gdn_out_proj` and 0.38 ± 0.09 ms on
+     `gdn_in_proj` in the chained pass at M = 8, but not at M = 6 (measured: probes:SHA-1313-mxfp8-tc-gemv/README.md;
+     see [gemv-m2-5.md](gemv-m2-5.md)), so reopening SHA-1313 depends on the M = 8 share.
 
 ## How to measure
 
@@ -171,3 +228,7 @@ probes:SHA-884-dflash2-reference/README.md).
   probes:SHA-884-dflash2-reference.
 - A pass run back to back reads each weight once in about 1.4 GB of traffic, so nothing stays in L2. Kernels timed alone
   rotate copies of their weights (code: `times` in `src/verify/drafter.rs`).
+- End-to-end speculative decode: use the 6 real 4K/16K tasks (`SHA-884-generate/long.json`) or the 8 fleet A/B prompts
+  (e.g. probes:SHA-914-final-bench/run-final.sh), never the repeated-passage prompts (where answers stop after 30 to 45
+  tokens and loops distort acceptance), and cite only spark-5 runs whose `env.txt` records `gpu_shared: no` and
+  `cpu_shared: no`.
