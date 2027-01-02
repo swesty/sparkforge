@@ -663,6 +663,8 @@ impl Ctx<'_> {
         // Between the two mixers: the streams if the first stores them, its output and its injections.
         let between = s.alloc_zeros::<u16>(whole)?;
         let (mut block, mut injection) = (s.alloc_zeros::<u16>(dev.out.len())?, s.alloc_zeros::<u16>(dev.injection_out.len())?);
+        // Of each kernel that only such a pair runs: values that differ, and whether it kept to its buffers.
+        let mut forms = [(HC_PREFILL_SKIP_KERNEL, 0, true), (HC_PREFILL_TWO_KERNEL, 0, true)];
         let (mut differ, mut mx8, mut clean) = (0, 0, true);
         for (kind, state_tiled, out_tiled) in [(Kind::First, false, true), (Kind::Combining, false, true), (Kind::Combining, true, true), (Kind::Combining, true, false)] {
             let mut stored: Vec<Outputs> = vec![];
@@ -681,7 +683,8 @@ impl Ctx<'_> {
                     unsafe { run.mixer(&w, c, tokens as u32)? };
                     let (mut o, [state_clean, down_clean, up_clean]) = dev.read(&s, run.plan, shape, tokens, tokens, kind)?;
                     // The first has no business in `state_out`; tiles pad the second's rows, which the comparison below guards.
-                    clean &= down_clean && up_clean && if at == 1 { out_tiled || state_clean } else { o.state.iter().all(|&v| v == POISON) };
+                    let kept = down_clean && if at == 1 { out_tiled || state_clean } else { o.state.iter().all(|&v| v == POISON) };
+                    clean &= kept && up_clean;
                     if let Some(out) = &dev.out_mx8 {
                         // SAFETY: as above; the call left every input of the up kernel.
                         unsafe { run.up(&w, &MixerChunk { out: out.from(&s, 0), ..*c }, tokens as u32)? };
@@ -698,10 +701,20 @@ impl Ctx<'_> {
                     }
                     let (a, b) = (o, &stored[at]);
                     let wrong = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
-                    differ += wrong(&a.state, &b.state) + wrong(&a.activated, &b.activated) + wrong(&a.injection, &b.injection) + wrong(&a.out, &b.out)
+                    let down = wrong(&a.state, &b.state) + wrong(&a.activated, &b.activated) + wrong(&a.injection, &b.injection)
                         + a.factors.iter().zip(&b.factors).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    differ += down + wrong(&a.out, &b.out);
+                    // Behind a first mixer without a pending output, the second has nothing held and runs the plain form.
+                    if at == 0 || second.held.is_some() {
+                        forms[at].1 += down;
+                        forms[at].2 &= kept;
+                    }
                 }
             }
+        }
+        for (kernel, differ, clean) in forms {
+            self.push(kernel, format!("{tokens} tok, in two mixers that store their streams once, against twice: {differ} values differ{}", if clean { "" } else { ", WRITES PAST ITS BUFFERS" }),
+                past(exact(differ), clean), None, 0.0);
         }
         let err = past(exact(differ + mx8), clean);
         self.push_covering(ROW, &covers, format!("{tokens} tok, two mixers that store their streams once against twice: {differ} values and {mx8} MXFP8 bytes differ{}",
@@ -776,6 +789,12 @@ impl Ctx<'_> {
             let out = dev.out_mx8.as_ref().map_or(c.out, |rows| rows.from(&s, 0));
             let twice = [MixerChunk { state_out: Some(span(&s, &between)), out, ..c }, MixerChunk { state: span(&s, &between), pending: Some(pending), ..c }];
             let once = [MixerChunk { state_out: None, out, ..c }, MixerChunk { pending: Some(pending), held: c.pending, ..c }];
+            for (kernel, c, read) in [(HC_PREFILL_SKIP_KERNEL, &once[0], matrix(t) + t * h * 2 + matrix(n)), (HC_PREFILL_TWO_KERNEL, &once[1], combined + t * h * 2 + matrix(n))] {
+                crate::hc_prefill::check_mixer(run.plan, run.one_pass, &w, c, tokens)?;
+                // SAFETY: the ranges are live allocations, checked above.
+                let down = time_us_cold(&s, ev, || unsafe { run.combine_down(&w, c, tokens) })?;
+                self.push(kernel, format!("{t} tok: bench, {:.1} TFLOP/s, {down}", tflops(n, wide, down.median)), err, Some(down.median), read as f64);
+            }
             for (pair, what, moved) in [(once, "once, as a layer does", 2 * bytes + 2 * t * h * 2 - matrix(t)), (twice, "twice", 2 * bytes)] {
                 for c in &pair {
                     crate::hc_prefill::check_mixer(run.plan, run.one_pass, &w, c, tokens)?;

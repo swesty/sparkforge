@@ -5,6 +5,7 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
+The layer's two mixers that store their streams once added 2027-01-02 from SHA-1621's runs (sparkforge `77d5d76`; no new search of published work).
 Prefill counters and the tiled-stream rows added 2027-01-01 from SHA-1597's runs (sparkforge `96f5b1f` to `e5de448`; no new search of published
 work).
 The MTP blocks' mixer added 2026-12-30 from SHA-1433's runs (sparkforge `9eb1738` to `2f4c448`; no new search of published work).
@@ -303,6 +304,26 @@ before each mixer: by `hc_prefill_unpack` with 12-bit storage, by `hc_prefill_re
 - **Why it is faster is an inference.** A step read 64 bytes from each of 128 stream rows and 324 weight rows lying 20 KB apart. Fewer pages and
   contiguous L2 lines are the likely reasons; neither was measured on its own.
 
+### Streams stored once per layer (SHA-1621, the default)
+
+**A layer's attention mixer no longer stores its 336 MB of streams, which takes the layer's two mixers from 12.85 to 12.44 ms with the same output bits.**
+The MoE mixer reads what the attention mixer read and adds both pending block outputs, rounding to BF16 after each (code: `src/hc_prefill.rs`,
+`src/engine/prefill.rs`, `HC_PREFILL_ONE_PASS`).
+
+| 16,384 tokens, `main` `28d236a` against `77d5d76` | `main` | change | how known |
+|---|---:|---:|---|
+| a layer's two mixers, medians of 5 alternating pairs, faster in all 5 by 127 to 695 µs (median 375) | 12.85 ms | 12.44 ms | measured: probes:runs/2027-01-02-SHA-1621-forms1-auto-main to `-forms5-auto-change` |
+| two mixers that both store | 12.85 ms | 12.88 ms | measured: the same runs |
+
+- **The engine gets about two thirds of the prototype's gain.** The prototype saved 0.56 to 0.65 ms a pair (measured: probes:SHA-1621-skip-stream-writes,
+  `skip-2.txt`). Why the rest is lost was not measured; the form that adds two outputs spills 68 bytes of registers, against 24 in the plain one.
+- **Compile forms; do not pass null pointers.** One kernel that tested `state_out` and `held_block` for null took 4.88 ms in place of 4.40 even where it
+  skipped nothing (measured: probes:runs/2027-01-02-SHA-1621-pair1-auto-main to `-pair5-auto-change`). Its spill stores went from 24 to 80 bytes;
+  that the spills are the cause is an inference. `hc_prefill_up` has registers to spare, and the same null test costs it nothing.
+- **Layers that a DFlash2 drafter taps still store**, as do `--hc-exact` and the MTP blocks.
+- **Place the chunk's values by bytes times lifetime.** The held inputs live longer, and placing the largest first left 1,569 MB for 1,269 MB live; bytes times lifetime gives
+  1,400 MB, against 1,396 before (arithmetic from the plan: `tests/flash_next.rs`).
+
 ### Where the one pass loses time in rows (SHA-1597)
 
 Nsight Compute on the kernels before the tiles, launches of the 16,384-token combining mixer, cold L2, at sparkforge `96f5b1f` (measured:
@@ -359,7 +380,8 @@ Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, media
 | 12-bit up weights (SHA-1426 prototype, not built): the 4 rows of an output packed together, 1,920 B, same chunk per lane and `fmaf` chain as `HC_UP`. `grouped`: lanes 0–7 decode the 8 tail chunks of each row, as `HC_UP` does. `spread`: each of the 32 lanes decodes one of the 32 tail chunks, partial sums moved by shuffles | **Slower, so not built.** Bits equal to `HC_UP`'s on 96 real matrices and one with planted escapes. PDL-chained behind the 12-bit down kernel, three runs of 15 paired rounds: M = 1 mixer 46.2–48.1 µs with BF16, 50.7–51.5 with `spread`, 54.4–55.4 with `grouped`; none of 45 rounds faster. Up alone 25.1–25.2, 28.0–28.5 and 32.2–33.1 µs. At M = 5 the `spread` mixer loses 7.6–11.1 µs. Cause: see "Open questions" | measured: probes:SHA-1426-hc-up-bf12/README.md (`out2/`) |
 | Width kernels that add up all tokens and streams together (SHA-1432): recursive halving sums V values in V/2 + V/4 + .. shuffles, where `warp_sum` takes 5 for each. At M = 8 a down block also takes two output rows and halves the reads of the activations | **Adopted, same bits.** Main → change, µs, medians of three pairs on spark-5: `gemv_hc_up` 31.5 → 30.4 at M = 5 and 35.5 → 31.8 at M = 8; `gemv_hc_down_inject` 30.6 → 28.7 and 36.2 → 32.4. Faster in every pair at every width from 2 to 8, for both. Two rows a block did not pay at M = 6 (27.1 against 26.4 µs in the prototype). The up kernel's gated sum had to be written as the fused multiply-add with an approximate reciprocal that nvcc makes of it, or the bits change | measured: probes:runs/2026-12-29-SHA-1432-r{1,2,5}-{main,wide}; probes:SHA-1432-verify-width/ (`hc/`, `results/spark-5-2026-12-29/hc.txt`) |
 | Prefill, one pass: down weights copied into step order before each mixer, and streams in 128-token tiles (SHA-1597) | Prototype, two mixers in a row, 21 alternating rounds: weights alone 0.27 ms a pair (14 of 21 faster), tiles alone 0.58 (18), **both 1.12 (21)**. In sparkforge, 16,384 tokens, 12-bit weights, five alternating pairs: one mixer 6.99 → 6.51 ms, faster in 5 of 5 by 0.39 to 0.68 ms; `combine_down` 4.69 → 4.38, `up` 2.19 → 2.07, `up_mx8` 2.00 → 1.90. Same bits as the row mixer; 9 of 9 planted bugs caught. **Adopted** | measured: probes:SHA-1597-hc-tiled-streams (`all-2.txt`, `checks-2.txt`), probes:runs/2027-01-01-SHA-1597-pair1-auto-main to `-pair5-auto-change` |
-| The same with only every second mixer storing the streams (SHA-1597 prototype, not built) | 1.81 ms a pair, 21 of 21 faster: 0.69 ms more than the row above | measured: probes:SHA-1597-hc-tiled-streams (`all-2.txt`) |
+| The same with only every second mixer storing the streams (SHA-1621) | Prototype, timed directly against the row above in 120 alternating rounds: 0.56 to 0.65 ms a pair, 107 of 120 faster; control −22 to +4 µs. In sparkforge: 12.85 → 12.44 ms a pair, 5 of 5 faster. Same bits. **Adopted** | measured: probes:SHA-1621-skip-stream-writes (`skip-2.txt`), probes:runs/2027-01-02-SHA-1621-forms1-auto-main to `-forms5-auto-change` |
+| The same in one kernel, with null pointers for what is skipped (SHA-1621) | **Slower in 5 of 5 pairs**, 12.85 → 13.88 ms: `combine_down` 4.40 → 4.88 ms in every mixer. Replaced by compiled forms | measured: probes:runs/2027-01-02-SHA-1621-pair1-auto-main to `-pair5-auto-change` |
 | Other prefill down variants (SHA-1597 prototypes): tiles in groups of 16; partial sums reused in a 16-tile buffer; partial sums in warp order; the next block's first rows prefetched | 0.43 to 0.47 ms slower; no gain; noise; slightly slower. None built | measured: probes:SHA-1597-hc-tiled-streams (`run-2.txt` to `run-4.txt`) |
 | PDL phase 1 (every kernel waits first) | within 0.3 ms of no PDL, opposite signs; no gain claimed | measured: probes:SHA-948-pdl/README.md |
 | PDL phase 2 (HC kernels load weight rows into registers before the wait) | HC up −1.33 ms, HC down −0.53 ms critical path; step −0.56 ms | measured: probes:SHA-948-pdl/README.md |
