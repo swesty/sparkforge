@@ -306,7 +306,7 @@ before each mixer: by `hc_prefill_unpack` with 12-bit storage, by `hc_prefill_re
 
 ### Streams stored once per layer (SHA-1621, the default)
 
-**A layer's attention mixer no longer stores its 336 MB of streams, which takes the layer's two mixers from 12.85 to 12.44 ms with the same output bits.**
+**A layer's attention mixer no longer stores its 336 MB of streams, which takes the layer's two mixers from 12.85 to 12.44 ms and a cold 16K prompt's first token from 2.55 to 2.53 s, with the same output bits.**
 The MoE mixer reads what the attention mixer read and adds both pending block outputs, rounding to BF16 after each (code: `src/hc_prefill.rs`,
 `src/engine/prefill.rs`, `HC_PREFILL_ONE_PASS`).
 
@@ -314,6 +314,7 @@ The MoE mixer reads what the attention mixer read and adds both pending block ou
 |---|---:|---:|---|
 | a layer's two mixers, medians of 5 alternating pairs, faster in all 5 by 127 to 695 µs (median 375) | 12.85 ms | 12.44 ms | measured: probes:runs/2027-01-02-SHA-1621-forms1-auto-main to `-forms5-auto-change` |
 | two mixers that both store | 12.85 ms | 12.88 ms | measured: the same runs |
+| cold prompt to the first token, `28d236a` against `13c9de0`, 4 clean alternating pairs, faster in all 4 | 2,539, 2,550, 2,551 and 2,555 ms | 2,516, 2,528, 2,529 and 2,530 ms | measured: probes:runs/2027-01-02-SHA-1621-ttft-main-1, -3, -4, -5 and `ttft-change-1`, -3, -4, -5 |
 
 - **The engine gets about two thirds of the prototype's gain.** The prototype saved 0.56 to 0.65 ms a pair (measured: probes:SHA-1621-skip-stream-writes,
   `skip-2.txt`). One bench run of the forms at `13c9de0`: the attention mixer's combine and down 2.88 ms against 4.36 for the plain form, the MoE mixer's 4.91

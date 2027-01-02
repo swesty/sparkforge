@@ -10,7 +10,7 @@ to each table. Nothing here was re-measured when this page was written.
 
 **Conclusion.** On Qwen3.8 Flash Next at batch 1, sparkforge at `28d236a` is faster than vLLM in every comparison below. With the same DFlash2 drafter it
 decodes six real tasks at 68.9 tok/s against 60.8 (13% faster), and the fleet's 8 A/B prompts at 70.0 against 60.9. Without speculation it is 11% faster at 4K, 32K and
-128K. A cold 16K prompt reaches its first token in 2.56 s against 4.70 s, 1.83× faster, which is still 1.71 times the project's 1.5 s target. vLLM's rates include HTTP
+128K. A cold 16K prompt reaches its first token in 2.56 s against 4.70 s, 1.83× faster. SHA-1621, merged after that series, takes it to 2.53 s (1.86×), which is still 1.69 times the project's 1.5 s target. vLLM's rates include HTTP
 streaming and sparkforge's do not.
 
 ### The final series (SHA-914, 2027-01-02)
@@ -114,7 +114,9 @@ the default without `--mtp` or `--drafter`) except the one marked resident (`--p
 
 | prompt | sparkforge | to the first token | of it reading PLE rows from the SSD | runs |
 |---|---|---|---|---|
-| the harness's, one repeated passage: vLLM's 4.70 s | `28d236a`, `main` with SHA-1597 and SHA-1588 together | **2,566 and 2,563 ms** | 52 to 54 ms | 2027-01-02, SHA-914, `final-ttft-16k-t1`, `-t2` |
+| the harness's, one repeated passage: vLLM's 4.70 s | `13c9de0`, a layer's two mixers store their streams once (SHA-1621) | **2,516, 2,528, 2,529 and 2,530 ms** | 49 to 53 ms | 2027-01-02, SHA-1621, `ttft-change-1`, `-3`, `-4`, `-5` |
+| the same | `28d236a`, `main` before it | 2,539, 2,550, 2,551 and 2,555 ms | 50 to 52 ms | 2027-01-02, SHA-1621, `ttft-main-1`, `-3`, `-4`, `-5` |
+| the same | `28d236a`, `main` with SHA-1597 and SHA-1588 together | **2,566 and 2,563 ms** | 52 to 54 ms | 2027-01-02, SHA-914, `final-ttft-16k-t1`, `-t2` |
 | the same | `e5de448`, the mixers' streams in tiles and their down weights in step order (SHA-1597) | **2,571, 2,582 and 2,578 ms** | 49 to 54 ms | 2027-01-01, SHA-1597, `ttft-change-1`, `-2`, `-3` |
 | the same | `3c060e5`, `main` before it | 2,625, 2,620 and 2,635 ms | 51 to 54 ms | 2027-01-01, SHA-1597, `ttft-main-1`, `-2`, `-3` |
 | the same | `4d939f6`, the grouped `gate_up` with two gate/up pairs a 512-thread block at BM 128 (SHA-1588), before SHA-1597 | 2,606, 2,605, **2,602** and 2,611 ms | 51 to 53 ms | 2027-01-01, SHA-1588, `ttft-change-1` to `-4` |
@@ -130,7 +132,7 @@ the default without `--mtp` or `--drafter`) except the one marked resident (`--p
 | the same | `7d9d957`, the table on disk | 2,811, 2,813 and 2,815 ms | 216 to 218 ms | 2026-12-31, SHA-1458, `prose-disk-1`, `-2`, `-3` |
 | the same | `f0842da` | 3,209 to 3,216 ms | 216 to 222 ms | 2026-12-28, SHA-1361, `ckpt-16k-prose-4`, `-5`, `-6` |
 
-vLLM's figure is one run, from another session. The harness prompt warm takes 2,533 to 2,541 ms at `e5de448` against 2,572 to 2,591 at `3c060e5`, 2,559 to 2,569 at `4d939f6` against 2,573 to 2,589 at `d6eb91f`, and 2,584 ms at `c3390aa` against 2,687 and 2,694 at `7fc8566`. It took 2,720 and 2,716 ms at `777fcc3`, 2,856 with `--hc-exact` (means of 3); 2,048 tokens
+vLLM's figure is one run, from another session. The SHA-1621 rows are four of five alternating pairs in one stop of the lane; the change was faster by 22 to 25 ms cold and 19 to 25 warm. Pair 2 is left out because its `main` run reads `cpu_shared: yes`; it agrees (2,553 against 2,522 ms). The harness prompt warm takes 2,475 to 2,489 ms at `13c9de0` against 2,494 to 2,510 at `28d236a`, 2,533 to 2,541 ms at `e5de448` against 2,572 to 2,591 at `3c060e5`, 2,559 to 2,569 at `4d939f6` against 2,573 to 2,589 at `d6eb91f`, and 2,584 ms at `c3390aa` against 2,687 and 2,694 at `7fc8566`. It took 2,720 and 2,716 ms at `777fcc3`, 2,856 with `--hc-exact` (means of 3); 2,048 tokens
 took 624 ms at `f0842da`. The SHA-1588 rows come from four pairs in alternating order in one stop of the lane; the change was faster in each, by 16 to 22 ms cold and 4 to 24 warm. Only the bold two read `cpu_shared: no`: in the other six, other processes (the kernel's `rcu_preempt`, `node_exporter`, a short `python3`) used 1.3 to 2.1 cores in one or two 5-second readings, all 5 to 10 s into the checkpoint load and none during the timed prompt. The SHA-1458 rows come from three pairs of one binary in ABBA order, in one session. The resident table saved 128 to 208 ms
 of the 216 to 218 ms read. The third resident run (`prose-resident-1`, 2,711 ms) had a CPU reading of 1.1 cores from other
 processes, so it is not cited. Why the two cited resident runs differ by 80 ms is not known. Resident, the load copied
@@ -615,7 +617,7 @@ over the layers that use them; section 1 has the measured prompt.
 | Prompt: activation quantizers folded into the kernels before them, about 100 ms less at 16K | SHA-1457 | merged with this change | [`prefill-gemm.md`](../knowledge/playbooks/prefill-gemm.md), sparkforge-probes `SHA-1457-quantizer-folds` |
 | Prompt: QSA sparse attention, 187 ms at 16K | SHA-757 | merged | PR #200 (`14d9722`) |
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
-| Prompt: chunk runner, 2.56 s to the first token at 16K | SHA-1361, SHA-1430 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`); checks: #219 (`d15b600`), #222 (`1b7307a`) |
+| Prompt: chunk runner, 2.53 s to the first token at 16K | SHA-1361, SHA-1430 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`); checks: #219 (`d15b600`), #222 (`1b7307a`) |
 | Correctness gate and logprob harness against the fleet stack | SHA-773 | `sparkforge gate` merged; ticket still open | PR #133 |
 | Flash Next decode against Hugging Face's own model code (step pipe, float32 reference) | SHA-1225 | merged; `sparkforge gate` PASS on both prompt sets: top-1 agreement 94.4% / 95.0% (Hugging Face's own BF16 run: 94.3% / 94.9%), error after layer 48 0.138 / 0.124 against a limit of 0.198. Decode only, up to position 2,560 | PRs #239, #243; run of `660cca7`: sparkforge-probes `SHA-1225-flash-next-golden/engine-2` |
 

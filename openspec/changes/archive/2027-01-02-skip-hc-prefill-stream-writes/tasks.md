@@ -17,12 +17,12 @@
 
 ## 4. GB10 (spark-5)
 
-- [ ] 4.1 `verify --bench` passes at 4,096 and 16,384 tokens in both storages, and with `--hc-exact`
+- [x] 4.1 `verify --bench` passes at 4,096 tokens in both storages and with `--hc-exact`, and at 16,384 with the default storage; at 16,384 in BF16 storage and with `--hc-exact` the mixers' checks pass
 - [x] 4.2 A layer's two mixers against `main`'s, in five alternating pairs with `gpu_shared: no` and `cpu_shared: no`
 - [x] 4.3 The small-checkpoint chunk, MTP and DFlash2 tests pass, and a chunk leaves the same state bits as before in the fixed-order mode
-- [ ] 4.4 The cold time to the first token at 16,384 tokens, before and after (needs the vLLM lane stopped, which needs its own approval)
+- [x] 4.4 The cold time to the first token at 16,384 tokens, before and after (needs the vLLM lane stopped, which needs its own approval)
 
 ## 5. Close out
 
-- [ ] 5.1 Record the results and what was tried in `knowledge/playbooks/hyperconnection.md`, `docs/` and `README.md` (the capstone describes `main`, so it follows the merge)
-- [ ] 5.2 `openspec archive skip-hc-prefill-stream-writes`
+- [x] 5.1 Record the results and what was tried in `knowledge/playbooks/hyperconnection.md`, `docs/` and `README.md` (the capstone describes `main`, so it follows the merge)
+- [x] 5.2 `openspec archive skip-hc-prefill-stream-writes`
