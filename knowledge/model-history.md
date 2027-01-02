@@ -248,7 +248,7 @@ PLE rows on the host before each replay, and added greedy and Philox Gumbel-max 
 The Flash Next 1K figure is the 1,024-token point of the context sweep. The PDL row's own PDL-off baseline was 29.35
 and 29.42, so PDL is worth about 0.5 tok/s, not the 1.1 between rows (`docs/performance.md` §1). Step time at 4K went
 57.2 → 34.2 → 33.3 ms (`docs/performance.md` §2). Time to first token was 140 s at 4K after
-SHA-915 (measured: same README §5), token by token. `generate` now runs prompts in chunks with prompt kernels (SHA-1361): 2.53 s for a
+SHA-915 (measured: same README §5), token by token. `generate` now runs prompts in chunks with prompt kernels (SHA-1361): 2.56 s for a
 cold 16K prompt and 21.0 s for 128K at `28d236a` (measured: probes:SHA-914-final-bench/README.md).
 
 ## Lessons for the next model
