@@ -25,11 +25,12 @@ pub(super) struct Lifetime {
 
 impl Arena {
     /// Places each value at the lowest free offset, so that two values share bytes only when their
-    /// lifetimes do not overlap. The largest go first: small ones placed early would split the
-    /// space that later large ones could reuse.
+    /// lifetimes do not overlap. Those with the most bytes times steps go first: they have the fewest
+    /// places, and small or short-lived ones placed early would split the space that they could reuse.
     pub(super) fn overlay(values: &BTreeMap<Buffer, Lifetime>) -> Result<Self> {
         let mut order: Vec<_> = values.iter().map(|(&buffer, &life)| (buffer, life)).collect();
-        order.sort_by_key(|&(buffer, life)| (std::cmp::Reverse(life.bytes), life.first, buffer));
+        let steps = |life: Lifetime| life.last.saturating_sub(life.first) as u128 + 1;
+        order.sort_by_key(|&(buffer, life)| (std::cmp::Reverse(u128::from(life.bytes) * steps(life)), life.first, buffer));
         let mut arena = Arena { ranges: BTreeMap::new(), bytes: 0 };
         for (buffer, life) in order {
             ensure!(life.bytes > 0 && life.first <= life.last, "invalid lifetime for {buffer:?}: {life:?}");

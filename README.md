@@ -32,6 +32,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 | vLLM + b12x, no speculation | 28.3 / 28.2 / 27.4 tok/s at 4K / 32K / 128K | 1.22 / 4.70 / 9.6 s / not measured cold |
 | **sparkforge, no speculation** | **31.6 † / 31.3 † / 30.5 tok/s** | – / **2.56 s** / – / 21.0 s |
 
+SHA-1621, merged after this series, takes the no-speculation cold 16K prompt to **2.53 s**.
+
 † The 4K figure is two runs and the 32K figure four. All six say `cpu_shared: yes` and are cited as an agreed exception: other programs used 1.6 to 2.2 cores for one 5 s reading
 while the checkpoint was being opened, more than a minute before the timed part.
 
@@ -44,8 +46,8 @@ while the checkpoint was being opened, more than a minute before the timed part.
   477 MB off it, with the same output tokens.
 - **Decode with DFlash2** is ahead of vLLM's on each of the six tasks (code, arithmetic and prose at 4,000 and 16,000 tokens), by 5 to 37%, and 13% on average. vLLM is timed at an
   HTTP client and sparkforge inside its process, which favors sparkforge by an amount not measured.
-- **Time to first token:** a cold 16K prompt takes 2.56 s, 1.83× faster than vLLM without speculation and 1.71 times the
-  1.5 s target. That is `28d236a`, the first timing of SHA-1597's tiled streams and SHA-1588's grouped `gate_up` together; it was 2.62 s before both. It has the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
+- **Time to first token:** a cold 16K prompt takes 2.53 s, 1.86× faster than vLLM without speculation and 1.69 times the
+  1.5 s target. That is `13c9de0`, where a layer's two HyperConnection mixers store their streams once (SHA-1621); `main` before it, `28d236a`, took 2.55 s in the same session. It has the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
   because more of the PLE table is read from the SSD. `--ple resident` keeps the table in GPU memory and copies the rows there:
   the prose prompt then took 2.61 and 2.69 s against 2.81 s on disk at `7d9d957`, for 26.8 GiB more memory (SHA-1458). `--drafter` always does that, hence its 2.52 s. `generate` runs the prompt in chunks of up to 16,384 tokens. The GPU is never idle in a chunk, so only faster kernels can
   close the gap: the HyperConnection mixers took a third of it and the routed experts 28% at `f0842da`
@@ -341,7 +343,7 @@ decode and time to first token). In order of tokens/s at stake:
    `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
 3. **Speculative decoding:** the MTP layer (SHA-775) and DFlash2 (SHA-884) are in, with the draft count chosen every round by default (SHA-1545).
 4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364) and
-   `generate` runs them: a cold 16K prompt takes 2.56 s (SHA-1361, SHA-1430, SHA-1457, SHA-1588, SHA-1597; vLLM: 4.70 s). Left: kernels 1.71 times as fast. Target: under 1.5 s.
+   `generate` runs them: a cold 16K prompt takes 2.53 s (SHA-1361, SHA-1430, SHA-1457, SHA-1588, SHA-1597, SHA-1621; vLLM: 4.70 s). Left: kernels 1.69 times as fast. Target: under 1.5 s.
 5. **Serving:** tokenizer, chat template and parsers (SHA-779), an OpenAI-compatible server (SHA-780).
 6. **Autotune** (SHA-752), **paged KV and small batches** (SHA-753), **multi-Spark tensor parallel** over ConnectX-7 (SHA-754).
 7. **Model onboarding harness** (SHA-921 and its children): point sparkforge at a new model and let agents bring it in against a fixed judge.

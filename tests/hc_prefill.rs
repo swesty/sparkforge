@@ -1,7 +1,7 @@
 //! The HyperConnection mixers at prefill (OpenSpec change `add-hc-prefill`), host side: the plan, the
 //! generated kernels and the checks before a launch.
 use serde_json::{json, Value};
-use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
+use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
 use sparkforge::config::ModelSpec;
 use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
 use sparkforge::hc_prefill::{check_mixer, DownWeights, MixerChunk, MixerWeights, PackedRows, Pending};
@@ -44,7 +44,7 @@ fn flash_nexts_mixers_are_planned_from_its_shapes() {
 
 #[test]
 fn the_kernels_are_generated_with_the_plans_launches() {
-    let one_pass = [HC_PREFILL_ONE_PASS_KERNEL, "hc_prefill_up", HC_PREFILL_UP_MX8_KERNEL];
+    let one_pass = [HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, "hc_prefill_up", HC_PREFILL_UP_MX8_KERNEL];
     let exact = [HC_PREFILL_KERNELS.as_slice(), &[HC_PREFILL_UP_MX8_KERNEL]].concat();
     for (storage, one, names) in [
         (Bf16Storage::Checkpoint, false, exact.clone()), (Bf16Storage::Bf12, false, [exact.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
@@ -56,7 +56,7 @@ fn the_kernels_are_generated_with_the_plans_launches() {
         let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
         let made: Vec<&str> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|k| k.starts_with("hc_prefill")).collect();
         assert_eq!(made, names);
-        for name in HC_PREFILL_KERNELS.into_iter().chain([HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL]).filter(|n| !names.contains(n)) {
+        for name in HC_PREFILL_KERNELS.into_iter().chain([HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL]).filter(|n| !names.contains(n)) {
             assert!(codegen::kernel_body(src, name).is_none(), "{name} is not launched, so it has no source");
         }
         for name in names {
@@ -154,7 +154,7 @@ fn spans() -> impl FnMut(u64) -> Span {
 fn operands(x: &HcPrefillPlan, t: u64) -> (MixerWeights, MixerChunk) {
     let mut span = spans();
     let w = MixerWeights { norm: span(R * 4), down: DownWeights::Bf16 { down: span(320 * R * 2), inject: Some(span(4 * R * 2)), weights: Some(span(324 * R * 2)) }, up: span(R * 320 * 2) };
-    let c = MixerChunk { state: span(t * R * 2), state_tiled: false, out_tiled: false, pending: Some(Pending { block: span(t * 5120), injection: span(t * 8) }), state_out: span(t * R * 2),
+    let c = MixerChunk { state: span(t * R * 2), state_tiled: false, out_tiled: false, pending: Some(Pending { block: span(t * 5120), injection: span(t * 8) }), held: None, state_out: Some(span(t * R * 2)),
         factors: span(t * 16), partials: span(x.partial_bytes(t as u32)), activated: span(t * 640), injection_out: Some(span(t * 8)), out: Rows::Bf16(span(t * 5120)) };
     (w, c)
 }
@@ -180,7 +180,7 @@ fn a_mixer_call_with_a_short_misaligned_or_shared_buffer_is_refused() {
     y.activated.ptr += 8;
     assert!(refused(&w, &y, 128).ends_with("is not 16-byte aligned"));
     y = c;
-    y.state_out = y.state;
+    y.state_out = Some(y.state);
     assert_eq!(refused(&w, &y, 128), "the combined state is written and overlaps the state");
     y = c;
     y.out = Rows::Bf16(y.pending.unwrap().block);
@@ -267,6 +267,27 @@ fn streams_in_tiles_are_checked_for_whole_tiles_and_the_one_pass() {
     check_mixer(&x, false, &bare, &c, 100).unwrap();
 }
 
+/// A mixer may leave its streams to the next one, which then reads that one's inputs. Only the one pass can.
+#[test]
+fn a_mixer_without_room_for_its_streams_needs_the_one_pass() {
+    let x = mixer(Bf16Storage::Checkpoint);
+    let (w, c) = operands(&x, 100);
+    let mut far = spans();
+    let mut far = |bytes: u64| { let s = far(bytes); Span { ptr: s.ptr + (1 << 40), ..s } };
+    let held = Pending { block: far(100 * 5120), injection: far(100 * 8) };
+    let (first, second) = (MixerChunk { state_out: None, ..c }, MixerChunk { held: Some(held), ..c });
+    for c in [&first, &second] {
+        check_mixer(&x, true, &w, c, 100).unwrap();
+        assert_eq!(check_mixer(&x, false, &w, c, 100).unwrap_err().to_string(), "the exact mixer kernels store the combined state at every mixer");
+    }
+    let refused = |c: MixerChunk| check_mixer(&x, true, &w, &c, 100).unwrap_err().to_string();
+    assert_eq!(refused(MixerChunk { pending: None, ..second }), "a mixer that adds a held block output has a pending one too");
+    let short = Pending { block: Span { bytes: 99 * 5120, ..held.block }, ..held };
+    assert_eq!(refused(MixerChunk { held: Some(short), ..c }), "the held block output holds 506880 bytes; 100 tokens need 512000");
+    let Rows::Bf16(out) = c.out else { unreachable!() };
+    assert_eq!(refused(MixerChunk { held: Some(Pending { block: out, ..held }), ..c }), "the output is written and overlaps the held block output");
+}
+
 /// What reads each stream buffer decides its layout: mixers read tiles, everything else rows.
 #[test]
 fn a_chunk_keeps_streams_in_tiles_where_only_mixers_read_them() {
@@ -284,14 +305,26 @@ fn a_chunk_keeps_streams_in_tiles_where_only_mixers_read_them() {
         assert_eq!(rows, want);
         assert_eq!(rows.len(), if exact { 96 } else { 2 });
         assert!(!chunk.tiled(Stage::Embed) && !chunk.tiled(Stage::MixFinal));
+        // A layer's first mixer leaves its streams to the second: one of the two needs no room.
+        let held: Vec<Stage> = mixers().map(|(_, s)| s).filter(|&s| chunk.holds(s)).collect();
+        let first: Vec<Stage> = mixers().map(|(_, s)| s).filter(|s| !exact && matches!(s, Stage::MixAttention { .. })).collect();
+        assert_eq!(held, first);
         for (_, stage) in mixers() {
+            let second = match stage { Stage::MixMoe { layer } if !exact => Some(Stage::MixAttention { layer }), _ => None };
+            assert_eq!(chunk.held_for(stage), second);
+            if chunk.holds(stage) {
+                assert!(chunk.values().range(Buffer::Output(stage, "wide")).is_err());
+                continue;
+            }
             let r = chunk.values().range(Buffer::Output(stage, "wide")).unwrap();
             let held = if chunk.tiled(stage) { u64::from(tokens).next_multiple_of(128) } else { u64::from(tokens) };
             assert_eq!(r.end - r.start, held * R * 2, "{stage:?}");
         }
         let tap = Stage::MixAttention { layer: 6 };
         assert_eq!(chunk.tiled(tap), !exact);
-        let chunk = chunk.keep_rows(&[tap]);
+        let chunk = chunk.keep_rows(&[tap]).unwrap();
+        assert!(!chunk.holds(tap) && chunk.held_for(Stage::MixMoe { layer: 6 }).is_none() && chunk.holds(Stage::MixAttention { layer: 7 }) != exact);
+        assert_eq!(chunk.values().range(Buffer::Output(tap, "wide")).map(|r| r.end - r.start).unwrap(), if exact { u64::from(tokens) } else { u64::from(tokens).next_multiple_of(128) } * R * 2);
         assert!(!chunk.tiled(tap) && chunk.tiled(Stage::MixMoe { layer: 6 }) != exact);
     }
 }

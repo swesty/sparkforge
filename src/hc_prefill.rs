@@ -52,8 +52,12 @@ pub struct MixerChunk {
     pub state: Span,
     pub state_tiled: bool,
     pub pending: Option<Pending>,
-    /// BF16, written: the streams after the pending output is added, in tiles if `out_tiled`.
-    pub state_out: Span,
+    /// The output that was pending at the mixer before this one, if that one had no `state_out`: then `state` is that mixer's too,
+    /// and this output joins it before `pending` does.
+    pub held: Option<Pending>,
+    /// BF16, written: the streams after the pending output is added, in tiles if `out_tiled`. None, with the one pass only, leaves
+    /// that to the next mixer, which gets `state` and `pending` as its `state` and `held`.
+    pub state_out: Option<Span>,
     pub out_tiled: bool,
     /// F32 `[tokens][S]`, written: each stream's norm factor.
     pub factors: Span,
@@ -80,11 +84,14 @@ pub fn check_mixer(plan: &HcPrefillPlan, one_pass: bool, w: &MixerWeights, x: &M
         Use("the norm weights", w.norm, wide * 4, 16, false),
         Use("the up matrix", w.up, wide * l * 2, 16, false),
         Use("the state", x.state, streams(x.state_tiled), 16, false),
-        Use("the combined state", x.state_out, streams(x.out_tiled), 16, true),
         Use("the norm factors", x.factors, t * s * 4, 4, true),
         Use("the partial sums", x.partials, plan.partial_bytes(tokens), 16, true),
         Use("the activated rows", x.activated, t * l * 2, 16, true),
     ];
+    uses.extend(x.state_out.map(|out| Use("the combined state", out, streams(x.out_tiled), 16, true)));
+    ensure!(one_pass || (x.state_out.is_some() && x.held.is_none()), "the exact mixer kernels store the combined state at every mixer");
+    ensure!(x.held.is_none() || x.state_out.is_some(), "a mixer that adds a held block output stores its streams");
+    ensure!(x.held.is_none() || x.pending.is_some(), "a mixer that adds a held block output has a pending one too");
     uses.extend(x.out.uses(t * h));
     ensure!(plan.quantize || matches!(x.out, Rows::Bf16(_)), "the plan has no kernel that writes a mixer's output in MXFP8");
     let inject = match &w.down {
@@ -119,6 +126,10 @@ pub fn check_mixer(plan: &HcPrefillPlan, one_pass: bool, w: &MixerWeights, x: &M
         uses.push(Use("the pending block output", p.block, t * h * 2, 16, false));
         uses.push(Use("the pending injection", p.injection, t * s * 2, 2, false));
     }
+    if let Some(p) = &x.held {
+        uses.push(Use("the held block output", p.block, t * h * 2, 16, false));
+        uses.push(Use("the held injection", p.injection, t * s * 2, 2, false));
+    }
     check(tokens, 0, plan.tokens, &uses)
 }
 
@@ -128,7 +139,7 @@ pub use device::HcPrefill;
 #[cfg(feature = "cuda")]
 mod device {
     use super::*;
-    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
+    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_REPACK_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL, HC_PREFILL_UNPACK_KERNEL, HC_PREFILL_UP_MX8_KERNEL};
     use crate::plan::{Plan, HC_PREFILL_UP_COLUMNS};
     use crate::runtime::Engine;
     use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
@@ -165,14 +176,15 @@ mod device {
                 anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
             };
             let mixer = if one_pass { hc_prefill_launches(plan) } else { HC_PREFILL_KERNELS.to_vec() };
-            let kernels = mixer.into_iter().chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL))
+            let forms = if one_pass { vec![HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL] } else { vec![] };
+            let kernels = mixer.into_iter().chain(forms).chain(plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL))
                 .chain((one_pass && plan.repack()).then_some(HC_PREFILL_REPACK_KERNEL)).map(find).collect::<Result<_>>()?;
             Ok(Self { plan, engine: e, one_pass, kernels })
         }
 
-        /// The names of the kernels a mixer with a BF16 output launches.
+        /// The names of the kernels a mixer that stores its streams and has a BF16 output launches.
         pub(crate) fn names(&self) -> Vec<&'a str> {
-            self.kernels.iter().map(|(k, _)| k.entry.as_str()).filter(|&k| k != HC_PREFILL_UP_MX8_KERNEL).collect()
+            self.kernels.iter().map(|(k, _)| k.entry.as_str()).filter(|k| ![HC_PREFILL_UP_MX8_KERNEL, HC_PREFILL_SKIP_KERNEL, HC_PREFILL_TWO_KERNEL].contains(k)).collect()
         }
 
         fn kernel(&self, name: &str) -> Result<Kernel<'a>> {
@@ -231,12 +243,18 @@ mod device {
             Ok(())
         }
 
+        /// Where the exact kernels, which cannot do without it, keep the combined state.
+        fn combined(x: &MixerChunk) -> Result<Span> {
+            x.state_out.context("the exact mixer kernels store the combined state at every mixer")
+        }
+
         pub(crate) unsafe fn combine(&self, x: &MixerChunk, tokens: u32) -> Result<()> {
             let (k, f) = self.kernel(HC_PREFILL_KERNELS[0])?;
+            let out = Self::combined(x)?;
             let (block, injection) = x.pending.map_or((0, 0), |p| (p.block.ptr, p.injection.ptr));
             let count = tokens as i32;
             unsafe {
-                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&block).arg(&injection).arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&count)
+                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&block).arg(&injection).arg(&out.ptr).arg(&x.factors.ptr).arg(&count)
                     .launch(Self::config(k, [k.grid[0].min(tokens), 1, 1]))?
             };
             Ok(())
@@ -253,8 +271,14 @@ mod device {
             }
         }
 
+        /// The one pass in the form `x` needs: storing the streams or not, and adding one block output at most or two.
         pub(crate) unsafe fn combine_down(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
-            let (k, f) = self.kernel(HC_PREFILL_ONE_PASS_KERNEL)?;
+            let (k, f) = self.kernel(match (&x.state_out, &x.held) {
+                (Some(_), None) => HC_PREFILL_ONE_PASS_KERNEL,
+                (Some(_), Some(_)) => HC_PREFILL_TWO_KERNEL,
+                (None, None) => HC_PREFILL_SKIP_KERNEL,
+                (None, Some(_)) => anyhow::bail!("a mixer that adds a held block output stores its streams"),
+            })?;
             let weights = match &w.down {
                 DownWeights::Bf16 { weights, .. } => weights.context("the one pass needs a buffer for the reordered weights")?,
                 DownWeights::Packed { weights, .. } => *weights,
@@ -264,22 +288,32 @@ mod device {
             let injection = x.injection_out.map_or(0, |i| i.ptr);
             let grid = [tokens.div_ceil(self.plan.down.tokens) * self.plan.streams, 1, 1];
             let count = tokens as i32;
-            unsafe {
-                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&block).arg(&pending).arg(&w.norm.ptr).arg(&weights.ptr)
-                    .arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&x.partials.ptr).arg(&x.activated.ptr).arg(&injection).arg(&count).arg(&state_tiled).arg(&out_tiled)
-                    .launch(Self::config(k, grid))?
-            };
+            let mut b = self.engine.stream().launch_builder(f);
+            b.arg(&x.state.ptr);
+            if let Some(held) = &x.held {
+                b.arg(&held.block.ptr).arg(&held.injection.ptr);
+            }
+            b.arg(&block).arg(&pending).arg(&w.norm.ptr).arg(&weights.ptr);
+            if let Some(out) = &x.state_out {
+                b.arg(&out.ptr);
+            }
+            b.arg(&x.factors.ptr).arg(&x.partials.ptr).arg(&x.activated.ptr).arg(&injection).arg(&count).arg(&state_tiled);
+            if x.state_out.is_some() {
+                b.arg(&out_tiled);
+            }
+            unsafe { b.launch(Self::config(k, grid))? };
             Ok(())
         }
 
         pub(crate) unsafe fn down(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
             let (k, f) = self.kernel(HC_PREFILL_KERNELS[1])?;
             let (down, inject) = self.down_rows(w);
+            let state = Self::combined(x)?;
             let injection = x.injection_out.map_or(0, |i| i.ptr);
             let grid = [tokens.div_ceil(self.plan.down.tokens) * self.plan.streams, 1, 1];
             let count = tokens as i32;
             unsafe {
-                self.engine.stream().launch_builder(f).arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&down).arg(&inject).arg(&x.partials.ptr)
+                self.engine.stream().launch_builder(f).arg(&state.ptr).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&down).arg(&inject).arg(&x.partials.ptr)
                     .arg(&x.activated.ptr).arg(&injection).arg(&count).launch(Self::config(k, grid))?
             };
             Ok(())
@@ -288,9 +322,15 @@ mod device {
         pub(crate) unsafe fn up(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
             let (k, f) = self.kernel(if matches!(x.out, Rows::Mx8(_)) { HC_PREFILL_UP_MX8_KERNEL } else { HC_PREFILL_KERNELS[2] })?;
             let grid = [self.plan.hidden / HC_PREFILL_UP_COLUMNS, tokens.div_ceil(self.plan.up.tokens), 1];
-            let (count, tiled) = (tokens as i32, i32::from(x.out_tiled));
+            // Streams that were not stored are made here as `combine_down` made them.
+            let (state, tiled, pending) = match x.state_out {
+                Some(out) => (out.ptr, x.out_tiled, None),
+                None => (x.state.ptr, x.state_tiled, x.pending),
+            };
+            let (block, injection) = pending.map_or((0, 0), |p| (p.block.ptr, p.injection.ptr));
+            let (count, tiled) = (tokens as i32, i32::from(tiled));
             let mut b = self.engine.stream().launch_builder(f);
-            b.arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&w.up.ptr).arg(&x.activated.ptr);
+            b.arg(&state).arg(&block).arg(&injection).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&w.up.ptr).arg(&x.activated.ptr);
             match &x.out {
                 Rows::Bf16(out) => b.arg(&out.ptr),
                 Rows::Mx8([values, scales]) => b.arg(&values.ptr).arg(&scales.ptr),

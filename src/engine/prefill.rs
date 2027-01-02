@@ -4,7 +4,8 @@
 //! one stage hands to another holds one decode buffer per token, token-major, so the last token's
 //! row is exactly what the one-token final mixer and head read. The mixers' `down` value is the one
 //! exception: all tokens' activated low-rank rows come first, then all tokens' injections
-//! ([`ChunkPlan::injection`]). Streams that only mixers read are in tiles ([`ChunkPlan::tiled`]).
+//! ([`ChunkPlan::injection`]). Streams that only mixers read are in tiles ([`ChunkPlan::tiled`]), and those of a
+//! layer's first mixer are not stored at all where its second can make them ([`ChunkPlan::holds`]).
 use super::{
     arena::{Arena, Lifetime},
     binding::{BoundDecode, Buffer},
@@ -39,6 +40,20 @@ pub struct ChunkPlan {
     missing: BTreeMap<&'static str, BTreeSet<&'static str>>,
     /// The mixers whose combined streams are in tiles.
     tiled: BTreeSet<Stage>,
+    /// The mixers that do not store their combined streams, each with the next mixer, which adds both block outputs.
+    held: BTreeMap<Stage, Hold>,
+    /// Every value's lifetime if each mixer stored its streams.
+    lifetimes: BTreeMap<Buffer, Lifetime>,
+}
+
+/// What a mixer that does not store its streams leaves to the next one.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    next: Stage,
+    /// The next mixer's place in the order of the stages.
+    until: usize,
+    /// The streams, the block output and the injection that the mixer reads, which the next one reads too.
+    inputs: [Buffer; 3],
 }
 
 impl ChunkPlan {
@@ -145,22 +160,68 @@ impl ChunkPlan {
                     .map(|(name, bytes)| (Buffer::Output(item.stage, name), Lifetime { bytes, first: at, last: at })));
             }
         }
+        // A layer's attention mixer leaves its streams to the layer's other mixer if nothing else reads them.
+        let mut held = BTreeMap::new();
+        for &stage in &tiled {
+            let Stage::MixAttention { layer } = stage else { continue };
+            let next = Stage::MixMoe { layer };
+            let until = *order.get(&next).with_context(|| format!("layer {layer} has no second mixer"))?;
+            if lifetimes[&Buffer::Output(stage, "wide")].last != until {
+                continue;
+            }
+            let launch = bound.launches.iter().find(|l| l.stage == stage && l.kernel.entry == "gemv_hc_down_inject").with_context(|| format!("{stage:?} has no down launch"))?;
+            let input = |name: &str| launch.kernel.args.iter().position(|&a| a == name).map(|i| launch.args[i]).with_context(|| format!("{stage:?} binds no {name}"));
+            held.insert(stage, Hold { next, until, inputs: [input("state")?, input("block_output")?, input("injection")?] });
+        }
         let hybrid = plan.model.hybrid.as_ref().context("a prompt chunk needs a hybrid model")?;
         Ok(Self {
             tokens,
             lowrank_bytes: u64::from(tokens) * u64::from(hybrid.hc.lowrank) * 2,
-            values: Arena::overlay(&lifetimes)?,
+            values: Self::place(&lifetimes, &held)?,
             moe_scratch: [Combine::Atomic, Combine::Ordered].map(|mode| moe_prefill::scratch_bytes(layer, grouped, mode)),
             combine: Combine::Atomic,
             missing,
             tiled,
+            held,
+            lifetimes,
         })
     }
 
-    /// The same chunks with the combined streams of the mixers `stages` in rows, for a reader outside the target's stages.
-    pub fn keep_rows(mut self, stages: &[Stage]) -> Self {
+    /// The values' places with the mixers in `held` storing no streams, and what those read kept for the next mixer.
+    fn place(lifetimes: &BTreeMap<Buffer, Lifetime>, held: &BTreeMap<Stage, Hold>) -> Result<Arena> {
+        let mut lifetimes = lifetimes.clone();
+        for (&stage, hold) in held {
+            lifetimes.remove(&Buffer::Output(stage, "wide"));
+            for input in hold.inputs {
+                let whole = match input {
+                    Buffer::Null => continue, // the first mixer after the embedding or PLE has no pending output
+                    Buffer::View(from, name, _) => Buffer::Output(from, name),
+                    whole => whole,
+                };
+                let life = lifetimes.get_mut(&whole).with_context(|| format!("{stage:?} reads {whole:?}, which is not a value of the chunk"))?;
+                life.last = life.last.max(hold.until);
+            }
+        }
+        Arena::overlay(&lifetimes)
+    }
+
+    /// The same chunks with the combined streams of the mixers `stages` stored, in rows, for a reader outside the target's stages.
+    pub fn keep_rows(mut self, stages: &[Stage]) -> Result<Self> {
         self.tiled.retain(|stage| !stages.contains(stage));
-        self
+        self.held.retain(|stage, _| !stages.contains(stage));
+        self.values = Self::place(&self.lifetimes, &self.held)?;
+        Ok(self)
+    }
+
+    /// Whether `stage` is a mixer that does not store its combined streams: the next mixer reads what it read and adds both
+    /// block outputs ([`crate::hc_prefill::MixerChunk::held`]).
+    pub fn holds(&self, stage: Stage) -> bool {
+        self.held.contains_key(&stage)
+    }
+
+    /// The mixer before `stage`, if it left its streams to `stage`.
+    pub fn held_for(&self, stage: Stage) -> Option<Stage> {
+        self.held.iter().find(|(_, hold)| hold.next == stage).map(|(&from, _)| from)
     }
 
     /// Whether the combined streams that `stage` writes are in tiles ([`crate::hc_prefill::MixerChunk`]): with the one pass, those

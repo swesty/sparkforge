@@ -307,7 +307,7 @@ pub fn block_round(m: &Models<'_>, prompt: &[u32]) -> Result<Vec<Row>> {
                 block::ingest(&mut runner, &s, &drafter, &long, |range, stage, buffers| {
                     if ranges.last() != Some(range) { ranges.push(range.clone()); }
                     for (_, copy) in copies.iter().filter(|(t, _)| *t == stage) {
-                        let from = buffers.mixer(stage)?.1.state_out.ptr;
+                        let from = buffers.mixer(stage)?.1.state_out.context("a tapped mixer stores its streams")?.ptr;
                         sys::cuMemcpyDtoDAsync_v2(copy + (range.start * row_bytes) as u64, from, range.len() * row_bytes, s.cu_stream()).result()?;
                     }
                     Ok(())

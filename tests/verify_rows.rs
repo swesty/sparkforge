@@ -66,15 +66,15 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// MXFP8 and merges its MoE layer's two quantizers. SHA-1458 adds Flash Next's `ple_prefill_rows`; no plan changes. SHA-1597
 /// changes only Flash Next's source (its prefill mixers take streams in tiles and reordered down weights). SHA-1588 gives the
 /// grouped `gate_up` of Flash Next and Inkling at BM 128 two gate/up pairs a 512-thread block (the source, and the plans'
-/// `gate_up_pairs`, stages and shared memory). The digests are the
-/// first 16 hex digits of plan.json's SHA-256 and the cache key.
+/// `gate_up_pairs`, stages and shared memory). SHA-1621 changes only Flash Next's source (a prefill mixer can leave its
+/// streams to the next one). The digests are the first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
         ("configs/inkling-2-mini.json", "d773edc299a19163", "88a6c48f31163794"),
         ("configs/llama-3.1-8b.json", "49adf2582b2c7199", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "9a523785302552ea", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "771d38a0ffb450ae", "38846b4bedf30c72"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "0342e92b3561218c", "38846b4bedf30c72"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();
