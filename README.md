@@ -25,28 +25,29 @@ HyperConnection residuals).
 Qwen3.8 Flash Next NVFP4, one GB10 (spark-5), batch 1, greedy, same prompts for both engines.
 Full tables, sources and caveats are in **[docs/performance.md](docs/performance.md)**.
 
-| | decode, 4K / 32K | cold time to first token, 4K / 16K / 32K |
+| at `28d236a`, 2027-01-02 (SHA-914) | decode | cold time to first token, 4K / 16K / 32K / 128K |
 |---|---|---|
-| vLLM + b12x, production recipe (MTP k=4) | 43.0 / 42.9 tok/s | 1.38 s / 4.98 s / 10.1 s |
-| vLLM + b12x, MTP off | 28.3 / 28.2 tok/s | 1.22 s / 4.70 s / 9.6 s |
-| sparkforge, QSA attention rewritten (SHA-915) | 28.8 / 28.7 tok/s | 140 s / – / 1,129 s |
-| sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | – / **2.58 s** / – (prompt chunks, SHA-1361) |
+| vLLM + b12x, DFlash2 with 7 drafts, as spark-5 serves it | 60.8 tok/s on six real tasks | 1.62 / 5.43 / 10.6 / 47.8 s |
+| **sparkforge, DFlash2, drafts chosen every round** | **68.9 tok/s** on the same six | **0.85 / 2.52 / 5.0 / 21.0 s** |
+| vLLM + b12x, no speculation | 28.3 / 28.2 / 27.4 tok/s at 4K / 32K / 128K | 1.22 / 4.70 / 9.6 s / not measured cold |
+| **sparkforge, no speculation** | **31.6 † / 31.3 † / 30.5 tok/s** | – / **2.56 s** / – / 21.0 s |
+
+† The 4K figure is two runs and the 32K figure four. All six say `cpu_shared: yes` and are cited as an agreed exception: other programs used 1.6 to 2.2 cores for one 5 s reading
+while the checkpoint was being opened, more than a minute before the timed part.
 
 - **Answers can differ from run to run, even at temperature 0.** The default prompt path trades exact repeatability for speed. Pass
   `--repeatable` to `generate` for the same output every time from the same build, machine, prompt and options (above temperature 0, also the same `--seed`). It adds
   0.64 s to a 16K prompt (2.63 to 3.27 s) and takes 1.68 GB more memory; decode speed is the same. On the real checkpoint 30 of 30 questions
   got the same answer twice with it, and 16 of 30 without (SHA-1546).
-- **Decode** runs at 31.5–31.8 tok/s at 4K (31.5–31.8 ms a step), 11–12% faster than vLLM without speculation and 26–27%
-  behind its production recipe, which uses speculative decoding. The last gain came from storing `lm_head` and the
-  HyperConnection down matrices in a lossless 12-bit form: same output tokens, and 6,861 MB read per token in place
-  of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
-  merged as `c5b9214`; `main` has not been timed since.
-- **Time to first token:** a cold 16K prompt takes 2.58 s, 1.82× faster than vLLM without speculation and 1.72 times the
-  1.5 s target. Timed at `e5de448`, which keeps the HyperConnection mixers' streams in tiles (SHA-1597); 2.62 s on `main` before it, in the same session. SHA-1588's grouped `gate_up` (two gate/up pairs in one 512-thread block) took another 20 ms off in its own
-  pairs on `main` before SHA-1597, 2.61 against 2.63 s (medians of 4); the two together are not yet timed. Both have the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
+- **Decode without speculation** is 11% faster than vLLM's at 4K, 32K and 128K († above). A step reads 6,861 MB, which takes 26.1 ms at the measured
+  262.6 GB/s streaming-read peak; it takes 31.7 ms. Storing `lm_head` and the HyperConnection down matrices in a lossless 12-bit form took
+  477 MB off it, with the same output tokens.
+- **Decode with DFlash2** is ahead of vLLM's on each of the six tasks (code, arithmetic and prose at 4,000 and 16,000 tokens), by 5 to 37%, and 13% on average. vLLM is timed at an
+  HTTP client and sparkforge inside its process, which favors sparkforge by an amount not measured.
+- **Time to first token:** a cold 16K prompt takes 2.56 s, 1.83× faster than vLLM without speculation and 1.71 times the
+  1.5 s target. That is `28d236a`, the first timing of SHA-1597's tiled streams and SHA-1588's grouped `gate_up` together; it was 2.62 s before both. It has the PLE table on disk. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
   because more of the PLE table is read from the SSD. `--ple resident` keeps the table in GPU memory and copies the rows there:
-  the prose prompt then took 2.61 and 2.69 s against 2.81 s on disk at `7d9d957`, for 26.8 GiB more memory (SHA-1458). `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
-  are from when it fed the decode graph one token at a time. The GPU is never idle in a chunk, so only faster kernels can
+  the prose prompt then took 2.61 and 2.69 s against 2.81 s on disk at `7d9d957`, for 26.8 GiB more memory (SHA-1458). `--drafter` always does that, hence its 2.52 s. `generate` runs the prompt in chunks of up to 16,384 tokens. The GPU is never idle in a chunk, so only faster kernels can
   close the gap: the HyperConnection mixers took a third of it and the routed experts 28% at `f0842da`
   ([docs/performance.md](docs/performance.md), section 1).
 - **Prompt kernels timed alone** at 16K: the MoE layers 945 ms
@@ -61,9 +62,9 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
   Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
   seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
-- **Speculative decoding** (SHA-884, SHA-1545, SHA-775, SHA-1484, SHA-1432, SHA-1493): on the fleet's 8 A/B prompts, with the prompt fed token by
-  token, `generate --drafter` (the DFlash2 checkpoint) with a fixed 5 drafts a round decodes at **63.8 tok/s** (40.7 to 87.9 by prompt) and
-  `--mtp 3` (the checkpoint's own MTP layer) at 55.8, both with the same output ids as plain decode (31). vLLM does 60.9 with DFlash2
+- **Speculative decoding** (SHA-884, SHA-1545, SHA-775, SHA-1484, SHA-1432, SHA-1493): on the fleet's 8 A/B prompts
+  `generate --drafter` (the DFlash2 checkpoint) decodes at **70.0 tok/s** (46.5 to 94.5 by prompt) at `28d236a`. With the prompt fed token by token, a fixed 5 drafts a round read 63.8 and
+  `--mtp 3` (the checkpoint's own MTP layer) 55.8, both with the same output ids as plain decode (31). vLLM does 60.9 with DFlash2
   and 51.6 with its native MTP k=4, each at best over its sessions. Its rate includes HTTP streaming and sparkforge's does not, and the two engines ran on
   different days. At 5 drafts the gain over MTP is on code and arithmetic; on prose and chat the two are about level.
   By default the drafter's confidence now chooses 2, 4, 6 or 7 drafts every round (SHA-1545). Against a fixed 5 that is **7.8% faster** on the six of those prompts with a
@@ -340,7 +341,7 @@ decode and time to first token). In order of tokens/s at stake:
    `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
 3. **Speculative decoding:** the MTP layer (SHA-775) and DFlash2 (SHA-884) are in, with the draft count chosen every round by default (SHA-1545).
 4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364) and
-   `generate` runs them: a cold 16K prompt takes 2.58 s (SHA-1361, SHA-1430, SHA-1457, SHA-1597; vLLM: 4.70 s). Left: kernels 1.72 times as fast. Target: under 1.5 s.
+   `generate` runs them: a cold 16K prompt takes 2.56 s (SHA-1361, SHA-1430, SHA-1457, SHA-1588, SHA-1597; vLLM: 4.70 s). Left: kernels 1.71 times as fast. Target: under 1.5 s.
 5. **Serving:** tokenizer, chat template and parsers (SHA-779), an OpenAI-compatible server (SHA-780).
 6. **Autotune** (SHA-752), **paged KV and small batches** (SHA-753), **multi-Spark tensor parallel** over ConnectX-7 (SHA-754).
 7. **Model onboarding harness** (SHA-921 and its children): point sparkforge at a new model and let agents bring it in against a fixed judge.

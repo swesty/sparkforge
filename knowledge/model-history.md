@@ -21,7 +21,7 @@ and the end-to-end numbers at each stage. An agent onboarding the next model sho
 | Llama 3.1 8B, BF16 | PR #1 (2026-11-20), config shipped with the imported baseline | loaded from a real checkpoint, decoded end to end, prefilled with GEMMs | 15.5 / 15.0 / 12.1 tok/s at 1K / 4K / 32K against a planner ceiling of 15.5 / 15.1 / 12.2 | measured: PR #26 |
 | Qwen3-30B-A3B, BF16 | PR #1, config shipped with the baseline | every kernel generated and verified; never loaded or decoded end to end | 24.4 tok/s at 32K, a sum of isolated kernel times (planner ceiling 25.3) | measured: probes:runs/2026-12-01-SHA-baseline-main-835712a-* via `runs/progression.md` |
 | Qwen3-30B-A3B, `--format nvfp4` | PR #20 (SHA-756) | kernels generated and verified; no NVFP4 checkpoint loaded | 39.4 tok/s, summed kernel times (planner 43.5) | measured: PR #20 |
-| Qwen3.8 Flash Next, NVFP4 + MXFP8 | PR #9 (SHA-766, 2026-11-20) | runs end to end at batch 1 with greedy and temperature decode; prefill not built | 17.42 tok/s at 4K at `d73117e` on the SHA-774 branch (main not re-measured); 28.81 with the QSA attention rewrite (open PR #82); 29.88 with PDL on top (branch) | measured: SHA-774 comment, SHA-915 comment, `docs/performance.md` §1 |
+| Qwen3.8 Flash Next, NVFP4 + MXFP8 | PR #9 (SHA-766, 2026-11-20) | runs end to end at batch 1 with greedy and temperature decode; prefill not built | 17.42 tok/s at 4K at `d73117e` on the SHA-774 branch; 28.81 with the QSA attention rewrite (PR #82); 29.88 with PDL on top; 31.6 on `main` at `28d236a` | measured: SHA-774 comment, SHA-915 comment, `docs/performance.md` §1 |
 
 Qwen3-30B-A3B stops short because the dense binding refuses MoE and non-BF16 checkpoints (code: `src/weights.rs`,
 `bind`), and because its per-head q/k RMSNorm is not generated, so `sparkforge gaps configs/qwen3-30b-a3b.json` still
@@ -242,14 +242,14 @@ PLE rows on the host before each replay, and added greedy and Philox Gumbel-max 
 | Flash Next runtime | Flash Next | `d73117e` (PR #68 branch) | 21.22 | 17.42 | 17.24 | 16.89 | measured: SHA-774 comment; probes:SHA-774-flash-next-runtime/README.md §1, §4 |
 | + QSA attention rewrite | Flash Next | `14be126` (SHA-915, PR #82 open) | – | 28.81 | 28.65 | not re-measured | measured: probes:SHA-774-flash-next-runtime/README.md §5 |
 | + PDL | Flash Next | `45811d9` (SHA-948 branch) | – | 29.88 at position 4096 | – | – | measured: `docs/performance.md` §1, probes:SHA-948-pdl |
+| `main` after 12-bit storage | Flash Next | `28d236a` | – | 31.6 (2 runs, `cpu_shared: yes` while loading only) | 31.3 (4 runs, same) | 30.5 | measured: probes:SHA-914-final-bench/README.md |
 | vLLM + b12x, MTP off, for reference | Flash Next | vLLM `0.1.dev21553+gab86b7073` | – | 28.33 | 28.15 | 27.42 | measured: probes:SHA-774-flash-next-runtime/README.md §3 |
 
 The Flash Next 1K figure is the 1,024-token point of the context sweep. The PDL row's own PDL-off baseline was 29.35
 and 29.42, so PDL is worth about 0.5 tok/s, not the 1.1 between rows (`docs/performance.md` §1). Step time at 4K went
 57.2 → 34.2 → 33.3 ms (`docs/performance.md` §2). Time to first token was 140 s at 4K after
-SHA-915 (measured: same README §5), token by token. `generate` now runs prompts in chunks with prompt kernels (SHA-1361); not yet measured
-on the checkpoint.
-`main` itself has not been re-measured since PR #68 merged (`docs/performance.md` §1).
+SHA-915 (measured: same README §5), token by token. `generate` now runs prompts in chunks with prompt kernels (SHA-1361): 2.56 s for a
+cold 16K prompt and 21.0 s for 128K at `28d236a` (measured: probes:SHA-914-final-bench/README.md).
 
 ## Lessons for the next model
 
