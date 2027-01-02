@@ -316,7 +316,9 @@ The MoE mixer reads what the attention mixer read and adds both pending block ou
 | two mixers that both store | 12.85 ms | 12.88 ms | measured: the same runs |
 
 - **The engine gets about two thirds of the prototype's gain.** The prototype saved 0.56 to 0.65 ms a pair (measured: probes:SHA-1621-skip-stream-writes,
-  `skip-2.txt`). Why the rest is lost was not measured; the form that adds two outputs spills 68 bytes of registers, against 24 in the plain one.
+  `skip-2.txt`). One bench run of the forms at `13c9de0`: the attention mixer's combine and down 2.88 ms against 4.36 for the plain form, the MoE mixer's 4.91
+  (measured: the same directory, `forms-bench.txt`). What is left of the pair's 12.46 ms puts the attention mixer's `up_mx8`, which adds the pending output, at about 2.6 ms
+  against 1.88 (arithmetic from those times). A compiled form of `up` for that case is the next thing to try; untested.
 - **Compile forms; do not pass null pointers.** One kernel that tested `state_out` and `held_block` for null took 4.88 ms in place of 4.40 even where it
   skipped nothing (measured: probes:runs/2027-01-02-SHA-1621-pair1-auto-main to `-pair5-auto-change`). Its spill stores went from 24 to 80 bytes;
   that the spills are the cause is an inference. `hc_prefill_up` has registers to spare, and the same null test costs it nothing.
