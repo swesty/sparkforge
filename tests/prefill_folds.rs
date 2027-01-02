@@ -20,8 +20,8 @@ const FORMS: [(&str, &str); 3] =
 fn the_bf16_forms_are_the_kernels_from_before_the_mxfp8_ones() {
     let src = source();
     // The digests are of the bodies at `f9eb3e1`, before their templates took an output format, and for `hc_prefill_up` of the
-    // body from SHA-1597, which takes streams in tiles too.
-    for ((name, _), digest) in FORMS.into_iter().zip(["20a02575b574d415", "3a2a8a53c104c004", "9297501f8094eba7"]) {
+    // body from SHA-1621, which takes streams in tiles too and adds a block output that the down kernel left out of them.
+    for ((name, _), digest) in FORMS.into_iter().zip(["20a02575b574d415", "30faaf8d89b43172", "9297501f8094eba7"]) {
         let got: String = sha2::Sha256::digest(codegen::kernel_body(&src, name).unwrap()).iter().take(8).map(|b| format!("{b:02x}")).collect();
         assert_eq!(got, digest, "{name}");
     }
@@ -42,7 +42,7 @@ type Region = (&'static str, usize, usize);
 const REGIONS: [&[Region]; 3] = [
     &[("const int t = blk * C + tk, col = ", 2, 10)],
     &[("#pragma unroll\nfor (int q = 0; q < Q; ++q)\n#pragma unroll\nfor (int e = 0; e < 2; ++e) {\nconst int r = ", 2, 2), ("const int r = mt * 16 + (lane >> 2) + e * 8, h = ", 2, 5),
-        ("const unsigned c = reinterpret_cast<const unsigned*>(state + ", 1, 1), ("const float f = factors[", 2, 2), ("unsigned packed;", 4, 11)],
+        ("const float2 c = combined(", 1, 1), ("const float f = factors[", 2, 2), ("unsigned packed;", 4, 11)],
     &[("const size_t o = ", 1, 0), ("if (!live) return;", 1, 3), ("*(unsigned*)(out + o", 3, 15)],
 ];
 

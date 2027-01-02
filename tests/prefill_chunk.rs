@@ -164,6 +164,7 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
         let mut injection = 0;
         let mut mixed = None;
         let mut tiled = false;
+        let mut held: Option<(u64, u64)> = None;
         for stage in program.stages.iter().map(|item| item.stage) {
             match stage {
                 Stage::Embed => {
@@ -197,9 +198,18 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                             assert_eq!([p.rows, p.table, p.escapes], ["by_thread", "table", "escapes"].map(|part| named(&format!("{name}.bf12_{part}"))));
                         },
                     }
-                    assert_eq!((m.state_tiled, m.out_tiled), (std::mem::replace(&mut tiled, chunk.tiled(stage)), chunk.tiled(stage)), "{stage:?}");
-                    assert_eq!((m.state.ptr, m.pending.map(|p| (p.block.ptr, p.injection.ptr))), (state, pending.take()), "{stage:?}");
-                    (state, injection, mixed) = (m.state_out.ptr, m.injection_out.unwrap().ptr, Some(m.out));
+                    let places = |p: Option<sparkforge::hc_prefill::Pending>| p.map(|p| (p.block.ptr, p.injection.ptr));
+                    assert_eq!((m.state.ptr, m.state_tiled, places(m.pending), places(m.held)), (state, tiled, pending, held.take()), "{stage:?}");
+                    assert_eq!(m.state_out.is_none(), mixers.one_pass && matches!(stage, Stage::MixAttention { .. }), "{stage:?}");
+                    match m.state_out {
+                        // The next mixer gets this one's streams as they were and its pending output.
+                        None => held = pending.take(),
+                        Some(out) => {
+                            assert_eq!(m.out_tiled, chunk.tiled(stage), "{stage:?}");
+                            (state, tiled, pending) = (out.ptr, m.out_tiled, None);
+                        }
+                    }
+                    (injection, mixed) = (m.injection_out.unwrap().ptr, Some(m.out));
                 }
                 Stage::Gdn { layer } => {
                     let ([before, after], w, g) = x.gdn(stage).unwrap();
@@ -880,11 +890,12 @@ mod device {
         // SAFETY: the mixer's inputs are live, and it writes only these new buffers, which `read` waits for.
         let unrounded = |buffers: &ChunkBuffers<'_>, stage: Stage, tokens: usize| -> Vec<u16> {
             let (w, m) = buffers.mixer(stage).unwrap();
-            let own = [m.state_out, m.factors, m.partials, m.activated, m.injection_out.unwrap()].map(|s| stream.alloc_zeros::<u8>(s.bytes as usize).unwrap());
+            // A mixer that stores no streams has none to give a place.
+            let own = [m.state_out.unwrap_or(m.factors), m.factors, m.partials, m.activated, m.injection_out.unwrap()].map(|s| stream.alloc_zeros::<u8>(s.bytes as usize).unwrap());
             let out = stream.alloc_zeros::<u16>(tokens * hidden).unwrap();
             let [state_out, factors, partials, activated, injection] = [0, 1, 2, 3, 4].map(|i| Span { ptr: own[i].device_ptr(&stream).0, bytes: own[i].len() as u64 });
             let rows = Span { ptr: out.device_ptr(&stream).0, bytes: 2 * out.len() as u64 };
-            let again = MixerChunk { state_out, factors, partials, activated, injection_out: Some(injection), out: Rows::Bf16(rows), ..m };
+            let again = MixerChunk { state_out: m.state_out.map(|_| state_out), factors, partials, activated, injection_out: Some(injection), out: Rows::Bf16(rows), ..m };
             unsafe {
                 mixers.mixer(&w, &again, tokens as u32).unwrap();
                 read::<u16>(&stream, rows.ptr, tokens * hidden)

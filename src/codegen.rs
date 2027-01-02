@@ -8157,8 +8157,8 @@ pub const HC_PREFILL_UNPACK_ARGS: &[&str] = &["P_down", "table_down", "escapes_d
 pub const HC_PREFILL_REPACK_ARGS: &[&str] = &["W_down", "W_inject", "weights"];
 pub const HC_PREFILL_COMBINE_ARGS: &[&str] = &["state", "block", "injection", "state_out", "factors", "tokens"];
 pub const HC_PREFILL_DOWN_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_down", "W_inject", "partials", "activated", "injection", "tokens"];
-pub const HC_PREFILL_UP_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_up", "activated", "out", "tokens", "state_tiled"];
-pub const HC_PREFILL_UP_MX8_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_up", "activated", "out_q", "out_s", "tokens", "state_tiled"];
+pub const HC_PREFILL_UP_ARGS: &[&str] = &["state", "block", "pending_injection", "factors", "norm_weight", "W_up", "activated", "out", "tokens", "state_tiled"];
+pub const HC_PREFILL_UP_MX8_ARGS: &[&str] = &["state", "block", "pending_injection", "factors", "norm_weight", "W_up", "activated", "out_q", "out_s", "tokens", "state_tiled"];
 
 /// The generated mixer prefill kernels, in the order a mixer launches them, and the one that runs
 /// first when the plan stores down weights in 12 bits.
@@ -8170,7 +8170,7 @@ pub const HC_PREFILL_REPACK_KERNEL: &str = "hc_prefill_repack";
 pub const HC_PREFILL_UP_MX8_KERNEL: &str = "hc_prefill_up_mx8";
 /// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`, the default.
 pub const HC_PREFILL_ONE_PASS_KERNEL: &str = "hc_prefill_combine_down";
-pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "block", "pending_injection", "norm_weight", "weights", "state_out", "factors", "partials", "activated", "injection", "tokens",
+pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "held_block", "held_injection", "block", "pending_injection", "norm_weight", "weights", "state_out", "factors", "partials", "activated", "injection", "tokens",
     "state_tiled", "out_tiled"];
 
 /// What the mixer prefill kernels share.
@@ -8196,6 +8196,8 @@ struct Streams {
 };
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16(x)); }
 __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+// How much of a block output joins a stream.
+__device__ __forceinline__ float gate(bf16 injection) { return 2.f * sigmoid(__bfloat162float(injection) / S); }
 __device__ __forceinline__ uint4 pack8(const float (&f)[8]) {
   uint4 r; bf16* o = reinterpret_cast<bf16*>(&r);
 #pragma unroll
@@ -8391,9 +8393,10 @@ hc_prefill_down(const bf16* state, const float* factors, const float* norm_weigh
 const HC_PREFILL_UP: &str = r#"
 // The up product and the gated mean: a block owns UM tokens and UH hidden columns of all S streams.
 // out[h] = bf16(sum_s sigmoid(bf16(W_up[s H + h] . activated)) normalized[s H + h] / S), the normalized
-// value rebuilt with decode's rounding. The gates stay in registers.
+// value rebuilt with decode's rounding. The gates stay in registers. `state` is the combined streams or, with `block`, the streams
+// that the down kernel read, if it did not store the combined ones: then the block output joins them here, rounded as it did there.
 extern "C" __global__ void __launch_bounds__(hc_prefill_ns::U_THREADS, @U_BLOCKS@)
-@NAME@(const bf16* state, const float* factors, const float* norm_weight, const bf16* W_up, const bf16* activated, @OUT@, int tokens, int state_tiled) {
+@NAME@(const bf16* state, const bf16* block, const bf16* pending_injection, const float* factors, const float* norm_weight, const bf16* W_up, const bf16* activated, @OUT@, int tokens, int state_tiled) {
   using namespace hc_prefill_ns;
   constexpr int A_BYTES = UM * K * 2, B_BYTES = S * UH * K * 2, STEPS = L / K, WARPS_N = U_THREADS / 32 / (UM / 16), Q = UH / 8 / WARPS_N;
   static_assert(WARPS_N * Q * 8 == UH, "up tile");
@@ -8412,7 +8415,19 @@ extern "C" __global__ void __launch_bounds__(hc_prefill_ns::U_THREADS, @U_BLOCKS
       const int r = j / (S * LINES), k = j % (S * LINES);
       if (r < rows) ask_l2(state + at.at(m0, r, k / LINES, h0 + k % LINES * 16));
     }
+    if (block) for (int j = t; j < rows * LINES; j += U_THREADS) ask_l2(block + (size_t)(m0 + j / LINES) * H + h0 + j % LINES * 16);
   }
+  // Columns h and h + 1 of combined stream s of the block's row r.
+  auto combined = [&](int r, int s, int h) {
+    const unsigned c = reinterpret_cast<const unsigned*>(state + at.at(m0, r, s, h))[0];
+    float2 v = make_float2(__uint_as_float(c << 16), __uint_as_float(c & 0xffff0000u));
+    if (block) {
+      const unsigned b = reinterpret_cast<const unsigned*>(block + (size_t)(m0 + r) * H + h)[0];
+      const float g = gate(pending_injection[(size_t)(m0 + r) * S + s]);
+      v.x = bf(v.x + g * __uint_as_float(b << 16)); v.y = bf(v.y + g * __uint_as_float(b & 0xffff0000u));
+    }
+    return v;
+  };
   auto load = [&](int i) {
     if (i < STEPS) {
       for (int j = t; j < UM * CH; j += U_THREADS) copy16(A(i) + slot(j / CH, j % CH), activated + (size_t)(m0 + min(j / CH, rows - 1)) * L + i * K + j % CH * 8);
@@ -8458,10 +8473,10 @@ const HC_PREFILL_UP_BF16: &str = r#"#pragma unroll
       float o0 = 0.f, o1 = 0.f;
 #pragma unroll
       for (int s = 0; s < S; ++s) {
-        const unsigned c = reinterpret_cast<const unsigned*>(state + at.at(m0, r, s, h))[0];
+        const float2 c = combined(r, s, h);
         const float2 w = reinterpret_cast<const float2*>(norm_weight + s * H + h)[0];
         const float f = factors[(size_t)(m0 + r) * S + s];
-        const float u0 = __uint_as_float(c << 16) * f, u1 = __uint_as_float(c & 0xffff0000u) * f;
+        const float u0 = c.x * f, u1 = c.y * f;
         o0 += bf(u0 + u0 * w.x) * sigmoid(bf(acc[s][q][2 * e]));
         o1 += bf(u1 + u1 * w.y) * sigmoid(bf(acc[s][q][2 * e + 1]));
       }
@@ -8488,10 +8503,10 @@ const HC_PREFILL_UP_MX8: &str = r#"  static_assert(Q == 4 && UH == 32, "a warp h
       float o0 = 0.f, o1 = 0.f;
 #pragma unroll
       for (int s = 0; s < S; ++s) {
-        const unsigned c = reinterpret_cast<const unsigned*>(state + at.at(m0, rr, s, h))[0];
+        const float2 c = combined(rr, s, h);
         const float2 w = reinterpret_cast<const float2*>(norm_weight + s * H + h)[0];
         const float x = factors[(size_t)(m0 + rr) * S + s];
-        const float u0 = __uint_as_float(c << 16) * x, u1 = __uint_as_float(c & 0xffff0000u) * x;
+        const float u0 = c.x * x, u1 = c.y * x;
         o0 += bf(u0 + u0 * w.x) * sigmoid(bf(acc[s][q][2 * e]));
         o1 += bf(u1 + u1 * w.y) * sigmoid(bf(acc[s][q][2 * e + 1]));
       }
@@ -8519,8 +8534,10 @@ const HC_PREFILL_ONE_PASS: &str = r#"
 // of a tile's four blocks adds the partial sums in stream order and writes the activated rows and the next
 // mixer's injection as `hc_prefill_down` does. factors are `hc_prefill_combine`'s, and so are the values of state_out. The
 // weights are in the order of the steps, [stream][step][row][K] with the injection rows last, so a step's are one piece.
+// Without `state_out` the combined streams are not stored, and the mixer after this one gets this one's `state` and, as its `held` output,
+// this one's pending output: it adds both, rounding after each, so its streams have the bits they would have had.
 extern "C" __global__ void __launch_bounds__(hc_prefill_ns::D_THREADS, @D_BLOCKS@)
-hc_prefill_combine_down(const bf16* state, const bf16* block, const bf16* pending_injection, const float* norm_weight, const bf16* weights,
+hc_prefill_combine_down(const bf16* state, const bf16* held_block, const bf16* held_injection, const bf16* block, const bf16* pending_injection, const float* norm_weight, const bf16* weights,
     bf16* state_out, float* factors, float* partials, bf16* activated, bf16* injection, int tokens,
     int state_tiled, int out_tiled) {
   using namespace hc_prefill_ns;
@@ -8544,19 +8561,26 @@ hc_prefill_combine_down(const bf16* state, const bf16* block, const bf16* pendin
   const Streams in(state_tiled), to(out_tiled);
   // Null for a row past the chunk, and without a pending block output: there is nothing to point at.
   const bf16* const row = live ? state + in.at(m0, ar, s, 0) : nullptr;
-  bf16* const row_out = live ? state_out + to.at(m0, ar, s, 0) : nullptr;
+  bf16* const row_out = live && state_out ? state_out + to.at(m0, ar, s, 0) : nullptr;
+  const bf16* const held = live && held_block ? held_block + (size_t)(m0 + ar) * H : nullptr;
   const bf16* const pending = live && block ? block + (size_t)(m0 + ar) * H : nullptr;
-  const float g = live && block ? 2.f * sigmoid(__bfloat162float(pending_injection[(size_t)(m0 + ar) * S + s]) / S) : 0.f;
-  uint4 next = make_uint4(0, 0, 0, 0), add = next;
+  const float g = live && block ? gate(pending_injection[(size_t)(m0 + ar) * S + s]) : 0.f;
+  const float g_held = live && held_block ? gate(held_injection[(size_t)(m0 + ar) * S + s]) : 0.f;
+  uint4 next = make_uint4(0, 0, 0, 0), add = next, add_held = next;
   auto fetch = [&](int i) {
     if (!live || i >= STEPS) return;
     next = reinterpret_cast<const uint4*>(row + i * in.step + ac * 8)[0];
     if (block) add = reinterpret_cast<const uint4*>(pending + i * K + ac * 8)[0];
+    if (held_block) add_held = reinterpret_cast<const uint4*>(held + i * K + ac * 8)[0];
   };
   // The four blocks of a tile read the same block output, so they take turns to ask for its runs.
   auto ahead = [&](int r) {
     if (!live || r * RUN >= STEPS) return;
-    for (int k = r * RUN * K + ac * 16; k < (r + 1) * RUN * K; k += CH * 16) { ask_l2(row + k / K * in.step + k % K); if (block && s == r % S) ask_l2(pending + k); }
+    for (int k = r * RUN * K + ac * 16; k < (r + 1) * RUN * K; k += CH * 16) {
+      ask_l2(row + k / K * in.step + k % K);
+      if (block && s == r % S) ask_l2(pending + k);
+      if (held_block && s == (r + 2) % S) ask_l2(held + k);
+    }
   };
   // The padding rows are left as they are: their sums are not used.
   const uint4* const mine = reinterpret_cast<const uint4*>(weights) + (size_t)s * STEPS * (L + S) * CH;
@@ -8573,11 +8597,17 @@ hc_prefill_combine_down(const bf16* state, const bf16* block, const bf16* pendin
       unpack8(next, c);
       unpack8(add, b);
       load8f(norm_weight + s * H + i * K + ac * 8, w);
+      if (held_block) {
+        float e[8];
+        unpack8(add_held, e);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) c[q] = bf(c[q] + g_held * e[q]);
+      }
       if (block) {
 #pragma unroll
         for (int q = 0; q < 8; ++q) c[q] = bf(c[q] + g * b[q]);
       }
-      reinterpret_cast<uint4*>(row_out + i * to.step + ac * 8)[0] = block ? pack8(c) : next;
+      if (state_out) reinterpret_cast<uint4*>(row_out + i * to.step + ac * 8)[0] = block ? pack8(c) : next;
       // A step's squares first: added one by one to the running sum, small ones could all round away.
       float sq = 0.f;
 #pragma unroll

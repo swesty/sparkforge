@@ -673,7 +673,7 @@ const VECTOR_WEIGHT_ARGS: [&str; 16] =
 const FILTER_WEIGHT_ARGS: [&str; 2] = ["filter", "conv_w"];
 const MATRIX_WEIGHT_ARGS: [&str; 19] = ["W", "SF", "gscale", "S", "W_down", "W_inject", "W_up", "Wd", "Wgu", "Ws", "Ss", "g", "table", "rows", "global_scale",
     "ws2", "input_scale", "SW", "mapW"];
-const NO_WEIGHT_ARGS: [&str; 107] = [
+const NO_WEIGHT_ARGS: [&str; 109] = [
     "A", "C", "M", "v", "partials", "n", "flag", "gate_up", "seed", "rng_offset", "x", "y", "out", "logits", "token",
     "pos", "history", "wide", "part_ml", "part_acc", "q", "k_cache", "v_cache", "pos_p", "scale", "qkv", "start",
     "scale_log2", "v_bad", "experts", "partial", "count", "in", "state_in", "state_out", "conv_in", "conv_out",
@@ -681,7 +681,7 @@ const NO_WEIGHT_ARGS: [&str; 107] = [
     "key", "value", "position", "embedding", "idx_qk", "raw_ring", "comp", "q_out", "scores", "selected", "projection",
     "keys", "values", "h", "d", "eps", "temperature", "sample_start", "row_token", "row_weight", "tiles", "tile_count", "inter",
     "group", "tokens", "slot_row", "acc", "down_rows", "counts", "shared_out", "k",
-    "K", "s", "SA", "mapA", "token_ids", "tail", "injection_stride", "factors", "activated", "pending_injection", "compressed", "index_queries", "rope", "list", "gates",
+    "K", "s", "SA", "mapA", "token_ids", "tail", "injection_stride", "factors", "activated", "pending_injection", "held_block", "held_injection", "compressed", "index_queries", "rope", "list", "gates",
     "q4", "out_q", "out_s", "y_q", "y_s",
     // `ple_prefill_rows`'s tables, which the chunk runner writes: the n-gram hash's multipliers, each
     // head's rows and first row, and the resident PLE shards' device addresses (SHA-1458).

@@ -1,7 +1,8 @@
 //! The HyperConnection mixers over a prompt chunk (OpenSpec change `add-hc-prefill`,
 //! gpu-verification): every kernel against f64, each from the device's output of the kernel before
-//! it; a split chunk against a whole one; both against the one-token decode kernels; and streams in
-//! tiles against the same streams in rows, bit for bit.
+//! it; a split chunk against a whole one; both against the one-token decode kernels; and, bit for bit,
+//! streams in tiles against the same streams in rows, and two mixers that store their streams once against
+//! two that store them twice.
 use super::moe_prefill::par_map;
 use super::mx8_rows::{exact, Mx8Rows};
 use super::{cfg, gemm_row, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
@@ -193,7 +194,7 @@ impl Device {
         MixerChunk {
             state: row(&self.state, shape.wide()), state_tiled: false, out_tiled: false,
             pending: (kind != Kind::First).then(|| Pending { block: row(&self.block, shape.h), injection: row(&self.injection, shape.s) }),
-            state_out: row(&self.state_out, shape.wide()), factors: from(span(s, &self.factors), at * shape.s * 4), partials: span(s, &self.partials),
+            held: None, state_out: Some(row(&self.state_out, shape.wide())), factors: from(span(s, &self.factors), at * shape.s * 4), partials: span(s, &self.partials),
             activated: row(&self.activated, shape.l), injection_out: (kind != Kind::Final).then(|| row(&self.injection_out, shape.s)), out: Rows::Bf16(row(&self.out, shape.h)),
         }
     }
@@ -316,6 +317,7 @@ impl Ctx<'_> {
         all = all.max(self.mixer_split(run, host, dev, shape)?);
         if run.one_pass {
             all = all.max(self.mixer_tiled(run, host, dev, shape)?);
+            all = all.max(self.mixer_pair(run, host, dev, shape)?);
         }
         if self.o.bench {
             self.mixer_bench(run, host, dev, shape, all)?;
@@ -566,7 +568,7 @@ impl Ctx<'_> {
                     for p in &down_weights {
                         b.arg(p);
                     }
-                    b.arg(&c.state.ptr).arg(&pending.block.ptr).arg(&pending.injection.ptr).arg(&w.norm.ptr).arg(&c.state_out.ptr).arg(&normed.ptr).arg(&row.ptr)
+                    b.arg(&c.state.ptr).arg(&pending.block.ptr).arg(&pending.injection.ptr).arg(&w.norm.ptr).arg(&c.state_out.expect("stored").ptr).arg(&normed.ptr).arg(&row.ptr)
                         .launch(cfg(down.0.grid, down.0.block, down.0.dyn_smem))?;
                     s.launch_builder(up.1).arg(&w.up.ptr).arg(&row.ptr).arg(&normed.ptr).arg(&out.ptr).launch(cfg(up.0.grid, up.0.block, up.0.dyn_smem))?;
                 }
@@ -631,6 +633,82 @@ impl Ctx<'_> {
         Ok(all)
     }
 
+    /// Two mixers in a row of which only the second stores the streams give what two that both store them give: every output of both,
+    /// bitwise. The first has no pending block output or one; the second adds the first's output. The layouts are those a chunk has:
+    /// tiles, but rows where the first reads what the embedding, PLE or a drafter's tap left, and where the second writes for the final mixer.
+    /// The short lengths have buffers of their own, as filling and reading back the whole chunk's for each would take minutes.
+    fn mixer_pair(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape) -> Result<f64> {
+        let longest = run.plan.tokens as usize;
+        let short: Vec<_> = LENGTHS.into_iter().filter(|&t| t < longest).collect();
+        let mut all = self.mixer_pair_at(run, x, dev, shape, longest)?;
+        if let Some(&most) = short.iter().max() {
+            let head = Host { state: x.state[..most * shape.wide()].to_vec(), block: x.block[..most * shape.h].to_vec(), injection: x.injection[..most * shape.s].to_vec(),
+                norm: x.norm.clone(), w_down: x.w_down.clone(), w_inject: x.w_inject.clone(), w_up: x.w_up.clone() };
+            let rows = most + run.plan.down.tokens.max(run.plan.up.tokens) as usize;
+            let mut dev = Device::new(&self.e.stream().clone(), &head, shape, run.plan, rows, most as u32, shape.np)?;
+            for tokens in short {
+                all = all.max(self.mixer_pair_at(run, &head, &mut dev, shape, tokens)?);
+            }
+        }
+        Ok(all)
+    }
+
+    /// [`Ctx::mixer_pair`] of `tokens` tokens, with the operands `x` that `dev` holds.
+    fn mixer_pair_at(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape, tokens: usize) -> Result<f64> {
+        let s = self.e.stream().clone();
+        let tile = (run.plan.down.tokens as usize, run.plan.down.k as usize);
+        let covers: Vec<_> = run.names().into_iter().chain(run.plan.quantize.then_some(HC_PREFILL_UP_MX8_KERNEL)).collect();
+        let whole = (x.state.len() / shape.wide()).next_multiple_of(tile.0) * shape.wide();
+        let state = s.memcpy_stod(&shape.tiled(&x.state, tile, whole))?;
+        // Between the two mixers: the streams if the first stores them, its output and its injections.
+        let between = s.alloc_zeros::<u16>(whole)?;
+        let (mut block, mut injection) = (s.alloc_zeros::<u16>(dev.out.len())?, s.alloc_zeros::<u16>(dev.injection_out.len())?);
+        let (mut differ, mut mx8, mut clean) = (0, 0, true);
+        for (kind, state_tiled, out_tiled) in [(Kind::First, false, true), (Kind::Combining, false, true), (Kind::Combining, true, true), (Kind::Combining, true, false)] {
+            let mut stored: Vec<Outputs> = vec![];
+            for store in [true, false] {
+                let first = dev.chunk(&s, shape, 0, kind);
+                let first = MixerChunk { state: if state_tiled { span(&s, &state) } else { first.state }, state_tiled,
+                    state_out: store.then(|| span(&s, &between)), out_tiled: true, ..first };
+                let second = dev.chunk(&s, shape, 0, Kind::Combining);
+                let second = MixerChunk { state: if store { span(&s, &between) } else { first.state }, state_tiled: store || state_tiled,
+                    pending: Some(Pending { block: span(&s, &block), injection: span(&s, &injection) }),
+                    held: if store { None } else { first.pending }, out_tiled, ..second };
+                for (at, (c, kind)) in [(&first, kind), (&second, Kind::Combining)].into_iter().enumerate() {
+                    dev.reset(&s)?;
+                    let w = dev.weights(&s, kind);
+                    // SAFETY: the ranges are live allocations.
+                    unsafe { run.mixer(&w, c, tokens as u32)? };
+                    let (mut o, [state_clean, down_clean, up_clean]) = dev.read(&s, run.plan, shape, tokens, tokens, kind)?;
+                    // The first has no business in `state_out`; tiles pad the second's rows, which the comparison below guards.
+                    clean &= down_clean && up_clean && if at == 1 { out_tiled || state_clean } else { o.state.iter().all(|&v| v == POISON) };
+                    if let Some(out) = &dev.out_mx8 {
+                        // SAFETY: as above; the call left every input of the up kernel.
+                        unsafe { run.up(&w, &MixerChunk { out: out.from(&s, 0), ..*c }, tokens as u32)? };
+                        mx8 += out.differ(&s, &o.out[..tokens * shape.h])?;
+                    }
+                    if at == 0 {
+                        s.memcpy_dtod(&dev.out, &mut block)?;
+                        s.memcpy_dtod(&dev.injection_out, &mut injection)?;
+                        o.state = vec![];
+                    }
+                    if store {
+                        stored.push(o);
+                        continue;
+                    }
+                    let (a, b) = (o, &stored[at]);
+                    let wrong = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+                    differ += wrong(&a.state, &b.state) + wrong(&a.activated, &b.activated) + wrong(&a.injection, &b.injection) + wrong(&a.out, &b.out)
+                        + a.factors.iter().zip(&b.factors).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                }
+            }
+        }
+        let err = past(exact(differ + mx8), clean);
+        self.push_covering(ROW, &covers, format!("{tokens} tok, two mixers that store their streams once against twice: {differ} values and {mx8} MXFP8 bytes differ{}",
+            if clean { "" } else { ", WRITES PAST ITS BUFFERS" }), err, None, 0.0);
+        Ok(err)
+    }
+
     /// Cold-L2 medians of each kernel and of the whole combining mixer at the plan's tokens, every row
     /// with the checks' error. The one pass runs on streams in tiles, as most of a chunk's mixers do, and then the mixer on rows.
     fn mixer_bench(&mut self, run: &HcPrefill, host: &Host, dev: &Device, shape: &Shape, err: f64) -> Result<()> {
@@ -691,6 +769,21 @@ impl Ctx<'_> {
             // SAFETY: the ranges are `dev`'s live allocations, checked above.
             let mixer = time_us_cold(&s, ev, || unsafe { run.mixer(&w, &rows, tokens) })?;
             self.push_covering(ROW, &covers, format!("{t} tok: bench, streams in rows, one mixer {:.2} ms, {mixer}", mixer.median / 1e3), err, Some(mixer.median), bytes as f64);
+            // A layer's two mixers, the first with the MXFP8 output that a chunk's has, and a block output of its own for the second.
+            let between = s.alloc_zeros::<u16>(t.next_multiple_of(tile.0) * wide)?;
+            let block = s.memcpy_stod(&host.block)?;
+            let pending = Pending { block: span(&s, &block), injection: span(&s, &dev.injection) };
+            let out = dev.out_mx8.as_ref().map_or(c.out, |rows| rows.from(&s, 0));
+            let twice = [MixerChunk { state_out: Some(span(&s, &between)), out, ..c }, MixerChunk { state: span(&s, &between), pending: Some(pending), ..c }];
+            let once = [MixerChunk { state_out: None, out, ..c }, MixerChunk { pending: Some(pending), held: c.pending, ..c }];
+            for (pair, what, moved) in [(once, "once, as a layer does", 2 * bytes + 2 * t * h * 2 - matrix(t)), (twice, "twice", 2 * bytes)] {
+                for c in &pair {
+                    crate::hc_prefill::check_mixer(run.plan, run.one_pass, &w, c, tokens)?;
+                }
+                // SAFETY: the ranges are live allocations, checked above.
+                let time = time_us_cold(&s, ev, || pair.iter().try_for_each(|c| unsafe { run.mixer(&w, c, tokens) }))?;
+                self.push_covering(ROW, &covers, format!("{t} tok: bench, two mixers that store their streams {what} {:.2} ms, {time}", time.median / 1e3), err, Some(time.median), moved as f64);
+            }
         }
         Ok(())
     }

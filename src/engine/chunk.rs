@@ -171,15 +171,19 @@ impl<'a> ChunkBuffers<'a> {
             }
         };
         let weights = MixerWeights { norm: arg("norm_weight")?, down, up: self.span(self.bound_as(stage, "gemv_hc_up", "W_up")?)? };
-        let pending = match self.bound_as(stage, DOWN, "block_output")? {
+        let pending = |stage| anyhow::Ok(match self.bound_as(stage, DOWN, "block_output")? {
             Buffer::Null => None,
-            block => Some(hc_prefill::Pending { block: self.span(block)?, injection: arg("injection")? }),
-        };
+            block => Some(hc_prefill::Pending { block: self.span(block)?, injection: self.span(self.bound_as(stage, DOWN, "injection")?)? }),
+        });
+        // Behind a mixer that stored no streams, this one starts from what that one read.
+        let before = self.chunk.held_for(stage);
+        let state = self.bound_as(before.unwrap_or(stage), DOWN, "state")?;
         let (rows, injection) = (own("down")?, self.span(Buffer::View(stage, "down", 0))?);
         let out = self.span(self.bound_as(stage, "gemv_hc_up", "out")?)?;
-        let state_tiled = matches!(self.bound_as(stage, DOWN, "state")?, Buffer::Output(from, _) if self.chunk.tiled(from));
+        let state_tiled = matches!(state, Buffer::Output(from, _) if self.chunk.tiled(from));
         Ok((weights, MixerChunk {
-            state: arg("state")?, state_tiled, pending, state_out: arg("state_out")?, out_tiled: self.chunk.tiled(stage), factors: own("factors")?, partials: own("partials")?,
+            state: self.span(state)?, state_tiled, pending: pending(stage)?, held: before.map(pending).transpose()?.flatten(),
+            state_out: if self.chunk.holds(stage) { None } else { Some(arg("state_out")?) }, out_tiled: self.chunk.tiled(stage), factors: own("factors")?, partials: own("partials")?,
             activated: Span { ptr: rows.ptr, bytes: injection.ptr - rows.ptr }, injection_out: Some(injection),
             out: if matches!(stage, Stage::MixAttention { .. }) { Rows::Mx8(quantized(out)) } else { Rows::Bf16(out) },
         }))

@@ -1604,6 +1604,20 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
             }
         }
     }
+    // A layer's first mixer stores no streams. Its second reads what the first read, so that lives until then.
+    for layer in 0..48 {
+        let launches = |stage| bound.launches.iter().enumerate().filter(move |(_, l)| l.stage == stage);
+        let until = launches(Stage::MixMoe { layer }).map(|(i, _)| i).max().unwrap();
+        let first = Stage::MixAttention { layer };
+        assert!(last_read.remove(&Buffer::Output(first, "wide")).is_some());
+        for &arg in launches(first).flat_map(|(_, l)| &l.args) {
+            if let Buffer::Output(stage, name) | Buffer::View(stage, name, _) = arg {
+                if stage != first {
+                    last_read.insert(Buffer::Output(stage, name), until);
+                }
+            }
+        }
+    }
     let mut live: Vec<Buffer> = vec![];
     let mut peak = 0;
     for stage in &program.stages {
@@ -1618,8 +1632,8 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
         }
         peak = peak.max(live.iter().map(|&v| bytes(v)).sum::<u64>());
     }
-    // A mixer holds the state, block and injection it reads and the three it writes.
-    assert_eq!(peak, 2 * (wide + narrow + down));
+    // A layer's second mixer holds the state and the two blocks and injections it reads, and the three values it writes.
+    assert_eq!(peak, 2 * wide + 3 * (narrow + down));
     // Its own scratch: a factor per stream, 328 f32 partial sums per stream of each token, and its reordered down weights.
     let mixer = Stage::MixMoe { layer: 7 };
     let own = [("factors", 16_384 * 4 * 4), ("partials", 16_384 * 4 * 328 * 4), ("weights", 324 * 2560 * 4 * 2)];
@@ -1641,7 +1655,7 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
             assert_eq!(bytes(Buffer::Output(item.stage, name)), *size, "{:?} {name}", item.stage);
         }
     }
-    let during: Vec<_> = [Buffer::Output(attention, "wide"), Buffer::Output(attention, "down"), Buffer::Output(gdn, "block")].into_iter()
+    let during: Vec<_> = [Buffer::Output(Stage::Embed, "wide"), Buffer::Output(attention, "down"), Buffer::Output(gdn, "block")].into_iter()
         .chain(["wide", "down", "mixed", "factors", "partials"].map(|name| Buffer::Output(Stage::MixMoe { layer: 0 }, name))).map(range).collect();
     for (i, a) in during.iter().enumerate() {
         assert!(during[i + 1..].iter().all(|b| a.end <= b.start || b.end <= a.start), "{during:?}");
@@ -1659,15 +1673,17 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     for (i, a) in during.iter().enumerate() {
         assert!(during[i + 1..].iter().all(|b| a.end <= b.start || b.end <= a.start), "{during:?}");
     }
-    // A QSA stage needs the state, the mixer's row and injection, its output and its own.
-    let before = Stage::MixAttention { layer: match qsa { Stage::Qsa { layer } => layer, _ => unreachable!() } };
-    let during: Vec<_> = [Buffer::Output(before, "wide"), Buffer::Output(before, "down"), Buffer::Output(before, "mixed"), Buffer::Output(qsa, "block")]
+    // A QSA stage needs the mixer's row and injection, its output and its own, beside what waits for the layer's second mixer: the
+    // streams, block output and injection that the first one read.
+    let Stage::Qsa { layer } = qsa else { unreachable!() };
+    let before = (Stage::MixAttention { layer }, Stage::MixMoe { layer: layer - 1 }, Stage::Moe { layer: layer - 1 });
+    let during: Vec<_> = [Buffer::Output(before.1, "wide"), Buffer::Output(before.1, "down"), Buffer::Output(before.2, "block"), Buffer::Output(before.0, "down"), Buffer::Output(before.0, "mixed"), Buffer::Output(qsa, "block")]
         .into_iter().chain(qsa_own.map(|(name, _)| Buffer::Output(qsa, name))).map(range).collect();
     for (i, a) in during.iter().enumerate() {
         assert!(during[i + 1..].iter().all(|b| a.end <= b.start || b.end <= a.start), "{during:?}");
     }
     // So does a GDN stage.
-    let during: Vec<_> = [Buffer::Output(attention, "wide"), Buffer::Output(attention, "down"), Buffer::Output(attention, "mixed"), Buffer::Output(gdn, "block")]
+    let during: Vec<_> = [Buffer::Output(Stage::Embed, "wide"), Buffer::Output(attention, "down"), Buffer::Output(attention, "mixed"), Buffer::Output(gdn, "block")]
         .into_iter().chain(gdn_own.map(|(name, _)| Buffer::Output(gdn, name))).map(range).collect();
     for (i, a) in during.iter().enumerate() {
         assert!(during[i + 1..].iter().all(|b| a.end <= b.start || b.end <= a.start), "{during:?}");
@@ -1675,11 +1691,11 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     // The PLE stage needs the most: the layers' projections read MXFP8 rows that nothing holds in BF16 as well.
     let live = wide + down + narrow + wide + own.iter().map(|o| o.1).sum::<u64>();
     for layer in [&gdn_own[..], &qsa_own[..]] {
-        assert!(wide + down + mixed + narrow + layer.iter().map(|o| o.1).sum::<u64>() < live);
+        assert!(wide + 2 * (down + narrow) + mixed + layer.iter().map(|o| o.1).sum::<u64>() < live);
     }
-    // First-fit placement leaves less in gaps than a block output and one mixer's MXFP8 rows take.
+    // First-fit placement leaves less in gaps than two block outputs take.
     let peak = chunk.values().bytes();
-    assert!((live..live + narrow + mixed).contains(&peak), "{peak} for {live} live");
+    assert!((live..live + 2 * narrow).contains(&peak), "{peak} for {live} live");
 
     // The MoE scratch: the layer's planned buffers, 16,384 quantized rows of 2,560 and 163,840 of 640.
     let quant = |n: u64| sparkforge::fp4::quant_row_bytes(n as usize) as u64;
@@ -1697,13 +1713,13 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     let short = ChunkPlan::new(&program, &bound, 100).unwrap();
     let held = |stage| { let r = short.values().range(Buffer::Output(stage, "wide")).unwrap(); r.end - r.start };
     // Streams that only mixers read are in whole tiles of 128 tokens.
-    assert_eq!((short.tokens(), held(Stage::Embed), held(attention)), (100, 100 * 2560 * 4 * 2, 128 * 2560 * 4 * 2));
+    assert_eq!((short.tokens(), held(Stage::Embed), held(Stage::MixMoe { layer: 7 })), (100, 100 * 2560 * 4 * 2, 128 * 2560 * 4 * 2));
     assert!(ChunkPlan::new(&program, &bound, 0).is_err());
 }
 
 #[test]
 fn a_chunk_plan_names_the_missing_kernels_and_the_state_they_owe_decode() {
-    use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
+    use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::DecodeProgram};
     let plan = plan_of(&spec_of(&raw()).unwrap());
     let generated = codegen::generate(&plan);
     let program = DecodeProgram::build(&plan, 1).unwrap();

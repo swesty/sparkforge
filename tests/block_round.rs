@@ -290,8 +290,10 @@ fn both_models_are_admitted_together() {
     let step = program.bind_with_sampling(&g, false).unwrap();
     let chunk = || ChunkPlan::new(&program, &step, 100).unwrap();
     let prepare = |capacity, chunk| DecodeMemory::prepare_block_round(&program, &bound(), &ck, capacity, chunk, (&drafter, &drafter_plan), 8);
-    // The target alone, with the same arena: 5 provisional positions and 6 history slots.
-    let target = DecodeMemory::prepare(&program, &bound(), &ck, PleMode::Resident, 128 + 5, 6, Some(chunk())).unwrap();
+    // The target alone, with the same arena, 5 provisional positions and 6 history slots, and the same chunk, whose tapped
+    // mixers store their streams.
+    let taps = program.drafter_places(&drafter_plan).unwrap().taps;
+    let target = DecodeMemory::prepare(&program, &bound(), &ck, PleMode::Resident, 128 + 5, 6, Some(chunk().keep_rows(&taps).unwrap())).unwrap();
     let both = prepare(128, Some(chunk())).unwrap();
     assert_eq!((both.weights().bytes, both.arena().bytes()), (target.weights().bytes, target.arena().bytes()));
     let own = drafter.copy_bytes() + drafter.overhead_bytes(&drafter_plan);

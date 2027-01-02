@@ -217,7 +217,7 @@ mod device {
                 let (k, f) = self.add;
                 s.launch_builder(f).arg(&b.ptr).arg(&e.ptr).arg(&a.ptr).launch(grid(k))?;
                 self.mixers.mixer(&self.mixer, &MixerChunk {
-                    state: a, state_tiled: false, pending: None, state_out: b, out_tiled: false, factors: at("factors")?, partials: at("partials")?, activated: at("activated")?,
+                    state: a, state_tiled: false, pending: None, held: None, state_out: Some(b), out_tiled: false, factors: at("factors")?, partials: at("partials")?, activated: at("activated")?,
                     injection_out: None, out: Rows::Bf16(mixed),
                 }, count)?;
                 gemm_raw(s, &self.qsa_in_proj, buf(mixed), buf(self.in_proj), buf(projection), count as usize)?;

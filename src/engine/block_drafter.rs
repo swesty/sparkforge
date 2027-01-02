@@ -404,7 +404,8 @@ mod device {
                 if !part.is_empty() && drafter.places.taps.contains(&stage) {
                     let mixer = buffers.mixer(stage)?.1;
                     anyhow::ensure!(!mixer.out_tiled, "the drafter taps the streams of {stage:?} by row, and the chunk keeps them in tiles (ChunkPlan::keep_rows)");
-                    drafter.tap_chunk(s, stage, mixer.state_out, range.start, &part)?;
+                    let streams = mixer.state_out.with_context(|| format!("the drafter taps the streams of {stage:?}, which the chunk does not store (ChunkPlan::keep_rows)"))?;
+                    drafter.tap_chunk(s, stage, streams, range.start, &part)?;
                 }
                 watch(range, stage, buffers)
             }, |_, range| {
