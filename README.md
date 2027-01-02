@@ -338,7 +338,7 @@ decode and time to first token). In order of tokens/s at stake:
 2. **Close the decode byte budget:** 12-bit storage is in (SHA-916), and so are the HyperConnection and router work (SHA-941,
    SHA-942). Open: MXFP8 wave tails (SHA-943). No version of MoE gate/up and down tried in SHA-804 was faster. A
    `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
-3. **Speculative decoding:** the MTP layer (SHA-775) and DFlash2 (SHA-884) are in. Next: choosing the number of drafts while generating (SHA-1545).
+3. **Speculative decoding:** the MTP layer (SHA-775) and DFlash2 (SHA-884) are in, with the draft count chosen every round by default (SHA-1545).
 4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364) and
    `generate` runs them: a cold 16K prompt takes 2.58 s (SHA-1361, SHA-1430, SHA-1457, SHA-1597; vLLM: 4.70 s). Left: kernels 1.72 times as fast. Target: under 1.5 s.
 5. **Serving:** tokenizer, chat template and parsers (SHA-779), an OpenAI-compatible server (SHA-780).
