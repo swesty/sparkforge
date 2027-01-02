@@ -5,11 +5,12 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
+Last checked: 2027-01-02 (no new search of published work; reconciled to sparkforge `HEAD` `7b36968`: SHA-1545 `--drafts auto` merged in PR #265, SHA-914 final end-to-end speculative numbers at `28d236a`, SHA-1315 multi-row verify QSA attention PR #247, SHA-1433 cache-only MTP prefill PR #240, and SHA-1313 promoted to `Soon` with SHA-1636 auditing the M = 7/8 round share).
 Tensor-core MXFP8 GEMVs re-timed at every width and in the chained pass 2026-12-31 (SHA-1313, sparkforge `d6eb91f`; no new search of published work).
 MTP at 2, 3 and 4 drafts added 2026-12-30 from SHA-884's runs (sparkforge `f9eb3e1`; no new search of published work).
 MTP rounds with the 4-bit draft head added 2026-12-30 from SHA-1484's runs (sparkforge `55547ff`; no new search of published work).
 MTP round rows added 2026-12-29 from SHA-775's runs (sparkforge `410a89b` and `510ed78`; no new search of published work).
-Last checked: 2026-12-29 (the width kernels at M = 2..8 made faster, SHA-1432, at sparkforge `48e8646`; no new search of published work; the
+Earlier checks: 2026-12-29 (the width kernels at M = 2..8 made faster, SHA-1432, at sparkforge `48e8646`; no new search of published work; the
 same day: a 4-bit `lm_head` for drafts, SHA-781, on its branch over sparkforge `b68af51`; pull requests from
 2026-12-27 looked up, no newer few-row NVFP4 GEMV found for sm_121); before that 2026-12-28 (the HC down width kernels split in two, SHA-1336, on its branch over sparkforge `ddcbba7`; no new search
 of published work; before that 2026-12-27: SHA-775's planning check at sparkforge `8f9d730` added "Which k?" below; a BF16 tensor-core MXFP8 GEMV measured against sparkforge `04ed560` in SHA-1313, published
@@ -22,22 +23,30 @@ for 2026-12-10 to 2026-12-18 in SHA-979's planning check, which found nothing ne
 hardware numbers are in [../gb10.md](../gb10.md); routing statistics are in
 [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
 
-**Scope:** `Y = W X` for one weight matrix and M = 2 to 5 activation rows, the shape of an MTP verify pass: k = 4
-drafted tokens plus one, so M = k + 1 = 5 (SHA-775). It covers every GEMV class the Flash Next decode step uses: BF16
-(`lm_head`, `moe_router`, the PLE projections), MXFP8 (the GDN and QSA input and output projections, the shared
-expert), dense NVFP4, the grouped NVFP4 routed experts inside the fused MoE layer, and the HyperConnection mixer GEMVs.
-The M = 1 kernels and their numbers are in [gemv-m1.md](gemv-m1.md) and [moe-grouped-gemv.md](moe-grouped-gemv.md).
-MTP's drafts run at M = 1 (SHA-775) and belong to those pages; DFlash2 projects all its drafts at once, so its head runs at
-M = 2 to 8 (SHA-884). GDN recurrence, QSA attention and the PLE
-gather also need M > 1 work, owned by SHA-775, not here.
+**Scope:** `Y = W X` for one weight matrix and M = 2 to 8 activation rows, the shape of a speculative verify pass:
+M = 2 to 5 for MTP (`k = 1..4` drafted tokens plus one, SHA-775) and M = 2 to 8 for DFlash2 (`generate --drafter`,
+SHA-884; since SHA-1545 PR #265, `--drafts auto` chooses 2, 4, 6 or 7 drafts per round, verifying M = 3, 5, 7 or 8
+rows). It covers every GEMV class the Flash Next decode step uses: BF16 (`lm_head`, `moe_router`, the PLE projections),
+MXFP8 (the GDN and QSA input and output projections, the shared expert), dense NVFP4, the grouped NVFP4 routed experts
+inside the fused MoE layer, and the HyperConnection mixer GEMVs. The M = 1 kernels and their numbers are in
+[gemv-m1.md](gemv-m1.md) and [moe-grouped-gemv.md](moe-grouped-gemv.md). MTP's drafts run at M = 1 (SHA-775) and belong
+to those pages; DFlash2 projects all its drafts at once, so its head runs at M = 2 to 8 (SHA-884,
+[dflash2-drafter.md](dflash2-drafter.md)). The non-GEMV verify kernels live in their own playbooks: `gdn_recurrence_m<M>`
+(SHA-1432, SHA-1493) in [gdn-recurrence.md](gdn-recurrence.md), `qsa_sparse_attention_rows` (SHA-1315, PR #247) in
+[qsa-attention.md](qsa-attention.md), and the PLE gather in [ple.md](ple.md).
 
 ## What is built today
 
-**Width variants for M = 2..8 of every Flash Next decode GEMV class, behind `--verify-rows`** (code: SHA-979 branch,
-`plan_gemv_width`, `plan_moe_router_width` and `plan_moe_mixed_width` in `src/plan.rs`, `width_kernels` in
-`src/codegen.rs`). `generate --mtp`'s verify pass runs them (SHA-775), `gdn_recurrence_m<M>` included since SHA-1493; `generate --drafter` (SHA-884) uses them too. With no
-`--verify-rows` the plan, source and cache key are byte-identical to a build without the option (code: tests
-`no_widths_plans_and_generates_what_main_did`, `widths_leave_every_m1_kernel_unchanged`).
+**Width variants for M = 2..8 of every Flash Next decode GEMV class, behind `--verify-rows`** (code: merged in PR #160
+for SHA-979, with follow-ups in SHA-1322, SHA-1336 PR #205, and SHA-1432 PR #235; `plan_gemv_width`,
+`plan_moe_router_width` and `plan_moe_mixed_width` in `src/plan.rs`, `width_kernels` in `src/codegen.rs`). Both
+`generate --mtp` (SHA-775) and `generate --drafter` (SHA-884, PR #258) run them on `main`, with `gdn_recurrence_m<M>`
+(SHA-1493, PR #250) and `qsa_sparse_attention_rows` (SHA-1315, PR #247) included in the verify pass (code:
+`src/engine/verify_pass.rs`). Since SHA-1545 (PR #265), `generate --drafter` defaults to `--drafts auto`, choosing 2, 4,
+6 or 7 drafts each round from the drafter's confidence and replaying the matching M = 3, 5, 7 or 8 verify graph (code:
+`src/speculation.rs`, `src/engine/block_drafter.rs`). With no `--verify-rows` the plan, source and cache key are
+byte-identical to a build without the option (code: tests `no_widths_plans_and_generates_what_main_did`,
+`widths_leave_every_m1_kernel_unchanged`).
 
 - **BF16 and MXFP8** (`gemv_<linear>_m<M>`): the M = 1 kernel's per-row chain with `acc[RPW][M]`, each weight chunk
   loaded once for all rows. BF16 variants stage all M activation rows in shared memory; an MXFP8 variant reads x
@@ -56,8 +65,14 @@ gather also need M > 1 work, owned by SHA-775, not here.
   template decodes each weight once per launch, before the PDL wait, then runs the BF16 width kernel's per-token
   body. `--bf16-storage checkpoint` generates the BF16 fill. Since SHA-1336 both run behind `hc_down_pre_m<M>`, which
   combines and normalizes each token once for all rows; an engine must launch it before either width down.
-- **GDN recurrence**: `gdn_recurrence_m<M>` runs the pass's M tokens in one launch and logs their updates, SHA-1432
-  ([gdn-recurrence.md](gdn-recurrence.md#what-mtp-needs-sha-775)).
+- **GDN recurrence**: `gdn_recurrence_m<M>` runs the pass's M tokens in one launch and logs their updates, SHA-1432 and
+  shipped in `generate --mtp` / `--drafter` in SHA-1493 PR #250 ([gdn-recurrence.md](gdn-recurrence.md#what-mtp-needs-sha-775)).
+- **QSA sparse attention**: `qsa_sparse_attention_rows` runs all M verify rows in one tensor-core launch (`grid.z = rows`,
+  up to the plan's widest verify width; SHA-1315, PR #247; code: `src/codegen.rs`, `src/engine/verify_pass.rs`,
+  [qsa-attention.md](qsa-attention.md)).
+- **MTP prompt prefill**: `gemm_mtp_fc` and `gemm_mtp_qsa_in_proj` fill the MTP layer's four caches in 2,048-position
+  blocks and stop at the last cache write instead of running the full layer 8 positions at a time (SHA-1433, PR #240;
+  code: `src/engine/mtp_blocks.rs`).
 - **MoE**: `moe_router_m<M>` writes ids, weights and the ascending distinct-expert list; `moe_mixed_gate_up_m<M>` and
   `moe_mixed_down_m<M>` run on a fixed grid sized for U_max = min(M × 10, 512) groups, idle groups exiting.
 - **Every row of every width is bitwise the M = 1 kernel's row** on spark-5, for distinct rows and for all rows equal
@@ -79,7 +94,9 @@ greedy Flash Next, U is 33.3 at M = 5 (sparkforge) and 34.6 (gb10-kernel-lab's v
 the planner's 132.7 MB per expert across 48 layers, a verify step at U = 33 reads about 10.4 GB against 7.34 GB for one
 token (unverified arithmetic in probes:SHA-979-expert-overlap/README.md). At the 262.6 GB/s peak that is a floor of
 about 39.6 ms against 27.9 ms for a plain step (unverified arithmetic). GDN state snapshots for rollback add up to
-0.45 GB of writes per step (unverified estimate in SHA-775).
+0.45 GB of writes per step (unverified estimate in SHA-775; code: superseded on `main` by `gdn_recurrence_m<M>`'s
+log-and-fold updates in SHA-1432 / SHA-1493, 49,344 B per token per layer — about 8.9 MB at M = 5 over 36 layers,
+shrinking the verify arena from 0.71 to 0.20 GiB).
 
 **Compute is far from the ridge on paper.** The ridge points against 262.6 GB/s are about 474 FLOP per byte for BF16
 `mma.sync`, 948 for FP8, 1,896 for NVFP4 and about 107 for FP32 FMA on CUDA cores (unverified arithmetic from the
@@ -100,11 +117,41 @@ accumulators do not push the kernel past 64 registers (see "Design constraints")
 
 ## Current best on GB10
 
-**Nothing measured at M = 2..5 in sparkforge.** The table lists the kernels SHA-979 needs variants for, with their
-M = 1 rate in the decode graph, the number an M = 5 variant has to hold while reading the same bytes. Graph numbers
-are the node-level trace at position 4096, sparkforge `b5efc54` (measured: probes:runs/2026-12-01-SHA-915-nsys-node-4096,
-joined with planned bytes in probes:SHA-916-decode-byte-budget/budget-sha915-4096.md; percentages recomputed against
-262.6 GB/s).
+**End-to-end speculative decode on `main` (2027-01-02, spark-5, CUDA 13.0.88, driver 580.178.04, sparkforge `28d236a`,
+SHA-914 final series; all cited runs `gpu_shared: no` and `cpu_shared: no`; measured:
+probes:SHA-914-final-bench/results-28d236a.md, probes:runs/2027-01-02-SHA-914-final-*).** With `generate --drafter`
+and `--drafts auto` (default since SHA-1545, PR #265; chooses 2, 4, 6 or 7 drafts per round, verifying M = 3, 5, 7 or 8
+rows from an 8-row block with the 4-bit draft head, greedy, 384 tokens):
+
+| workload | sparkforge (`--drafts auto`), tok/s | vLLM + b12x DFlash2 (7 drafts), tok/s | ratio | ms a round, sparkforge / vLLM | How known |
+|---|---|---|---|---|---|
+| 8 fleet A/B prompts, mean (range) | **70.02** (46.5 to 94.5; 3.462 tok/round) | 60.91 (2026-12-18; 3.598 tok/round) | 1.15× | – | measured: probes:SHA-914-final-bench/results-28d236a.md |
+| 6 real 4K and 16K tasks, mean (`code`, `math`, `prose` at 4K and 16K) | **68.94** (44.0 to 97.3) | 60.82 (34.9 to 91.6) | 1.13× (1.05× to 1.37×) | 51.2–64.9 / 69.9–72.5 | measured: same |
+
+- **What `--drafts auto` added over a fixed 5 drafts (SHA-1545, PR #265, 2027-01-01, sparkforge `5227b5e`, all cited runs
+  `gpu_shared: no` and `cpu_shared: no`; measured: probes:SHA-1545-draft-scores/README.md,
+  probes:runs/2027-01-01-SHA-1545-gen-*):** **+7.8%** on the 6 short prompts with clean pairs (74.45 vs 69.08 tok/s; the
+  two chat prompts had `cpu_shared: yes` and are excluded) and **+10.3%** on the 6 long tasks in one load (69.69 vs
+  63.19 tok/s for 5 drafts, 64.05 for the best fixed count of 6; mean round 57.40 vs 59.63 ms, fixed counts run through
+  auto's graphs). Every output equals plain decode's.
+- **Comparison limits:** vLLM's rate is measured over HTTP and sparkforge's in process (unmeasured advantage to
+  sparkforge). Repeated-passage speculative speeds are **not** cited for either engine: answers end after 30 to 45
+  tokens and repeat or loop (measured: probes:SHA-914-final-bench/results-28d236a.md).
+- **Non-GEMV verify & MTP prefill milestones on `main` (measured):**
+  - **5-row verify QSA attention in one launch (SHA-1315, PR #247, 2026-12-30):** `qsa_sparse_attention_rows` takes
+    **43.1 µs** added per layer at 4K against **178.1 µs** for 5 one-row launches (~1.6 ms saved per round over 12
+    layers; isolated 31.7 µs at `b941c96`; measured: probes:runs/2026-12-30-SHA-1315-cycle2-verify-bench-2337Z,
+    probes:runs/2026-12-30-SHA-1315-nsys-mtp4-4k-branch, `-s2-base`; [qsa-attention.md](qsa-attention.md)).
+  - **Cache-only MTP prefill in 2,048-position blocks (SHA-1433, PR #240, 2026-12-30):** MTP prompt setup dropped from
+    **4,522.7 ms to 53.7–54.1 ms** at 16K (+2.5% over plain TTFT) and from **1,120.0 ms to 13.5–14.3 ms** at 4K (+2.7%)
+    (measured at `2f4c448`, `gpu_shared: no` and `cpu_shared: no`: probes:runs/2026-12-30-SHA-1433-final-*,
+    probes:SHA-1433-mtp-prefill/summary-final.txt).
+
+**Historical M = 1 baseline before SHA-979 (2026-12-01, sparkforge `b5efc54`).** All seven kernel classes below now have
+M = 2..8 variants merged on `main` (the M = 2..8 measurements follow immediately below); this table is kept as the
+pre-SHA-979 M = 1 reference. Graph numbers are the node-level trace at position 4096, sparkforge `b5efc54` (measured:
+probes:runs/2026-12-01-SHA-915-nsys-node-4096, joined with planned bytes in
+probes:SHA-916-decode-byte-budget/budget-sha915-4096.md; percentages recomputed against 262.6 GB/s).
 
 | kernel | format | MB per step at M = 1 | M = 1 in graph, GB/s (%) | M = 2..5 variant | How known |
 |---|---|---|---|---|---|
@@ -320,16 +367,20 @@ rebuilt `moe_router`'s top-k without serial rounds (code: `git log 7514697..orig
 src/engine/`). The measured step is now 32,988 µs at 4K after SHA-995 and about 33.45 ms at SHA-942's base (measured:
 `runs/progression.md` rows for #126 and #147). The other rows' kernels have no commit since `7514697`.
 
-The one GB10 measurement of a whole verify step comes from vLLM, not sparkforge: with MTP k = 4 its engine step (four
-drafts plus one 5-token verify) took 63.5–65.1 ms at 4K–128K context, against 35.3–36.5 ms per token with MTP off over the same contexts, at
-36–67% draft acceptance on a repeated-passage prompt (measured: probes:SHA-774-flash-next-runtime/README.md §2 and §3;
-`docs/performance.md`). It says nothing about vLLM's GEMVs on their own.
+Before sparkforge had its own speculative runtime, the only GB10 whole-step verify reference came from vLLM's MTP k = 4
+runs on a repeated-passage prompt (63.5–65.1 ms per engine step at 4K–128K against 35.3–36.5 ms with MTP off;
+measured: probes:SHA-774-flash-next-runtime/README.md §2 and §3). Speculative speeds on the repeated-passage prompts are
+no longer cited for either engine (answers end after 30–45 tokens and loop; probes:SHA-914-final-bench/results-28d236a.md);
+use the real-task and 8 A/B prompt measurements at the top of this section and under "Which k on GB10?" below.
 
 ## What the measurements say
 
-1. **sparkforge's own M > 1 numbers are the table above** (measured, 2026-12-21). The large BF16 and MXFP8 projections
-   hold at M = 5; the K = 6,144 MXFP8 projections, the small-N shared expert, `ple_value_proj` and the HyperConnection
-   down GEMV do not. Start from the M = 1 lessons in [gemv-m1.md](gemv-m1.md#what-the-measurements-say): the GEMVs are
+1. **sparkforge's own M > 1 numbers are in the tables above** (measured, 2026-12-21 through 2026-12-29). In the initial
+   SHA-979 build (2026-12-21) the large BF16 and MXFP8 projections held at M = 5 while the K = 6,144 MXFP8 projections,
+   the small-N shared expert, `ple_value_proj` and the HyperConnection down GEMV fell off; since SHA-1336 (split HC down:
+   per-token slope 7.4–8.0 → 1.3–1.6 µs/token) and SHA-1432 (f32 accumulation and 64-row tiled K = 6,144 blocks),
+   `gdn_out_proj` / `qsa_o_proj` and `gdn_in_proj` hold 89% of M = 1 and `qsa_in_proj` 98% even at M = 8 (measured,
+   tables above). Start from the M = 1 lessons in [gemv-m1.md](gemv-m1.md#what-the-measurements-say): the GEMVs are
    latency-bound alone (`long_scoreboard` first, issue on 10–18% of cycles), wave tails cost the N = 2,560 projections
    about 8 points, and registers above 64 cost a CTA per SM.
 2. **U at M = 5 is about a third below uniform routing** (33.3 against 48.1), and per-layer U ranges from 25–27 to
@@ -462,7 +513,11 @@ three runs with the GPU to themselves (measured: probes:SHA-1313-mxfp8-tc-gemv/R
   between 6 and 8 rows is not known. The two M = 8 gains were not timed together, nor was the one-token pass.
 - **Whether to prefetch depends on the linear** (same run): prefetching a block's weights before the wait made `gdn_out_proj` 0.36 to 0.68 ms a pass
   faster, and `gdn_in_proj` 0.57 to 1.79 ms slower, on tensor cores with 16 and 20 warps a block.
-- **Take it up again if rounds often verify 7 or 8 rows** (SHA-1545 chooses the draft count while generating). First time M = 1 and M = 7 in the chain.
+- **Promoted to `Soon` (2027-01-02):** `--drafts auto` (SHA-1545, PR #265) is now merged and default, actively verifying
+  M = 8 rows on high-confidence code and arithmetic rounds (where stage 3 measured +1.10 ± 0.09 ms on `gdn_out_proj` and
+  +0.38 ± 0.09 ms on `gdn_in_proj` over 48 layers). `SHA-1313` is promoted to `Soon`, and `SHA-1636` tracks auditing the
+  M = 7/8 round share from recorded `--drafts auto` runs. Before building, audit that share (`SHA-1636`), then time M = 1
+  and M = 7 (and both projections together) in the chained pass.
 - **Shape that won: many warps, short streams, no split-K** (measured). 20 warps × 128 columns, every load in flight at
   once, for `gdn_in_proj` and `qsa_in_proj`; 10 × 256 for `shared_gate_up` and 16 × 384 for K = 6,144, each with two
   128-column steps in flight. At K = 2,560, 4 or 5 warps were 4–6% slower at M = 1.
@@ -498,36 +553,37 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
 | Few-row grouped MoE GEMM (MUL_MAT_ID) for 2–8 tokens, an expert/entry table built in shared memory | llama.cpp PR #32065, MIT, merged 2026-11-17 | On GB10 by its authors: pays from 2 tokens; Qwen3.6-35B-A3B 1.03–1.10× at 2–8 tokens | The grouped verify kernel: each distinct expert read once for every token row that picked it |
 | One NVFP4 expert kernel for 1 to 16 rows: `mma.sync m16n8k16` with the token rows as the A operand and FP4 pairs converted to BF16 as the B operand, the E4M3 block scale applied to each MMA output, an expert-major plan built on the GPU, no split-K | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/nvfp4_experts.cu` | No isolated number published. At M = 5 it uses 5 of 16 MMA rows | One code path for M = 1 and M = 5, which meets the shape-invariance rule by construction. Whether it holds the bandwidth at M = 1 is the question (unverified on GB10) |
 | Equal-wave dealing of expert work units, two warps per unit when every half unit fits the grid | TensorFold `202e7e26a`, `nvfp4_expert_waves` in `nvfp4_experts.cu`, commit `0afe9dd51`, 2026-10-28 | On GB10 by its authors, routed gate/up: −6% time at one row, −11% at four, −2% at five and eight | Wave tails at verify, where the work per layer moves with U |
-| Gathered-row W4A16 GEMV for a sparse draft `lm_head`: a half-warp per picked row, tokens the fastest grid axis so shared rows hit L2 | FlashInfer PR #9780, Apache-2.0, merged 2026-11-20 | On GB10 by its authors: 217 GB/s at M = 1. Bench method as in [gemv-m1.md](gemv-m1.md)'s row for this PR: the run behind 217 GB/s is not stated (rotated inputs, or the benchmark script's per-iteration L2 flush at 209 GB/s), so no write-flush flag, no confirmation either | The drafts' `lm_head`: drafts use the main 1.27 GB `lm_head` (SHA-775), so four drafts would read about 5.1 GB per step at M = 1 (unverified arithmetic); a sparse or truncated draft head (SHA-781) cuts that |
+| Gathered-row W4A16 GEMV for a sparse draft `lm_head`: a half-warp per picked row, tokens the fastest grid axis so shared rows hit L2 | FlashInfer PR #9780, Apache-2.0, merged 2026-11-20 | On GB10 by its authors: 217 GB/s at M = 1. Bench method as in [gemv-m1.md](gemv-m1.md)'s row for this PR: the run behind 217 GB/s is not stated (rotated inputs, or the benchmark script's per-iteration L2 flush at 209 GB/s), so no write-flush flag, no confirmation either | The drafts' `lm_head`: drafts originally used the main 1.27 GB `lm_head` (SHA-775), so four drafts read about 5.1 GB per step at M = 1 (unverified arithmetic); SHA-781 / SHA-1484 built the 357.6 MB dense 4-bit draft head (now default for both `--mtp` and `--drafter`), while a gathered-row sparse draft head remains untried |
 | A loader warp streams pre-packed weights into a shared-memory ring with `cp.async.bulk` and an `mbarrier`; the other warps run `mma.sync` with the weights as the 16-row operand, for 1–16 token rows | basetenlabs/deepseek-ultrafast `76766a9`, Elastic License 2.0 (ideas only, copy no code), studied 2026-11-20 (SHA-756 comment) | Datacenter Blackwell; tuned for about 228 KB of shared memory per SM and about 300 CTAs; its K-split grows with M | The bulk copy and the FP4 conversion work on GB10 (see "Tried"). Ring depth and grid must be re-derived, and the K-split fixed per linear |
 | Opt-in split-K for the dense Trellis W4A16 GEMM, scoped to SM120/SM121: a stripe schedule with lock-ordered cross-CTA finalize; the plan picks the slice count by heuristics — at most 8 slices, an even split, at least 512 of K per slice for every two live 16-row blocks, every slice co-resident within one SM wave | FlashInfer PR #9731, Apache-2.0, merged 2026-11-24 | RTX PRO 6000 (188 SMs), cold L2: 6144×1024 at M = 1..16, 111.5–116.4 → 32.2–33.2 µs (3.37–3.62× at 8 slices); 4096×6144 at M = 1, 73.8 → 28.5 µs (2.59× at 4 slices). Split-K differs from whole-tile by ≤ 1.1e-4 relative; at a fixed slice count a row's bits are equal across M and positions and neighbours do not matter; every split row was bit-identical across runs and under CUDA-graph replay; the default slice count is within 9% of the fastest swept case (geomean 1.008 over 24) | A published answer to how many splits at M = 2..5 on a small grid: the heuristics are a cross-check for SHA-979's split counts and the 20-warp knee before that ticket is sized, and the bit-stability property is what a graph-replayed verify needs. Trellis/EXL3 is not Flash Next's format, so this is a design reference, not a kernel to port; every count must be re-derived for 48 SMs |
 | Marlin W4A16 at the shape of a draft `lm_head`, NVFP4 weights quantized at load | SGLang PR #56441, Apache-2.0, open since 2026-12-08 | On GB10 by its authors, CUDA graph, 248,320 × 2,048: 1.275 / 1.298 / 1.301 / 1.316 ms at M = 1 / 7 / 8 / 14 | The bar for `gemv_lm_head_draft_m<M>`; more in [gemv-m1.md](gemv-m1.md) (looked up 2026-12-29, SHA-781) |
 
 ## Open questions
 
-- **At what M does a verify GEMV stop being bandwidth-bound on GB10?** Answered for one shape per class by D1 (see
-  "Tried"): BF16 `lm_head` holds to M = 8, MXFP8 `gdn_in_proj` to M = 5 or 6, on CUDA cores. Still open: why the
-  MXFP8 variant falls at M = 7–8 beyond the occupancy that L1 reads restore, and the small and K = 6,144 shapes. The
-  earlier state of this question: the issue estimate above says not before M = 5
+- **At what M does a verify GEMV stop being bandwidth-bound on GB10? Answered through M = 8 for Flash Next's CUDA-core
+  verify projections (SHA-979, SHA-1336, SHA-1432).** D1 (2026-12-20, "Tried") showed BF16 `lm_head` holds to M = 8 and
+  MXFP8 `gdn_in_proj` held to M = 5–6; SHA-1336 cut HC down's per-token slope from 7.4–8.0 to 1.3–1.6 µs/token, and
+  SHA-1432's f32 accumulation and 64-row tiled K = 6,144 blocks brought `gdn_out_proj` / `qsa_o_proj` (89%),
+  `gdn_in_proj` (89%) and `qsa_in_proj` (98% of M = 1) close to bandwidth-bound even at M = 8 (measured, above). What
+  remains open: why tensor-core MXFP8's chained-pass gain (`gdn_out_proj` 1.10 ± 0.09 ms, `gdn_in_proj` 0.38 ± 0.09 ms,
+  SHA-1313) appears between M = 6 and M = 8, and whether `--drafts auto`'s M = 7/8 share justifies building it
+  (`SHA-1636`, below). The earlier state of this question (preserved): the issue estimate above says not before M = 5
   on CUDA cores (unverified); vLLM's skinny GEMM takes the same time at M = 1, 2 and 4 on GB10 (published, PR #62956);
   and llama.cpp's GB10 data put the tensor-core crossover at 8–9 rows (published, PR #32610). FlashInfer's own GB10 numbers
   (item 5 above, measured) are flat to M = 8 on the large projections but use FP4 and FP8 activations and have no
-  M = 2..5 point, so they do not settle the BF16 question. The claim in SHA-979 and
-  SHA-753 that swap-AB `mma.sync` beats CUDA-core FMA at M ≥ 2 has no GB10 measurement behind it. Decision experiment
-  (SHA-979): time M = 1..8 variants of one MXFP8 GEMV (`gemv_gdn_in_proj`, 16,480 × 2,560) and one BF16 GEMV
-  (`gemv_lm_head` or the Llama `gemv_o_proj`) with `verify --bench`, each as a CUDA-core and an `mma.sync` version,
-  weights rotated out of L2; record the M where GB/s falls more than 5% below M = 1. If the CUDA-core version holds
-  within 5% to M = 5, build the verify variants on CUDA cores.
+  M = 2..5 point, so they do not settle the BF16 question.
 - **Can the verify kernel also be the M = 1 kernel without losing bandwidth?** Shape invariance means one path for
-  both. Decision experiment: in the same session, time the M = k + 1 kernel launched at M = 1 against today's M = 1
-  kernel, and check that its row outputs are bitwise equal at M = 1 and M = 5 for the same input row. A loss of more
-  than 2% at M = 1 makes the choice a trade between plain decode and MTP. **Answered for MXFP8 in isolation,
-  2026-12-27: yes for the linears whose two kernels do equal work**, `gdn_out_proj`, `qsa_in_proj` and the two
-  shared-expert ones (SHA-1313, "Tried"). Still open for `gdn_in_proj` with its conv1d (without it, the tensor-core
-  kernel is 5.1 µs under the 2% limit), in the graph, and for BF16 and NVFP4.
-- **Loader-warp `mma.sync` or CUDA-core dequant for the NVFP4 expert shapes?** Decision experiment (SHA-756 comment):
-  benchmark the 2,560 × 640 and 640 × 2,560 expert GEMVs both ways with `verify --bench`, L2 rotated. If the CUDA-core
-  version already reaches about 225 GB/s, the loader-warp design matters mainly for small GEMVs and the verify shapes.
+  both. For BF16 and NVFP4 (and today's CUDA-core MXFP8), the width kernels keep M = 1's bits by construction without
+  changing M = 1 (measured). **Answered for tensor-core MXFP8 in isolation, 2026-12-27: yes for the linears whose two
+  kernels do equal work**, `gdn_out_proj`, `qsa_in_proj` and the two shared-expert ones (SHA-1313, "Tried"), and in
+  stage 3 (2026-12-31) `gdn_in_proj` with its conv1d was timed in the chained pass at M = 5, 6 and 8 (+0.02, −0.06,
+  +0.38 ms). Still open for `SHA-1313` (promoted to `Soon`, gated on `SHA-1636`): M = 1 and M = 7 in the chained pass,
+  `qsa_in_proj` in the pass, scales above 2^7, and real weights.
+- **Loader-warp `mma.sync` or CUDA-core dequant for the NVFP4 expert shapes?** CUDA-core grouped MoE with SHA-1432
+  reaches 396.0 µs at M = 5 (240 GB/s) and 708.8 µs at M = 8 (214 GB/s) on recorded routes (measured, above), and
+  SHA-804 measured M = 1 loads alone at 147–151 µs against 162–167 µs for the layer ([moe-grouped-gemv.md](moe-grouped-gemv.md)).
+  Loader-warp `mma.sync` remains untried; decision experiment (SHA-756 comment): benchmark the 2,560 × 640 and
+  640 × 2,560 expert GEMVs both ways with `verify --bench`, L2 rotated, at M = 1 and M = 5..8.
 - **How should a captured graph deal U distinct experts? Answered: a fixed grid sized for U_max, idle groups exiting.**
   The idle cost, the gap between the layer's GB/s at the recorded U and at U_max on the same grid, was −0.5% to +0.9%
   at M = 5 and +0.5% to +1.0% at M = 8 in three spark-5 runs, with one +14.6% outlier at M = 8 in a run where the
@@ -539,11 +595,21 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   "Measured on the merged tree" above. K-chunked staging at K = 2,560 and M = 8 (SHA-1317) no longer leads once the sums run in f32: without
   its convolution `gdn_in_proj` takes 177.7 µs with x staged whole, 181.8 read directly and 181.5 in tiles of 1,024, each ± about 3
   (measured: probes:SHA-1432-verify-width/results/spark-5-2026-12-29/steps/proj-m8.txt).
-- **Does a verify step cost close to its byte floor?** Its floor at U = 33 is about 39.6 ms at 262.6 GB/s against
-  27.9 ms for a plain step (unverified arithmetic). Answered only once the variants exist; measure the M = 5 step in a
-  node-level trace and rank by overlap windows as at M = 1.
-- **Which k on GB10? (SHA-775, 2026-12-27.)** A speculative round costs k drafts plus one verify at width k + 1, and
-  emits the acceptance length AL(k) tokens. The terms, each with how it is known:
+- **Does a verify step cost close to its byte floor? Answered (2026-12-29 to 2027-01-02).** Its floor at U = 33 is
+  about 39.6 ms at 262.6 GB/s against 27.9 ms for a plain step (unverified arithmetic). Measured: in the chained 48-layer
+  pass without attention (SHA-1432, probes:SHA-1432-verify-width/results/spark-5-2026-12-29/steps/), M = 5 takes 42.47 ms
+  (and 41.42 ms at `d6eb91f` in SHA-1313 stage 3; 53.50–54.01 ms at M = 8). In a full-model MTP round at M = 5, the
+  verify pass dropped from 50.0 to 45.9 ms with SHA-1432, then shed ~3.1 ms/round from single-launch `gdn_recurrence_m5`
+  (SHA-1493, round 61.0 → 57.9 ms) and ~1.6 ms/round at 4K from single-launch `qsa_sparse_attention_rows` (SHA-1315,
+  PR #247: 178.1 → 43.1 µs/layer). With DFlash2 `--drafts auto` (SHA-914 at `28d236a`), total round time (including the
+  ~5.8–6.3 ms draft pass) runs 51.2 to 64.9 ms across the 6 real tasks (measured). Still open: a fresh node-level
+  overlap-window ranking of the post-SHA-1493 / post-SHA-1315 verify pass at M = 5 and M = 8.
+- **Which k on GB10? Answered (SHA-775 through SHA-1545, 2026-12-27 to 2027-01-02).** For MTP, k = 3 is best on average
+  (55.84 vs 55.26 tok/s at k = 4, SHA-1493). For DFlash2, fixed k = 5 was best (63.78 tok/s on 8 A/B prompts, SHA-884),
+  and `--drafts auto` (SHA-1545, PR #265, default) now picks 2, 4, 6 or 7 drafts per round (M = 3, 5, 7, 8) from drafter
+  confidence, reaching **70.02 tok/s** on the 8 A/B prompts and **68.94 tok/s** on the 6 real 4K/16K tasks at `28d236a`
+  (SHA-914). Historical progression preserved below. A speculative round costs k drafts plus one verify at width k + 1,
+  and emits the acceptance length AL(k) tokens. The terms, each with how it is known:
   - **Verify widened GEMV classes**, isolated sums under `auto`: 34.57 / 38.55 / 44.50 / 48.76 ms at width 2 / 3 / 4 / 5
     (measured: probes:runs/2026-12-27-SHA-1322-widths-auto-merged-retime). The same run puts one token's sum at 28.55 ms.
   - **The rest of a row** (attention, indexer, GDN recurrence, norms) has no width kernel; looping the M = 1 kernels
@@ -600,13 +666,29 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   its verify row cost about 7 ms (the difference between the rounds). By prompt the best k is 4 on both math prompts and one code prompt, 3 on the
   other code prompt, 2 on the four prose and chat prompts; the best k for each prompt after the fact gives 55.09. The estimate made before
   the runs, 52.6 / 53.9 / 52.7 from the acceptance above and an assumed 7.5 ms, had the order of 3 and 4 right and was within 2%.
-  Open (unverified): choosing k during a run from recent acceptance could gain at most 3.4% over k = 3 if one k is kept per prompt (55.09
-  against 53.27). Decision experiment: replay the 24 saved runs' acceptance through a rule that switches k, before writing any engine code.
+  **Settled by SHA-1545 (PR #265, 2027-01-01):** on DFlash2, a replay of recent-acceptance switching gained only +1.5%
+  over fixed 5 drafts, whereas choosing 2, 4, 6 or 7 drafts per round from the drafter's own selector confidence gained
+  +8.0% in replay and +7.8% / +10.3% live (measured: probes:SHA-1545-draft-scores/README.md), now shipped as the default
+  `--drafts auto`.
 
-  **One recurrence launch a pass (SHA-1493, 2026-12-30).** The same 8 prompts, `f9eb3e1` against `e8149f9`, same ids: at k = 4, 52.39 to 55.26 tok/s and
+  **One recurrence launch a pass (SHA-1493, PR #250, 2026-12-30).** The same 8 prompts, `f9eb3e1` against `e8149f9`, same ids: at k = 4, 52.39 to 55.26 tok/s and
   61.00 to 57.86 ms a round; at k = 3, 53.27 to 55.84 and 53.9 to 51.4 (measured: the newest probes:runs/ directory of each SHA-1493-tbt label, all `no` on both
   shared lines except k = 3 on prompt 5, from a reading 92 s before the end of the run; the k = 3 before side is the paragraph above). k = 3 is 1% ahead; without prompt 5
   the two tie. The best k by prompt is as above for 3 against 4; k = 2 was not timed on this build.
+
+  **QSA verify attention in one launch (SHA-1315, PR #247, 2026-12-30) and cache-only MTP prefill (SHA-1433, PR #240,
+  2026-12-30).** `qsa_sparse_attention_rows` cut 5-row verify QSA attention at 4K from 178.1 to 43.1 µs/layer (~1.6 ms
+  per round over 12 layers; measured: probes:runs/2026-12-30-SHA-1315-nsys-mtp4-4k-branch, `-s2-base`,
+  [qsa-attention.md](qsa-attention.md)). `engine::mtp_blocks` cut MTP prompt setup from 4,522.7 to 53.7–54.1 ms at 16K
+  and 1,120.0 to 13.5–14.3 ms at 4K, leaving MTP TTFT 2.5–2.7% above plain decode (measured at `2f4c448`,
+  `gpu_shared: no` and `cpu_shared: no`: probes:runs/2026-12-30-SHA-1433-final-*).
+
+  **DFlash2 and `--drafts auto` (SHA-884 PR #258, SHA-1545 PR #265, SHA-914 `28d236a`, 2026-12-31 to 2027-01-02).**
+  DFlash2 with a fixed 5 drafts reached 63.78 tok/s on the 8 A/B prompts (`ba47f7f`, probes:SHA-884-generate/logs).
+  With `--drafts auto` merged and default (PR #265, choosing 2/4/6/7 drafts → M = 3/5/7/8 verify widths per round),
+  `SHA-914` at `28d236a` measured **70.02 tok/s** on the 8 A/B prompts (vs vLLM 60.91) and **68.94 tok/s** on the 6
+  real 4K/16K tasks (vs vLLM 60.82), all runs `gpu_shared: no` and `cpu_shared: no` (measured:
+  probes:SHA-914-final-bench/results-28d236a.md).
 
   **The MTP layer's own GEMVs**, cold-L2 isolated medians in µs (GB/s) at M = 1 / the catch-up width / 8 (measured:
   probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)): `gemv_mtp_fc_embedding` 57.0 (230) / 67.4 (194, M = 5) / 81.2 (161); `gemv_mtp_fc_hidden` 55.5 (236) /
@@ -615,18 +697,29 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   40.2; `gemv_mtp_hc_down_final` 30.9 / 34.9 / 40.3 (the three mixers 26.6–26.9 µs PDL-chained at M = 1). The MTP
   layer's MoE with the BF16 shared expert: 162.2 µs at M = 1 over recorded routes; 440.2 µs at M = 5, 1.84× faster
   than 5 single rows (811.0), and 759.9 µs at M = 8 (1.74×). `gemv_lm_head_m5` 4,092.3 µs (233 GB/s).
+- **How often does `--drafts auto` verify M = 7 or M = 8 rows, and does tensor-core MXFP8 pay on that mix?
+  (`SHA-1636`, `SHA-1313` promoted to `Soon`.)** In stage 3 of `SHA-1313`, tensor-core `gdn_out_proj` saved
+  1.10 ± 0.09 ms and `gdn_in_proj` 0.38 ± 0.09 ms (48-layer pass) at M = 8 against noise at M = 5–6 (measured:
+  probes:SHA-1313-mxfp8-tc-gemv/README.md). Now that `--drafts auto` (SHA-1545, PR #265) actively verifies M = 7 and
+  M = 8 rows on high-confidence code and math rounds, `SHA-1313` is promoted to `Soon` and `SHA-1636` tracks auditing
+  the M = 7/8 share from recorded `--drafts auto` runs. Decision experiment: measure the M = 3/5/7/8 round distribution
+  across the 8 A/B prompts and 6 long tasks (`SHA-1636`); if the M = 7/8 share makes the projected round-time gain worth
+  building, time M = 1 and M = 7 (and `gdn_out_proj` + `gdn_in_proj` together) in the chained pass before implementing
+  `SHA-1313`.
 
 ## Measuring a verify GEMV on GB10
 
-1. `verify <config> --bench` gets M = 2..5 rows per kernel (SHA-979 done-when: each variant passes against the M = 1
-   kernel). Rotate weights out of L2 as at M = 1 (at least 8 copies of a 43.5 MB matrix), and time real scale bytes
-   for quantised formats ([gemv-m1.md](gemv-m1.md#measuring-a-gemv-on-gb10)).
+1. `verify <config> --bench --verify-rows 2,3,4,5,6,7,8` checks and times M = 2..8 rows per kernel (merged in PR #160,
+   SHA-979: each variant passes against the M = 1 kernel). Rotate weights out of L2 as at M = 1 (at least 8 copies of a
+   43.5 MB matrix), and time real scale bytes for quantised formats ([gemv-m1.md](gemv-m1.md#measuring-a-gemv-on-gb10)).
 2. Check bits, not only tolerance: each row of an M = k + 1 launch must equal the M = 1 launch on that row bitwise,
-   because the spec makes greedy output identical with MTP on and off (design.md decision 8).
+   because the spec makes greedy output identical with speculation on and off (design.md decision 8).
 3. Report bytes the way SHA-979 asks: dense weights once per step whatever M; experts as U × per-expert bytes, with
    the U and the route source (recorded routes, not uniform draws).
 4. Compare against a same-session M = 1 run of the same kernel, and save the run with `tools/save-run.sh <ticket>
-   <label> -- verify <config> --bench` from a checkout synced by `tools/spark-sync.sh`.
-5. A full-model verify step needs SHA-775's runtime. Trace it with `PROFILE=nsys`, then `byte_budget.py` and
-   `window_rank.py` from sparkforge-probes. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user
-   before every stop.
+   <label> -- verify <config> --bench --verify-rows 2,3,4,5,6,7,8` from a checkout synced by `tools/spark-sync.sh`.
+5. A full-model verify step uses `generate --mtp K` (SHA-775) or `generate --drafter <dir>` (SHA-884; `--drafts auto`
+   default since SHA-1545). Cite only spark-5 runs whose `env.txt` records `gpu_shared: no` and `cpu_shared: no`, and
+   evaluate speculative speeds on the 8 fleet A/B prompts or the 6 real 4K/16K tasks (`probes:SHA-884-generate/long.json`),
+   never on repeated-passage prompts. Trace with `PROFILE=nsys`, then `byte_budget.py` and `window_rank.py` from
+   sparkforge-probes. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
